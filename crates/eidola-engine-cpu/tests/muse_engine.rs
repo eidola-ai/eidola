@@ -337,6 +337,25 @@ fn padded_head_rows_are_never_sampled() {
 }
 
 #[test]
+fn a_length_past_the_models_positions_is_refused() {
+    let model = load("muse_tiny_bf16", |c| c);
+    let positions = model.config().max_position_embeddings as u32;
+    let build = |max_model_len| {
+        let cfg = MuseCpuExecutorConfig {
+            max_model_len,
+            ..exec_config(8, 8)
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            MuseCpuExecutor::new(model.clone(), None, cfg);
+        }))
+    };
+    assert!(build(positions).is_ok());
+    let err = build(positions + 1).expect_err("a refused construction");
+    let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("and the model has"), "{msg}");
+}
+
+#[test]
 fn a_model_of_one_layer_kind_is_refused() {
     let model = load("muse_tiny_bf16", |c| c.truncated(1).unwrap());
     let build =

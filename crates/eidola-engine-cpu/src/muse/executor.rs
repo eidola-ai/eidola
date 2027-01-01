@@ -156,8 +156,26 @@ impl MuseCpuExecutor {
                 last.is_none_or(|&l| l < model.config().layers.len()),
                 "the drafter reads a layer the model does not run"
             );
+            let (d, mc) = (d.config(), model.config());
+            assert_eq!(
+                (d.vocab_size, d.hidden_size),
+                (mc.vocab_size, mc.hidden_size),
+                "the drafter's vocabulary and width are not the model's"
+            );
+            assert!(
+                cfg.sampleable_vocab_size as usize >= d.top_k,
+                "the drafter keeps {} candidates of {} sampleable ids",
+                d.top_k,
+                cfg.sampleable_vocab_size
+            );
         }
         let mc = model.config();
+        assert!(
+            cfg.max_model_len as usize <= mc.max_position_embeddings,
+            "{} positions, and the model has {}",
+            cfg.max_model_len,
+            mc.max_position_embeddings
+        );
         let a = &mc.attention;
         let mut layers = [0usize; 2];
         let layer_kv = (mc.layers.iter())
@@ -174,7 +192,7 @@ impl MuseCpuExecutor {
             layers.iter().all(|&n| n > 0),
             "the executor runs a model with both layer kinds, global and sliding"
         );
-        // Each group's name, role and window, its layers and its KV heads.
+        // Each group's name, role and window, its layers, its KV heads and their width.
         let sliding = |window: usize| AttentionKind::Sliding {
             window: window as u32,
         };
@@ -185,6 +203,7 @@ impl MuseCpuExecutor {
                 AttentionKind::Full,
                 layers[GLOBAL],
                 a.num_kv_heads,
+                a.head_dim,
             ),
             (
                 format!("sliding-{}", a.window),
@@ -192,6 +211,7 @@ impl MuseCpuExecutor {
                 sliding(a.window),
                 layers[SLIDING],
                 a.num_kv_heads,
+                a.head_dim,
             ),
         ];
         if let Some(d) = &drafter {
@@ -204,26 +224,29 @@ impl MuseCpuExecutor {
                 sliding(d.attention.window),
                 d.layers,
                 d.attention.num_kv_heads,
+                d.attention.head_dim,
             ));
         }
         let kv_groups = (shapes.iter().cloned())
-            .map(|(name, role, attention, layers, heads)| KvGroupSpec {
-                name,
-                role,
-                attention,
-                num_layers: layers as u32,
-                num_kv_heads: heads as u32,
-                head_dim_qk: a.head_dim as u32,
-                head_dim_v: a.head_dim as u32,
-                num_blocks: match attention {
-                    AttentionKind::Full => cfg.num_blocks,
-                    AttentionKind::Sliding { .. } => cfg.window_blocks,
+            .map(
+                |(name, role, attention, layers, heads, head_dim)| KvGroupSpec {
+                    name,
+                    role,
+                    attention,
+                    num_layers: layers as u32,
+                    num_kv_heads: heads as u32,
+                    head_dim_qk: head_dim as u32,
+                    head_dim_v: head_dim as u32,
+                    num_blocks: match attention {
+                        AttentionKind::Full => cfg.num_blocks,
+                        AttentionKind::Sliding { .. } => cfg.window_blocks,
+                    },
+                    host_blocks: cfg.host_blocks,
+                    ratio: 1,
+                    device: 0,
+                    coverage: Coverage::All,
                 },
-                host_blocks: cfg.host_blocks,
-                ratio: 1,
-                device: 0,
-                coverage: Coverage::All,
-            })
+            )
             .collect();
         let spec = ModelSpec {
             vocab_size: mc.vocab_size as u32,
@@ -241,12 +264,12 @@ impl MuseCpuExecutor {
         spec.validate().expect("valid model spec");
         let width = spec.max_blocks_per_seq() as usize;
         let groups = (shapes.iter().zip(&spec.kv_groups).enumerate())
-            .map(|(g, ((.., layers, heads), group))| {
+            .map(|(g, ((.., layers, heads, head_dim), group))| {
                 let layout = GroupLayout {
                     num_layers: *layers,
                     num_kv_heads: *heads,
-                    head_dim_qk: a.head_dim,
-                    head_dim_v: a.head_dim,
+                    head_dim_qk: *head_dim,
+                    head_dim_v: *head_dim,
                     tap_width: 0,
                     index_width: 0,
                 };

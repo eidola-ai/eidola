@@ -100,6 +100,12 @@ impl KvCache {
         self.keys.len() / width
     }
 
+    /// Whether it holds the keys and the values of exactly `positions`.
+    pub fn holds(&self, positions: usize, width: usize) -> bool {
+        let want = positions * width;
+        self.keys.len() == want && self.values.len() == want
+    }
+
     /// The keys and the values of head `g` (of width `d`) at `positions`, in
     /// order.
     pub fn head(
@@ -193,9 +199,9 @@ impl MuseModel {
         }
     }
 
-    /// The embedding rows of `tokens` as stored, which the drafter reads. An
-    /// image or video placeholder takes token 0's row: with no image given,
-    /// that is what the released model embeds it as.
+    /// The embedding rows of `tokens` as stored, which the drafter reads: an
+    /// image or video placeholder has its own row there, as in vLLM, whose
+    /// drafter shares the target's table.
     pub fn embed(&self, tokens: &[u32]) -> Result<Matrix> {
         let c = self.config();
         let mut out = Matrix::zeros(tokens.len(), c.hidden_size);
@@ -203,11 +209,6 @@ impl MuseModel {
             if t as usize >= c.vocab_size {
                 return Err(Error::Input(format!("token {t} is outside the vocabulary")));
             }
-            let t = if c.vision_token_ids.contains(&t) {
-                0
-            } else {
-                t
-            };
             self.weights.embed.row_into(t as usize, out.row_mut(r));
         }
         Ok(out)
@@ -347,13 +348,19 @@ impl MuseModel {
     }
 
     /// The residual stream the first layer reads: the embedding of `tokens`,
-    /// normed.
+    /// normed. An image or video placeholder takes token 0's row: with no
+    /// image given, that is what the released model embeds it as.
     pub fn first_stream(&self, tokens: &[u32]) -> Result<Matrix> {
-        Ok(rms_norm_rows(
-            self.embed(tokens)?,
-            None,
-            self.config().rms_norm_eps,
-        ))
+        let c = self.config();
+        let shown = |&t: &u32| {
+            if c.vision_token_ids.contains(&t) {
+                0
+            } else {
+                t
+            }
+        };
+        let tokens: Vec<u32> = tokens.iter().map(shown).collect();
+        Ok(rms_norm_rows(self.embed(&tokens)?, None, c.rms_norm_eps))
     }
 
     /// The last layer's stream `h` after the final norm, which the head reads.
@@ -388,6 +395,14 @@ impl MuseModel {
         let layers = &self.weights.layers;
         if state.layers.len() != layers.len() {
             return Err(Error::Input("state made for another model".into()));
+        }
+        // Before any layer extends its cache: a refused call changes nothing.
+        let width = self.config().attention.kv_width();
+        if !(state.layers.iter()).all(|c| c.holds(state.position, width)) {
+            return Err(Error::Input(format!(
+                "a layer's cache does not hold {} positions",
+                state.position
+            )));
         }
         let n = tokens.len();
         let logit_rows = match &opts.logits {

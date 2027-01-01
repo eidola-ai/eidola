@@ -209,6 +209,8 @@ fn the_drafter_matches_the_reference_exactly() {
             ("draft", vec![64]),
             ("draft", vec![1, 30, 33]),
             ("short", vec![5]),
+            // From the image placeholder itself, which has its own row here.
+            ("placeholder", vec![21]),
         ] {
             let context = f.context(&out, &calls);
             for (i, c) in context.iter().enumerate() {
@@ -227,6 +229,25 @@ fn the_drafter_matches_the_reference_exactly() {
             let scores: Vec<f32> = d.scores.iter().flat_map(|s| s.data.clone()).collect();
             f.same(&format!("{name}.scores"), &scores);
             assert_eq!(d.drafts, f.ids(&format!("{name}.drafts")), "{name}");
+        }
+    }
+}
+
+/// The target runs an image or video placeholder as token 0; the drafter reads
+/// each one's own row.
+#[test]
+fn only_the_target_replaces_placeholders() {
+    for f in fixtures() {
+        let ids = f.model.config().vision_token_ids;
+        assert_eq!(f.ids("placeholder.anchor"), ids[..1]);
+        let first = |t| f.model.first_stream(&[t]).unwrap();
+        let (own, zero) = (f.model.embed(&ids).unwrap(), f.model.embed(&[0]).unwrap());
+        for (r, &t) in ids.iter().enumerate() {
+            let mut stored = vec![0.0; own.cols];
+            f.model.weights.embed.row_into(t as usize, &mut stored);
+            assert_eq!(own.row(r), stored, "{} {t}", f.name);
+            assert_ne!(own.row(r), zero.row(0), "{} {t}", f.name);
+            assert_eq!(first(t), first(0), "{} {t}", f.name);
         }
     }
 }
@@ -258,6 +279,51 @@ fn candidates_are_the_best_emittable_ids() {
         }
         assert_ne!(d.candidates, whole.candidates);
         assert!(d.drafts.iter().all(|&t| t < limit));
+    }
+}
+
+/// A cache of another length, at any layer and in either half, is refused, and
+/// what it was given with is left as it was.
+#[test]
+fn a_cache_of_the_wrong_length_is_refused_and_nothing_changes() {
+    let f = fixtures().next().unwrap();
+    let (out, state) = f.run(&f.ids("tokens")[..9], &[9]);
+    let context = f.context(&out, &[9]);
+    let broken = |caches: &[KvCache]| {
+        let mut all = vec![];
+        for layer in 0..caches.len() {
+            let mut c = caches.to_vec();
+            c[layer].keys.pop();
+            all.push(c);
+            let mut c = caches.to_vec();
+            c[layer].values.push(0.0);
+            all.push(c);
+            let mut c = caches.to_vec();
+            c[layer] = KvCache::default();
+            all.push(c);
+        }
+        all
+    };
+    for layers in broken(&state.layers) {
+        let mut given = SequenceState {
+            layers,
+            position: state.position,
+        };
+        let before = given.clone();
+        let run = f.model.forward(&mut given, &[1], &MuseOptions::default());
+        assert!(run.is_err());
+        assert!(given == before, "a refused call changed its state");
+    }
+    let taps = f.drafter.config().target_layers.iter();
+    let taps: Vec<Matrix> = taps.map(|&l| out.streams[l].select_rows(&[0])).collect();
+    let v = f.model.config().vocab_size as u32;
+    let mut contexts = broken(&context);
+    contexts.extend([vec![], context[1..].to_vec()]);
+    for mut given in contexts {
+        let before = given.clone();
+        assert!(f.drafter.draft(&f.model, &given, 1, 7, v).is_err());
+        assert!(f.drafter.extend_context(&mut given, &taps).is_err());
+        assert!(given == before, "a refused call changed its context");
     }
 }
 

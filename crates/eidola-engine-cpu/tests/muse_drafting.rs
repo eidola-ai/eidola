@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, FinishReason};
-use eidola_engine::sampling::{Logits, SamplingParams, argmax};
+use eidola_engine::executor::Executor;
+use eidola_engine::sampling::{Logits, SamplingParams, argmax, processed_probs};
 use eidola_engine_cpu::muse::{MuseCpuExecutor, MuseCpuExecutorConfig, ReplaceDrafts};
+use eidola_engine_model::muse::{DrafterWeights, MuseDrafter, load_drafter};
 use muse_common::*;
 
 /// Every width of the fixtures' block and some of a block of the released 16 rows; each
@@ -353,21 +355,116 @@ fn a_cancelled_neighbour_changes_nothing() {
     }
 }
 
+/// The message an executor of `rig` is refused with.
+fn refused(rig: Rig, cfg: MuseCpuExecutorConfig) -> String {
+    let build = std::panic::AssertUnwindSafe(|| MuseCpuExecutor::new(rig.model, rig.drafter, cfg));
+    let err = std::panic::catch_unwind(build).expect_err("a refused construction");
+    err.downcast_ref::<String>().cloned().unwrap_or_default()
+}
+
 #[test]
 fn a_width_past_the_drafters_block_is_refused() {
     let refused = |drafter: bool, draft_tokens| {
-        let rig = drafting(8, &[1]).remove(0);
+        let mut rig = drafting(8, &[1]).remove(0);
+        rig.drafter = rig.drafter.filter(|_| drafter);
         let cfg = MuseCpuExecutorConfig {
             draft_tokens,
             ..exec_config(8, 8)
         };
-        let drafter = rig.drafter.filter(|_| drafter);
-        let build = std::panic::AssertUnwindSafe(|| MuseCpuExecutor::new(rig.model, drafter, cfg));
-        let err = std::panic::catch_unwind(build).expect_err("a refused construction");
-        err.downcast_ref::<String>().cloned().unwrap_or_default()
+        refused(rig, cfg)
     };
     assert!(refused(true, 8).contains("the drafter's block holds 7"));
     assert!(refused(false, 1).contains("the drafter's block holds 0"));
+}
+
+/// The fixture `name` with its drafter changed.
+fn redrafted(name: &str, change: impl FnOnce(&mut DrafterWeights)) -> Rig {
+    let model = load(name, |c| c);
+    let mut weights = load_drafter(&fixture_dir(name).join("drafter"), &model)
+        .unwrap()
+        .weights;
+    change(&mut weights);
+    Rig {
+        model,
+        drafter: Some(Arc::new(MuseDrafter::new(weights))),
+        drafts: 7,
+    }
+}
+
+#[test]
+fn a_drafter_the_model_cannot_serve_is_refused() {
+    let rig = drafting(8, &[1]).remove(0);
+    let cfg = |sampleable_vocab_size| MuseCpuExecutorConfig {
+        draft_tokens: 1,
+        sampleable_vocab_size,
+        ..exec_config(8, 8)
+    };
+    let top_k = rig.drafter.as_ref().unwrap().config().top_k as u32;
+    assert!(refused(rig.clone(), cfg(top_k - 1)).contains("keeps 4 candidates of 3"));
+    MuseCpuExecutor::new(rig.model.clone(), rig.drafter.clone(), cfg(top_k));
+    let other = "the drafter's vocabulary and width are not the model's";
+    let wider = redrafted(FIXTURES[0], |w| w.config.vocab_size += 1);
+    assert!(refused(wider, cfg(SAMPLEABLE)).contains(other));
+    let wider = redrafted(FIXTURES[0], |w| w.config.hidden_size += 1);
+    assert!(refused(wider, cfg(SAMPLEABLE)).contains(other));
+}
+
+/// A drafter's heads may be of another width than the model's: here twice as many of half
+/// the width.
+#[test]
+fn the_drafters_heads_keep_their_own_width() {
+    for name in FIXTURES {
+        let rig = redrafted(name, |w| {
+            let a = &mut w.config.attention;
+            a.head_dim /= 2;
+            a.num_q_heads *= 2;
+            a.num_kv_heads *= 2;
+            a.softmax_scale = (a.head_dim as f64).powf(-0.5) as f32;
+            for l in &mut w.layers {
+                l.q_norm.truncate(a.head_dim);
+                l.k_norm.truncate(a.head_dim);
+            }
+        });
+        let a = rig.drafter.as_ref().unwrap().config().attention.clone();
+        let (heads, half) = (a.num_kv_heads, a.head_dim as u32);
+        assert_eq!(a.head_dim * 2, rig.model.config().attention.head_dim);
+        let mut h = rig.harness(exec_config(90, 60), chunked(9));
+        let group = &h.eng.executor().spec().kv_groups[DRAFTER as usize];
+        assert_eq!(
+            (group.num_kv_heads, group.head_dim_qk, group.head_dim_v),
+            (heads as u32, half, half)
+        );
+        for id in 0..3 {
+            let prompt = TestRng(id).tokens(21, VOCAB);
+            h.submit(request(id, prompt, params(id), 12, CacheScope::Private));
+        }
+        h.run();
+        assert!(h.eng.stats().drafted > 0);
+        h.check_all();
+    }
+}
+
+/// What the suites hold a path to is the sampler's own distribution, bit for bit.
+#[test]
+fn the_expected_path_draws_from_the_samplers_distribution() {
+    let mut rng = TestRng(11);
+    let ids: Vec<u32> = (0..16).collect();
+    for i in 0..2000 {
+        let scores: Vec<f32> = (rng.tokens(16, 1 << 16).iter())
+            .map(|&x| x as f32 / 8192.0)
+            .collect();
+        for p in [
+            SamplingParams::random(0.9, i).unwrap(),
+            SamplingParams::new(0.7, 3, 1.0, 0.0, i).unwrap(),
+        ] {
+            let want = processed_probs(Logits::new(&scores, 16), &p);
+            let got = expected_probs(&ids, &scores, &p);
+            for (id, want) in ids.iter().zip(want) {
+                let got = got.get(id).copied().unwrap_or(0.0);
+                assert_eq!(got.to_bits(), want.to_bits(), "{p:?} id {id}");
+            }
+        }
+    }
 }
 
 #[test]
