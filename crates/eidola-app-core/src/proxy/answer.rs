@@ -3,8 +3,9 @@
 //! An Eidola route asked for items answers with their events
 //! ([`eidola_common::items::events`]). Every other answer is a chat completion,
 //! whose chunks are read here into the same events: text and reasoning as they
-//! arrive, each run of either one item, and the tool calls once they are whole,
-//! since chunks of several calls may interleave. Both then pass through the
+//! arrive, each run of either one item, a refusal as a message of its own, and
+//! the tool calls once they are whole, since chunks of several calls may
+//! interleave. Both then pass through the
 //! reader the app's own turns use ([`crate::items_answer::Reader`]), so a
 //! caller is sent one kind of answer from every route.
 
@@ -17,6 +18,7 @@ use crate::error::AppError;
 use crate::items_answer::{self, ItemsAnswer, Reader};
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::turn_items::Wire;
+use crate::whole_answer::AnswerHold;
 
 /// An answer, and what its route said of its end.
 #[derive(Debug)]
@@ -66,7 +68,7 @@ impl AnswerReader {
         each: impl FnMut(&Event, &[Item]),
     ) -> Result<(), AppError> {
         let events = match &mut self.chat {
-            Some(chat) => chat.read(json, "delta"),
+            Some(chat) => chat.read(json, "delta")?,
             // An event of the gateway's own that is none of an answer's.
             None if json.get("type").is_none() => Vec::new(),
             None => vec![items_answer::parse(json)?],
@@ -118,9 +120,7 @@ impl AnswerReader {
         for event in events {
             self.reader.take(event.clone())?;
             if self.reader.past_ceiling() {
-                return Err(AppError::Network {
-                    message: "the model's answer is larger than this app reads".into(),
-                });
+                return Err(too_large());
             }
             each(&event, self.reader.items());
         }
@@ -142,7 +142,7 @@ impl WholeAnswer {
     pub(crate) fn of_completion(body: &Value, begun: Option<&Item>) -> Result<Self, AppError> {
         let mut reader = AnswerReader::new(Wire::Chat, begun, CHAT_MODEL);
         if let Some(chat) = &mut reader.chat {
-            let events = chat.read(body, "message");
+            let events = chat.read(body, "message")?;
             reader.take(events, |_, _| {})?;
         }
         reader.end(true, |_, _| {})?;
@@ -150,10 +150,19 @@ impl WholeAnswer {
     }
 }
 
+fn too_large() -> AppError {
+    AppError::Network {
+        message: "the model's answer is larger than this app reads".into(),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Text {
     Reasoning,
     Said,
+    /// What a model says of declining to answer, which a chat completion keeps
+    /// apart from what it answers: a message of its own, after any text.
+    Refused,
 }
 
 /// A chat completion's chunks, read into events.
@@ -168,6 +177,9 @@ struct ChatReader {
     calls: ToolCallAssembler,
     /// Tool calls that are no list of them.
     unusable_calls: Option<AppError>,
+    /// What the chunks have said, under the answer's ceiling: fragments of
+    /// calls are kept until the end, and nothing else counts them before.
+    hold: AnswerHold,
     finish_reason: Option<String>,
     continuable: Option<bool>,
     usage: Option<Usage>,
@@ -185,6 +197,7 @@ impl ChatReader {
             next: 0,
             calls: ToolCallAssembler::default(),
             unusable_calls: None,
+            hold: AnswerHold::under(MAX_RESPONSE_BYTES),
             finish_reason: None,
             continuable: None,
             usage: None,
@@ -209,8 +222,9 @@ impl ChatReader {
     }
 
     /// Read a chunk, whose first choice's `member` is its `delta`, or the
-    /// `message` of a whole completion.
-    fn read(&mut self, chunk: &Value, member: &str) -> Vec<Event> {
+    /// `message` of a whole completion. An error once the answer is larger
+    /// than this app reads.
+    fn read(&mut self, chunk: &Value, member: &str) -> Result<Vec<Event>, AppError> {
         let mut out = Vec::new();
         self.open(&mut out);
         if let Some(usage) = chunk.get("usage").and_then(usage) {
@@ -223,8 +237,11 @@ impl ChatReader {
             self.continuable = Some(continuable);
         }
         let Some(said) = chunk["choices"].get(0).and_then(|c| c.get(member)) else {
-            return out;
+            return Ok(out);
         };
+        if !self.hold.take(said) {
+            return Err(too_large());
+        }
         let text = |name: &str| {
             said.get(name)
                 .and_then(Value::as_str)
@@ -237,6 +254,9 @@ impl ChatReader {
         if let Some(text) = text("content") {
             self.add(Text::Said, text, &mut out);
         }
+        if let Some(text) = text("refusal") {
+            self.add(Text::Refused, text, &mut out);
+        }
         match said.get("tool_calls") {
             None | Some(Value::Null) => {}
             Some(Value::Array(calls)) => self.calls.push(calls),
@@ -247,7 +267,7 @@ impl ChatReader {
                     });
             }
         }
-        out
+        Ok(out)
     }
 
     fn start(&mut self, kind: Text, out: &mut Vec<Event>) {
@@ -255,7 +275,7 @@ impl ChatReader {
             index: self.next,
             item: match kind {
                 Text::Reasoning => StartedItem::Reasoning,
-                Text::Said => StartedItem::Message,
+                Text::Said | Text::Refused => StartedItem::Message,
             },
         });
         self.next += 1;
