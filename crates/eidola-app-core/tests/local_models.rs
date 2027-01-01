@@ -1628,6 +1628,9 @@ fn an_engine_is_started_with_the_window_that_fits() {
         assert_eq!(after("-c"), window.to_string());
         assert_eq!(after("--parallel"), "4");
         assert!(args.contains(&"--kv-unified"), "{args:?}");
+        // Two for each request of a turn at its longest.
+        let checkpoints = 2 * eidola_app_core::MAX_TURN_ROUNDS;
+        assert_eq!(after("--ctx-checkpoints"), checkpoints.to_string());
         assert_eq!(
             after("--cache-ram"),
             ((u64::from(window) * PER_TOKEN) >> 20).to_string()

@@ -44,9 +44,12 @@ const GIB: u64 = 1 << 30;
 pub(super) const SLOTS: u64 = 4;
 
 /// The most copies of its state kept for one conversation
-/// (`--ctx-checkpoints`). The next turn needs the latest, and an edit further
-/// back an earlier one; each can be hundreds of megabytes.
-pub(super) const CHECKPOINTS: u64 = 4;
+/// (`--ctx-checkpoints`): all that one turn makes, since the engine makes two
+/// at the end of each request's prompt. The next turn leaves out this one's
+/// reasoning, so it starts from one that the turn's first request made; with
+/// fewer, a turn of many tool rounds would push that out, and the whole
+/// conversation would be read again. Each can be hundreds of megabytes.
+pub(super) const CHECKPOINTS: u64 = 2 * crate::MAX_TURN_ROUNDS as u64;
 
 /// Tokens a request is read in at a time (`llama-server`'s own default).
 const BATCH: u64 = 512;
@@ -582,7 +585,7 @@ mod tests {
         );
         assert_eq!(
             windows(&hybrid_27b(), 16_841),
-            [8_192, 8_192, 20_480, 118_784]
+            [8_192, 8_192, 8_192, 118_784]
         );
         assert_eq!(
             windows(&hybrid_35b_a3b(), 20_480),
