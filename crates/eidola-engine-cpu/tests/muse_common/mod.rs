@@ -1,0 +1,395 @@
+//! Shared harness: the serving core's engine over the Muse CPU executor on the model
+//! crate's committed synthetic fixtures (six layers, two of them global, a 16-position
+//! window; NVFP4 and BF16), with every row checked against the dense oracle and the memory
+//! checked after every step.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
+use eidola_engine::kv::CachePolicy;
+use eidola_engine::sampling::{SamplingParams, mix64};
+use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
+use eidola_engine::spec::{Bucket, ModelSpec};
+use eidola_engine_cpu::muse::{
+    MuseCpuExecutor, MuseCpuExecutorConfig, MuseDenseOracle, MuseDenseRun, RowRecord,
+};
+use eidola_engine_model::WeightSet;
+use eidola_engine_model::muse::{MuseConfig, MuseModel, model_of};
+
+/// Deterministic test RNG (SplitMix64).
+pub struct TestRng(pub u64);
+
+impl TestRng {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mix64(self.0)
+    }
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    pub fn chance(&mut self, p: f64) -> bool {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64 <= p
+    }
+    pub fn var_tokens(&mut self, min: usize, extra: u64, vocab: u32) -> Vec<u32> {
+        let n = min + self.below(extra) as usize;
+        self.tokens(n, vocab)
+    }
+    pub fn tokens(&mut self, n: usize, vocab: u32) -> Vec<u32> {
+        (0..n).map(|_| self.below(vocab as u64) as u32).collect()
+    }
+}
+
+/// Raises the soft memory-lock limit to the hard one, so the host tier's locked pools
+/// fit; never lowers it.
+pub fn allow_memlock() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let l = getrlimit(Resource::Memlock);
+    if l.current.is_some() && l.current != l.maximum {
+        let _ = setrlimit(
+            Resource::Memlock,
+            Rlimit {
+                current: l.maximum,
+                maximum: l.maximum,
+            },
+        );
+    }
+}
+
+/// Serializes the tests of one binary that build executors with a host tier.
+pub fn memlock_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    allow_memlock();
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lineage of client key `[n; 32]` under a fixed boot key.
+pub fn salt(n: u8) -> Lineage {
+    SaltDeriver::with_boot_key(BootKey::from_bytes([0; 32])).lineage(&CacheKey::from_bytes([n; 32]))
+}
+
+/// Token ids prompts are drawn from: every id below the vision placeholders.
+pub const VOCAB: u32 = 500;
+/// The fixtures' image placeholder.
+pub const IMAGE: u32 = 500;
+/// Token ids the executor may emit: the fixtures' whole vocabulary.
+pub const SAMPLEABLE: u32 = 512;
+/// The global group and the sliding one.
+pub const GLOBAL: u32 = 0;
+pub const SLIDING: u32 = 1;
+
+pub fn fixture_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eidola-engine-model/tests/fixtures")
+        .join(name)
+}
+
+/// The fixture `name`, its configuration passed through `configure`.
+pub fn load(name: &str, configure: impl FnOnce(MuseConfig) -> MuseConfig) -> Arc<MuseModel> {
+    let store = Arc::new(WeightSet::open_dir(&fixture_dir(name)).unwrap());
+    Arc::new(model_of(store, |c| Ok(configure(c))).unwrap())
+}
+
+pub const FIXTURES: [&str; 2] = ["muse_tiny", "muse_tiny_bf16"];
+
+/// Both fixtures, NVFP4 first.
+pub fn fixtures() -> [Arc<MuseModel>; 2] {
+    static MODELS: OnceLock<[Arc<MuseModel>; 2]> = OnceLock::new();
+    MODELS
+        .get_or_init(|| FIXTURES.map(|name| load(name, |c| c)))
+        .clone()
+}
+
+/// Blocks of 4, `blocks` global and `window_blocks` sliding ones, 32 slots.
+pub fn exec_config(blocks: u32, window_blocks: u32) -> MuseCpuExecutorConfig {
+    let bucket = |max_seqs, max_tokens| Bucket {
+        max_seqs,
+        max_tokens,
+    };
+    MuseCpuExecutorConfig {
+        block_size: 4,
+        num_blocks: blocks,
+        window_blocks,
+        host_blocks: 0,
+        num_state_slots: 32,
+        max_model_len: 1024,
+        buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
+        sampleable_vocab_size: SAMPLEABLE,
+        record: true,
+    }
+}
+
+/// Prefill in chunks of at most `chunk`.
+pub fn chunked(chunk: u32) -> SchedulerConfig {
+    SchedulerConfig {
+        max_batched_tokens: 256,
+        max_seqs: 32,
+        max_prefill_chunk: chunk,
+        eos_token_ids: Vec::new(),
+        speculative: false,
+        cache: CachePolicy::default(),
+        sweep_interval_ms: 1000,
+    }
+}
+
+pub fn request(
+    id: u64,
+    prompt: Vec<u32>,
+    params: SamplingParams,
+    max_tokens: u32,
+    cache: CacheScope,
+) -> Request {
+    Request {
+        id,
+        prompt,
+        sampling: params,
+        max_tokens,
+        required_cached_tokens: 0,
+        generated_spans: Vec::new(),
+        stop_token_ids: Vec::new(),
+        cache,
+    }
+}
+
+pub fn keyed(n: u8) -> CacheScope {
+    CacheScope::Keyed(salt(n))
+}
+
+pub fn params(i: u64) -> SamplingParams {
+    match i % 3 {
+        0 => SamplingParams::greedy(),
+        1 => SamplingParams::random(1.0, 1000 + i).unwrap(),
+        _ => SamplingParams::new(0.7, 8, 0.9, 0.05, 2000 + i).unwrap(),
+    }
+}
+
+pub fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Dense runs keyed by token sequence; any extension of a record's tokens serves it.
+#[derive(Default)]
+pub struct DenseCache(Vec<(Vec<u32>, Arc<MuseDenseRun>)>);
+
+impl DenseCache {
+    pub fn get(&mut self, oracle: &MuseDenseOracle, tokens: &[u32]) -> Arc<MuseDenseRun> {
+        if let Some((_, r)) = self.0.iter().find(|(t, _)| t.starts_with(tokens)) {
+            return r.clone();
+        }
+        let r = Arc::new(oracle.run(tokens).unwrap());
+        self.0.push((tokens.to_vec(), r.clone()));
+        r
+    }
+}
+
+/// What [`Harness::check_all`] checked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Checked {
+    pub records: usize,
+    pub rows: usize,
+}
+
+pub struct Harness {
+    pub eng: Engine<MuseCpuExecutor>,
+    pub spec: ModelSpec,
+    pub model: Arc<MuseModel>,
+    pub now: u64,
+    pub outputs: HashMap<u64, Vec<u32>>,
+    pub finished: HashMap<u64, FinishReason>,
+    pub cached: HashMap<u64, u32>,
+    pub prompts: HashMap<u64, (Vec<u32>, SamplingParams)>,
+    pub records: Vec<RowRecord>,
+}
+
+impl Harness {
+    pub fn new(model: Arc<MuseModel>, cfg: MuseCpuExecutorConfig, sched: SchedulerConfig) -> Self {
+        let exec = MuseCpuExecutor::new(model.clone(), cfg);
+        let spec = eidola_engine::executor::Executor::spec(&exec).clone();
+        Self {
+            eng: Engine::new(exec, sched).expect("valid configuration"),
+            spec,
+            model,
+            now: 0,
+            outputs: HashMap::new(),
+            finished: HashMap::new(),
+            cached: HashMap::new(),
+            prompts: HashMap::new(),
+            records: Vec::new(),
+        }
+    }
+
+    pub fn oracle(&self) -> MuseDenseOracle<'_> {
+        MuseDenseOracle {
+            model: &self.model,
+            sampleable_vocab_size: self.spec.sampleable_vocab_size,
+        }
+    }
+
+    pub fn submit(&mut self, req: Request) {
+        self.outputs.insert(req.id, Vec::new());
+        self.prompts
+            .insert(req.id, (req.prompt.clone(), req.sampling));
+        self.eng.submit(req).expect("submit");
+    }
+
+    /// The memory scan: invariants, zero on free (blocks), reset
+    /// slots holding nothing, idle blocks ciphertext, the host tier.
+    pub fn check(&self) {
+        let kv = self.eng.kv();
+        let exec = self.eng.executor();
+        kv.check_invariants();
+        kv.check_no_reservations();
+        let pending = kv.pending_zeros();
+        for (g, b) in kv.free_block_set() {
+            if !pending.contains(&(g, b)) {
+                assert!(
+                    exec.block_is_zero(g, b),
+                    "free block {g}/{b} holds data with no zero pending"
+                );
+            }
+        }
+        let resets = kv.pending_slot_resets();
+        for slot in kv.free_slot_set() {
+            if !resets.contains(&slot) {
+                assert!(
+                    exec.slot_state_is_zero(slot),
+                    "free slot {slot} holds model state with no reset pending"
+                );
+            }
+        }
+        let idle = kv.idle_blocks();
+        let crypts = kv.pending_crypts();
+        let transfers = kv.pending_transfers();
+        let landing: std::collections::BTreeSet<(u32, u32)> = transfers
+            .iter()
+            .filter(|t| !t.3)
+            .map(|t| (t.0, t.1))
+            .collect();
+        let demoting: std::collections::BTreeSet<(u32, u32)> = transfers
+            .iter()
+            .filter(|t| t.3)
+            .map(|t| (t.0, t.2))
+            .collect();
+        let host_zeros = kv.pending_host_zeros();
+        for (g, hb) in kv.free_host_set() {
+            if !host_zeros.contains(&(g, hb)) {
+                assert!(
+                    exec.host_block_is_zero(g, hb),
+                    "free host block {g}/{hb} holds data with no zero pending"
+                );
+            }
+        }
+        for (g, hb) in kv.host_cache_blocks() {
+            if !demoting.contains(&(g, hb)) {
+                assert!(
+                    exec.host_block_is_encrypted(g, hb),
+                    "held host block {g}/{hb} holds no ciphertext"
+                );
+            }
+        }
+        for (g, b) in kv.cache_blocks().union(&kv.sequence_blocks()) {
+            if landing.contains(&(*g, *b)) {
+                continue;
+            }
+            let want = idle.contains(&(*g, *b));
+            let device = exec.block_is_encrypted(*g, *b);
+            match crypts.get(&(*g, *b)) {
+                Some(&encrypt) => assert!(
+                    encrypt == want && device != want,
+                    "block {g}/{b}: queued crypt disagrees with its state"
+                ),
+                None => assert_eq!(device, want, "block {g}/{b}: encryption != idle"),
+            }
+        }
+    }
+
+    pub fn flush(&mut self) {
+        self.eng.flush().expect("flush");
+        self.check();
+    }
+
+    pub fn step(&mut self) {
+        for e in self.eng.step(self.now).expect("step") {
+            self.outputs.entry(e.id).or_default().extend(&e.tokens);
+            if let Some(f) = e.finish {
+                assert!(self.finished.insert(e.id, f).is_none(), "finished twice");
+                self.cached.insert(e.id, e.cached_prompt_tokens);
+            }
+        }
+        self.records.extend(self.eng.executor().take_records());
+        self.check();
+    }
+
+    pub fn run(&mut self) {
+        let mut guard = 0;
+        while self.eng.unfinished() > 0 {
+            self.step();
+            self.now += 1;
+            guard += 1;
+            assert!(guard < 1_000_000, "no progress");
+        }
+    }
+
+    /// Runs one request to completion, flushes, and returns its output.
+    pub fn run_one(&mut self, req: Request) -> Vec<u32> {
+        let id = req.id;
+        self.submit(req);
+        self.run();
+        self.flush();
+        self.outputs[&id].clone()
+    }
+
+    /// Cache blocks group `group` holds.
+    pub fn held(&self, group: u32) -> usize {
+        let blocks = self.eng.kv().cache_blocks();
+        blocks.iter().filter(|(g, _)| *g == group).count()
+    }
+
+    /// Checks every finished output against dense generation and every row of every step
+    /// against the dense oracle, bit for bit: the logits at every position it computed and
+    /// the token it produced.
+    pub fn check_all(&mut self) -> Checked {
+        let mut cache = DenseCache::default();
+        let mut sum = Checked::default();
+        let records = std::mem::take(&mut self.records);
+        let oracle = self.oracle();
+        let mut ids: Vec<u64> = self.finished.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if self.finished[&id] == FinishReason::Cancelled {
+                continue;
+            }
+            let (prompt, p) = &self.prompts[&id];
+            let out = &self.outputs[&id];
+            let all = [&prompt[..], out].concat();
+            let dense = cache.get(&oracle, &all);
+            if let Err(pos) = oracle.check_generation(&dense, prompt.len(), out, p) {
+                panic!("request {id}: output diverges from dense generation at {pos}");
+            }
+        }
+        for r in &records {
+            let dense = cache.get(&oracle, &r.tokens);
+            assert_eq!(r.target_logits.len(), r.num_tokens as usize);
+            for (pos, l) in &r.target_logits {
+                assert_eq!(
+                    bits(l),
+                    bits(dense.target(*pos)),
+                    "slot {} context {} n {}: logits at {pos}",
+                    r.slot,
+                    r.context_len,
+                    r.num_tokens
+                );
+                sum.rows += 1;
+            }
+            if let [token] = r.produced[..] {
+                let p = r.context_len + r.num_tokens - 1;
+                assert_eq!(token, oracle.sample(&dense, p, &r.sampling), "after {p}");
+            }
+            sum.records += 1;
+        }
+        sum
+    }
+}
