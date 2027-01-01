@@ -49,6 +49,7 @@
 #![allow(dead_code)]
 
 pub mod engine;
+pub mod items;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,6 +97,38 @@ pub fn strict_gateway_read(body: &[u8]) -> Result<(), String> {
     check_subset(&request, shape.values)
         .map(|_| ())
         .map_err(|r| format!("{}: {}", r.param, r.error))
+}
+
+/// [`strict_gateway_read`] for a request for items.
+pub fn strict_items_read(body: &[u8]) -> Result<eidola_common::items::Request, String> {
+    let shape =
+        eidola_common::engine_protocol::check_request_json(body).map_err(|e| e.to_string())?;
+    let request: eidola_common::items::Request =
+        serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    eidola_common::items::check(&request, shape.values)
+        .map_err(|r| format!("{}: {}", r.param, r.error))?;
+    Ok(request)
+}
+
+/// What the answer to a request for `model` names as its model.
+fn items_model(config: &MockConfig, model: &str) -> String {
+    if let Some(named) = config.answers_as {
+        return named.to_string();
+    }
+    if let Some(at) = model.find("sha256:") {
+        return model[at..].to_string();
+    }
+    let catalog: serde_json::Value = serde_json::from_str(&models_body(config)).unwrap();
+    let sha256 = catalog["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["id"] == model)
+        .and_then(|row| row["sha256"].as_str());
+    match sha256 {
+        Some(sha256) => format!("sha256:{sha256}"),
+        None => model.to_string(),
+    }
 }
 
 /// The form [`ChatBehavior::ToolCallArguments`] gives a call's
@@ -935,6 +968,13 @@ pub struct MockConfig {
     /// `false` — the default — answers it as the gateway does: every
     /// completion a behaviour writes goes out as a stream.
     pub ignores_stream: bool,
+    /// Whether an answer of items comes with a `replay`, which says each
+    /// item's text alone encodes to its tokens.
+    pub replays: bool,
+    /// The answers the first requests for items are given, one each.
+    pub items_script: Arc<std::sync::Mutex<std::collections::VecDeque<items::Script>>>,
+    /// The model an answer of items names, where it is not the one asked.
+    pub answers_as: Option<&'static str>,
     /// The `(value, scale_factor)` of [`MODEL`]'s cached-prompt rate, which
     /// `GET /v1/models` publishes as `pricing.per_cached_prompt_token`.
     /// `None` — the default — publishes none: the model sells no cached rate
@@ -1283,6 +1323,9 @@ impl Default for MockConfig {
         Self {
             chat: ChatBehavior::OkBlocking,
             ignores_stream: false,
+            replays: false,
+            items_script: Arc::default(),
+            answers_as: None,
             router: RouterBehavior::Passthrough,
             summary: SummaryBehavior::Passthrough,
             refund: RefundMode::Succeed,
@@ -1557,6 +1600,7 @@ impl MockServer {
     /// or evicted every entry.
     pub fn evict_engine_cache(&self) {
         self.issuer.engine_cache.lock().unwrap().clear();
+        self.issuer.replayed.lock().unwrap().clear();
     }
     /// The issuance endpoint's switches (see [`MockConfig::issuance`]).
     pub fn issuance_knobs(&self) -> IssuanceKnobs {
@@ -1694,6 +1738,18 @@ impl MockServer {
         self.models_hits.load(Ordering::SeqCst)
     }
     /// The recorded chat request bodies (see `chat_bodies`).
+    /// [`Self::evict_engine_cache`], to be called from elsewhere.
+    pub fn evictor(&self) -> impl Fn() + Send + Sync + use<> {
+        let issuer = self.issuer.clone();
+        move || {
+            issuer.engine_cache.lock().unwrap().clear();
+            issuer.replayed.lock().unwrap().clear();
+        }
+    }
+    pub fn items_bodies(&self) -> Vec<serde_json::Value> {
+        self.issuer.items_bodies.lock().unwrap().clone()
+    }
+    /// Every paid request's chat form, whichever API it was sent by.
     pub fn chat_bodies(&self) -> Vec<serde_json::Value> {
         self.chat_bodies.lock().unwrap().clone()
     }
@@ -2150,6 +2206,11 @@ struct Issuer {
     contract_refusals: std::sync::Mutex<Vec<String>>,
     /// What the caching engine served, by key ([`MockConfig::engine_prompt_tokens`]).
     engine_cache: std::sync::Mutex<Vec<EngineEntry>>,
+    /// The bodies of the requests for items, as they came but for their
+    /// credentials.
+    items_bodies: std::sync::Mutex<Vec<serde_json::Value>>,
+    /// The answers given with a `replay`.
+    replayed: std::sync::Mutex<Vec<items::Replayed>>,
     /// Each spend's part of its request's refused charge, by nullifier: the
     /// request fee allocated across the request's inputs in input order, as
     /// the gateway allocates a charge. What a recovery of that spend charges
@@ -2230,6 +2291,8 @@ impl Issuer {
             blocking_asks: AtomicU64::new(0),
             contract_refusals: std::sync::Mutex::new(Vec::new()),
             engine_cache: std::sync::Mutex::new(Vec::new()),
+            items_bodies: std::sync::Mutex::new(Vec::new()),
+            replayed: std::sync::Mutex::new(Vec::new()),
             refused_charges: std::sync::Mutex::new(std::collections::HashMap::new()),
             declared_refusals: AtomicU64::new(0),
             declaration_mismatches: AtomicU64::new(0),
@@ -2898,6 +2961,72 @@ async fn handle_conn(
             }
             handle_refund(&mut stream, &issuer, &config, input, attempt).await?;
         }
+        ("POST", "/v1/responses") => {
+            let request = match strict_items_read(&req.body) {
+                Ok(request) => Arc::new(request),
+                Err(refusal) => {
+                    issuer
+                        .contract_refusals
+                        .lock()
+                        .unwrap()
+                        .push(refusal.clone());
+                    return write_json(&mut stream, 400, &error_body(&refusal)).await;
+                }
+            };
+            let body: serde_json::Value = serde_json::from_slice(&req.body)?;
+            issuer.items_bodies.lock().unwrap().push({
+                let mut body = body.clone();
+                body.as_object_mut().unwrap().remove("credentials");
+                body
+            });
+            let chat = items::as_chat(&body, &request);
+            chat_raw_bodies.lock().unwrap().push(req.body.clone());
+            let (arm, ours) = items::pair().await?;
+            let relay = items::Relay {
+                model: items_model(&config, &request.model),
+                script: config.items_script.lock().unwrap().pop_front(),
+                replays: config.replays,
+            };
+            let answered = Box::pin(items::ASKED.scope(
+                request.clone(),
+                handle_conn(
+                    arm,
+                    role,
+                    issuer.clone(),
+                    config.clone(),
+                    chat_hits,
+                    chat_bodies,
+                    chat_raw_bodies,
+                    chat_auths,
+                    chat_auth_values,
+                    chat_spends,
+                    refund_hits,
+                    models_hits,
+                ),
+            ));
+            let (answered, relayed) = tokio::join!(
+                answered,
+                items::relay(
+                    ours,
+                    &chat,
+                    req.auth.as_deref(),
+                    &mut stream,
+                    &request,
+                    relay
+                )
+            );
+            answered?;
+            if let Some((items, tokens)) = relayed?
+                && let Some(key) = body["cache_key"].as_str()
+            {
+                issuer.replayed.lock().unwrap().push(items::Replayed {
+                    key: key.to_string(),
+                    tools: request_tools(&chat),
+                    items,
+                    tokens,
+                });
+            }
+        }
         ("POST", "/v1/chat/completions") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
             let is_router = parsed
@@ -2909,9 +3038,14 @@ async fn handle_conn(
                 if let Some(object) = body.as_object_mut() {
                     object.remove("credentials");
                 }
+                if let Some(asked) = items::asked() {
+                    items::note_price(&body, &asked);
+                }
                 chat_bodies.lock().unwrap().push(body);
             }
-            chat_raw_bodies.lock().unwrap().push(req.body.clone());
+            if items::asked().is_none() {
+                chat_raw_bodies.lock().unwrap().push(req.body.clone());
+            }
             chat_auths.lock().unwrap().push(req.auth.is_some());
             chat_auth_values.lock().unwrap().push(req.auth.clone());
             chat_spends
@@ -5177,6 +5311,38 @@ fn engine_declarations(
     let quantum = CACHED_PREFIX_QUANTUM;
     let window = model_context_length(config);
     let mut out = Vec::new();
+    if let Some(asked) = items::asked() {
+        let input = items::without_status(&asked.input);
+        let groups = eidola_common::items::chat_messages(&asked.input);
+        // Every earlier prompt this one begins with, and every earlier prompt
+        // with its answer, by the items that follow it.
+        let prompts = issuer.engine_cache.lock().unwrap();
+        let prompts = prompts
+            .iter()
+            .filter(|e| e.key == key && e.tools == tools && !e.continued)
+            .filter(|e| messages.starts_with(&e.messages))
+            .map(|e| {
+                let next = groups.get(e.messages.len());
+                (e.prompt as u64, next.map_or(input.len(), |m| m.first_item))
+            });
+        let answers = issuer.replayed.lock().unwrap();
+        let answers = answers
+            .iter()
+            .filter(|a| a.key == key && a.tools == tools && input.starts_with(&a.items))
+            .map(|a| (a.tokens, a.items.len()));
+        for (resumed, shared) in prompts.chain(answers) {
+            let cached = resumed.saturating_sub(1) / quantum * quantum;
+            if cached == 0 || resumed > window {
+                continue;
+            }
+            let added: u64 = input[shared..]
+                .iter()
+                .map(|item| (item.priced_bytes() * 2).div_ceil(3) + 8)
+                .sum();
+            out.push((cached, (resumed - cached + added + 32).min(window - cached)));
+        }
+        return out;
+    }
     for entry in issuer.engine_cache.lock().unwrap().iter() {
         if entry.key != key || entry.tools != tools || entry.continued {
             continue;
@@ -5258,8 +5424,11 @@ fn worst_case_cost(config: &MockConfig, request: &serde_json::Value) -> Option<u
     // holds it.
     let length = match request.get("cached_prefix") {
         Some(prefix) => prefix["cached_tokens"].as_u64()? + prefix["new_tokens"].as_u64()?,
-        None => eidola_common::prompt_charge(messages, tools)
-            .chargeable_prompt_tokens()
+        None => items::asked()
+            .map_or_else(
+                || eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens(),
+                |asked| eidola_common::items::prompt_tokens(&asked.input, asked.tools.as_deref()),
+            )
             .min(row.get("context_length")?.as_u64()?),
     };
     let base = row.get("pricing")?;
@@ -5757,6 +5926,14 @@ pub fn test_client() -> eidola_app_core::transport::Client {
     }
 }
 
+/// With `EIDOLA_TEST_WIRE=items`, `core` asks Eidola's routes for items, so
+/// every case runs on the route the app uses once its engines serve it.
+pub fn ask_by_environment(core: &AppCore) {
+    if items::by_default() {
+        core.test_ask_for_items();
+    }
+}
+
 pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) {
     // The injected plain client is built before `AppCore` (which installs the
     // rustls provider), so install it here first. Idempotent across tests.
@@ -5766,6 +5943,7 @@ pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) 
     let data_dir = dir.path().join("data");
     let core =
         AppCore::with_test_http_client(config_dir, data_dir, test_client()).expect("open core");
+    ask_by_environment(&core);
     if let Some(calendar) = config.issuer_calendar {
         core.test_set_issuer_calendar(calendar);
     }
@@ -5788,6 +5966,7 @@ pub fn core_on_host(
         .build()
         .expect("plain http client");
     let core = AppCore::on_host_with_test_http_client(profile, client).expect("open core");
+    ask_by_environment(&core);
     if let Some(calendar) = config.issuer_calendar {
         core.test_set_issuer_calendar(calendar);
     }
@@ -5843,6 +6022,7 @@ pub fn core_behind_shim(
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
+    ask_by_environment(&core);
     if let Some(calendar) = config.issuer_calendar {
         core.test_set_issuer_calendar(calendar);
     }
@@ -5973,6 +6153,7 @@ pub fn reopen_core(dir: &tempfile::TempDir, base_url: &str) -> AppCore {
     let data_dir = dir.path().join("data");
     let core =
         AppCore::with_test_http_client(config_dir, data_dir, test_client()).expect("reopen core");
+    ask_by_environment(&core);
     core.runtime()
         .block_on(core.set_base_url("eidola", base_url.to_string()))
         .expect("set base url");
