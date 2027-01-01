@@ -157,7 +157,7 @@ fn an_interleaved_turn_is_sent_back_item_for_item() {
                 // No tool is registered in a namespace.
                 output(
                     "c2",
-                    "error: unknown tool `sea.lookup` — available tools: lookup",
+                    "error: unknown tool `lookup` in namespace `sea` — available tools: lookup",
                 ),
             ])
             .collect();
@@ -197,6 +197,68 @@ fn an_interleaved_turn_is_sent_back_item_for_item() {
         }
         assert_eq!(mock.contract_refusals(), Vec::<String>::new());
         assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+/// A flat tool whose name is spelled as one within a namespace could be.
+struct Dotted(Arc<std::sync::atomic::AtomicUsize>);
+
+impl eidola_app_core::tools::Tool for Dotted {
+    fn name(&self) -> &str {
+        "sea.lookup"
+    }
+    fn description(&self) -> &str {
+        "Look something up."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+    fn call<'a>(&'a self, _: Value) -> eidola_app_core::tools::ToolFuture<'a> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("ran".into()) })
+    }
+}
+
+/// **A call within a namespace runs no tool of this app's**, which offers
+/// none: not the one its name alone is, nor one whose name both would spell,
+/// nor the one that ends a turn.
+#[test]
+fn a_call_within_a_namespace_runs_no_flat_tool() {
+    run(|| {
+        let decline = eidola_app_core::decline::DECLINE_TOOL_NAME;
+        let mut declines = with(call("c2", "{}"), "namespace", "sea");
+        declines["name"] = json!(decline);
+        let script = [with(call("c1", "{}"), "namespace", "sea"), declines];
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::StreamingWithMetadataRefund,
+            items_script: answers(&round_then_answer(&script)),
+            ..MockConfig::default()
+        });
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counts = ran.clone();
+        let count = move || {
+            counts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        core.register_tool(Arc::new(Lookup(Box::new(count))))
+            .unwrap();
+        core.register_tool(Arc::new(Dotted(ran.clone()))).unwrap();
+        core.register_tool(eidola_app_core::decline::decline_tool())
+            .unwrap();
+        let answer = turn(&core, "When is high tide?", None).unwrap();
+        assert_eq!(answer.content, "Done.");
+        assert!(answer.declined.is_none());
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Sent back as it was called, and told what it named.
+        let bodies = mock.items_bodies();
+        let input = bodies[1]["input"].as_array().unwrap();
+        let round = &input[input.len() - 4..];
+        assert_eq!(round[..2], script);
+        for (output, name) in round[2..].iter().zip(["lookup", decline]) {
+            let said = output["output"].as_str().unwrap();
+            let unknown = format!("error: unknown tool `{name}` in namespace `sea` ");
+            assert!(said.starts_with(&unknown), "{said}");
+        }
     });
 }
 

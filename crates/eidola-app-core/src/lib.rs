@@ -10311,7 +10311,7 @@ impl Inner {
     ) -> Result<Option<ChatResult>, AppError> {
         let calls: Vec<(&str, &str)> = tool_calls
             .iter()
-            .map(|c| (c.name.as_str(), c.arguments.as_str()))
+            .filter_map(|c| Some((c.offered()?, c.arguments.as_str())))
             .collect();
         let Some(reason) = decline::declined_reason(&prep.context.tools, &calls) else {
             return Ok(None);
@@ -20203,8 +20203,11 @@ enum RoundOutcome {
 struct ParsedToolCall {
     /// The call id the `tool` result message must echo.
     id: String,
-    /// The tool name the registry resolves.
+    /// The tool name the registry resolves, where there is no [`Self::namespace`].
     name: String,
+    /// The namespace the tool was named within. This app offers none, so such a
+    /// call names no tool it has ([`Self::offered`]), whatever its name is.
+    namespace: Option<String>,
     /// The call's arguments as one text ([`canonical_arguments`]): what is
     /// executed, persisted in the `tool_use` block and replayed, live or from
     /// history. A text that does not encode an object is never executed: the
@@ -20226,14 +20229,17 @@ impl ParsedToolCall {
             call_id: self.id.clone(),
             name: self.name.clone(),
             arguments: self.arguments.clone(),
-            namespace: None,
+            namespace: self.namespace.clone(),
             tokens: None,
         }
     }
 
-    /// The call an item is, if it is one. A tool named within a namespace is
-    /// none of this app's, which offers none, and is looked up, and not found,
-    /// by both names.
+    /// The name to look the tool up by, if the call can name one of this app's.
+    fn offered(&self) -> Option<&str> {
+        self.namespace.is_none().then_some(self.name.as_str())
+    }
+
+    /// The call an item is, if it is one.
     fn of_item(item: &Item) -> Option<Self> {
         let Item::FunctionCall {
             call_id,
@@ -20247,10 +20253,8 @@ impl ParsedToolCall {
         };
         Some(Self {
             id: call_id.clone(),
-            name: match namespace {
-                Some(namespace) => format!("{namespace}.{name}"),
-                None => name.clone(),
-            },
+            name: name.clone(),
+            namespace: namespace.clone(),
             arguments: arguments.clone(),
             raw: serde_json::Value::Null,
         })
@@ -20311,6 +20315,7 @@ fn parse_tool_call(value: &serde_json::Value) -> Result<ParsedToolCall, AppError
     Ok(ParsedToolCall {
         id: id.to_string(),
         name: name.to_string(),
+        namespace: None,
         arguments,
         raw: replay,
     })
@@ -20761,11 +20766,15 @@ async fn execute_tool_calls(
             });
             continue;
         }
-        let (content, ok) = match registry.get(&call.name) {
+        let (content, ok) = match call.offered().and_then(|name| registry.get(name)) {
             None => (
                 format!(
-                    "error: unknown tool `{}` — available tools: {}",
+                    "error: unknown tool `{}`{} — available tools: {}",
                     call.name,
+                    match &call.namespace {
+                        Some(namespace) => format!(" in namespace `{namespace}`"),
+                        None => String::new(),
+                    },
                     registry.names().join(", ")
                 ),
                 false,
@@ -28530,6 +28539,7 @@ mod tests {
             .map(|i| ParsedToolCall {
                 id: format!("call_{i}"),
                 name: "flood".into(),
+                namespace: None,
                 arguments: EMPTY_ARGUMENTS.into(),
                 raw: serde_json::Value::Null,
             })
@@ -28575,6 +28585,7 @@ mod tests {
             &[ParsedToolCall {
                 id: "call_1".into(),
                 name: "echo".into(),
+                namespace: None,
                 arguments: r#"{"text":"tide"}"#.into(),
                 raw: serde_json::Value::Null,
             }],
