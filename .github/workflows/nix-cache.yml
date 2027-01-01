@@ -69,9 +69,11 @@ jobs:
             runner: ubuntu-24.04
             timeout: 120
             packages: .#eidola-input-mirror .#eidola-gui-linux-nix-archive .#eidola-linux-deb
-          # Its linux-deb-arm64 job: the arm64 `.deb`.
+          # Its linux-deb-arm64 job: the arm64 `.deb`, on that job's runner.
+          # The GUI's final compile needs about 18 GiB, more than GitHub's
+          # arm64 runner has with its swap; this profile has 32 GiB of swap.
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: namespace-profile-eidola-bench-arm-8x16;container.privileged=true
             timeout: 180
             packages: .#eidola-input-mirror .#eidola-linux-deb
     runs-on: ${{ matrix.runner }}
