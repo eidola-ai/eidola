@@ -1751,6 +1751,11 @@ impl Inner {
             // Keys from the environment would be accepted beside this one.
             .env_remove("LLAMA_API_KEY")
             .env_remove("LLAMA_ARG_API_KEY_FILE")
+            // The environment could also have it write conversations or logs to disk.
+            .env_remove("LLAMA_ARG_CACHE_DISK")
+            .env_remove("LLAMA_ARG_KV_OFFLOAD_DIR")
+            .env_remove("LLAMA_ARG_SLOT_SAVE_PATH")
+            .env_remove("LLAMA_ARG_LOG_FILE")
             .args(["--alias", &model_id])
             .args(["-c", &LOCAL_CONTEXT_TOKENS.to_string()])
             .args(["-ngl", "999"])
@@ -2482,8 +2487,8 @@ impl Drop for EngineKeyFile {
 const READINESS_POLL: &str = "a local engine's readiness poll, on loopback";
 
 /// Whether the engine answering on `port` holds `secret` as its key, asked
-/// of `/props`, one of the endpoints the key guards (`/health` and the model
-/// listing are open by design): `Ok(true)` when a request without the key is
+/// of `/props`, one of the endpoints the key guards (`/health` is open by
+/// design): `Ok(true)` when a request without the key is
 /// refused and one with it answers, `Ok(false)` to ask again, and `Err` when
 /// the engine serves a request without the key or refuses its own, which no
 /// retry changes. An engine that serves anyone who reaches its port is never
