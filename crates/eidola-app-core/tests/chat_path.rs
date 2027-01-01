@@ -12999,7 +12999,7 @@ fn request_detail(core: &AppCore, id: &str) -> eidola_app_core::RequestDetail {
 /// REGRESSION: **a streamed turn settles from the refund its metadata event
 /// carried.**
 ///
-/// The server closes a stream with an `eidola.chat.completion.metadata` event
+/// The server closes a stream with a `response.refund` event
 /// carrying the refund, and sends it even when its own best-effort persistence
 /// of that token failed — the arm where recovery can never answer. The turn
 /// used to discard the event and ask recovery anyway, under a comment saying

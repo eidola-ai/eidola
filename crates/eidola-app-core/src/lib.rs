@@ -11024,8 +11024,8 @@ impl Inner {
     /// many later deltas as the provider likes), so they are assembled per call
     /// and read only once the stream closes — see [`ToolCallAssembler`].
     ///
-    /// The Eidola server closes a stream with a metadata event
-    /// (`eidola.chat.completion.metadata`) carrying the refund, ahead of
+    /// The Eidola server closes a stream with its `response.refund` event,
+    /// carrying the refund, ahead of
     /// `[DONE]`, and a stream that never opened carries it in its error body.
     /// Whichever arm the round ends on, the token the server handed over
     /// settles the hold and the `/v1/credentials/refund` recovery endpoint is
@@ -11178,10 +11178,9 @@ impl Inner {
         // chunk or on a trailing one with an empty delta — so it is read off
         // every chunk, before the delta gate, and the last one named wins.
         let mut finish_reason: Option<String> = None;
-        let mut continuable: Option<bool> = None;
 
         // **The refund the server closed the stream with**, if it sent one —
-        // the terminal `eidola.chat.completion.metadata` event, emitted before
+        // the terminal `response.refund` event, emitted before
         // `[DONE]` even when the server's own persistence of that token failed
         // (the one case recovery can never answer) — is the reader's to find.
         let whole_answer::EventsRead {
@@ -11224,9 +11223,6 @@ impl Inner {
 
                 if let Some(reason) = choice_finish_reason(json) {
                     finish_reason = Some(reason.to_string());
-                }
-                if let Some(c) = choice_continuable(json) {
-                    continuable = Some(c);
                 }
 
                 let Some(delta) = json
@@ -11366,12 +11362,10 @@ impl Inner {
         // durable trail (and in `ChatResult`) is what the reader watched
         // arrive. Not from the rest of an answer a continuation resumes: its
         // first line is mid-answer.
-        let (content, text_is_generated) = if continues_an_answer {
-            (full_content, true)
+        let content = if continues_an_answer {
+            full_content
         } else {
-            let stripped = strip_leading_header(&full_content).to_string();
-            let same = stripped == full_content;
-            (stripped, same)
+            strip_leading_header(&full_content).to_string()
         };
 
         // **A stream that stopped without ever saying it was over is a
@@ -11433,7 +11427,8 @@ impl Inner {
             tool_calls,
             tokens,
             truncated,
-            resumable: truncated && continuable == Some(true) && text_is_generated,
+            // No chat completion says whether it can be gone on with.
+            resumable: false,
             returned: None,
         })))
     }
@@ -20682,11 +20677,6 @@ impl ToolCallAssembler {
         self.calls.len()
     }
 
-    /// Whether no call was opened.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.calls.is_empty()
-    }
-
     /// The assembly's failure, if it failed ([`AppError::ToolLoop`]).
     pub(crate) fn failure(&self) -> Option<AppError> {
         self.failure
@@ -22288,18 +22278,6 @@ fn choice_finish_reason(value: &serde_json::Value) -> Option<&str> {
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("finish_reason"))
         .and_then(|v| v.as_str())
-}
-
-/// The engine's `continuable` verdict on the first choice, if it gave one: on a
-/// `length` ending, whether what it gave out can be continued exactly. Read off a
-/// whole chunk or a whole completion body, like [`choice_finish_reason`].
-fn choice_continuable(value: &serde_json::Value) -> Option<bool> {
-    value
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("continuable"))
-        .and_then(|v| v.as_bool())
 }
 
 /// The upstream stopped at the completion ceiling (`finish_reason: "length"`).

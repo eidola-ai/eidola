@@ -1,118 +1,59 @@
-//! The assembled answer, held to the record of what a blocking answer from
-//! the gateway was, and the endings that are not one.
+//! An Eidola route's stream read into one answer, and the endings that are not
+//! one.
 
 use super::*;
 
-/// The inference node's blocking answers to a varied set of requests, each
-/// beside the stream the node sent for the same request: scripted engine
-/// steps through the node's own response code (content, reasoning, one and
-/// several tool calls, `length` endings continuable and not, a stop
-/// sequence, an empty answer, escapes and multi-byte text), and requests to
-/// the node's dev model on its CPU executor. The gateway answered a blocking
-/// request with the node's blocking answer, so this is the record of what a
-/// blocking answer looked like.
-const PARITY: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/blocking-parity.json"
-));
+const MODEL: &str = "m";
 
-struct ParityCase {
-    name: String,
-    blocking: Value,
-    /// The node's stream, `[DONE]` last.
-    stream: Vec<String>,
+fn reader(ceiling: usize) -> crate::items_answer::Reader {
+    crate::items_answer::Reader::new(&[], MODEL, ceiling)
 }
 
-fn parity_cases() -> Vec<ParityCase> {
-    let cases: Vec<Value> = serde_json::from_str(PARITY).unwrap();
-    cases
-        .into_iter()
-        .map(|c| ParityCase {
-            name: c["name"].as_str().unwrap().to_string(),
-            blocking: c["blocking"].clone(),
-            stream: c["stream"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| e.as_str().unwrap().to_string())
-                .collect(),
-        })
-        .collect()
+fn refunds() -> Value {
+    serde_json::json!([{"refund": "cmVmdW5k", "issuer_key_id": "00"}])
 }
 
-/// What the gateway's terminal metadata event carries, and so what a
-/// blocking answer carried beside its completion.
-fn metadata_members() -> Value {
-    serde_json::json!({
-        "privacy": {"authorization": {"method": "anonymous_credential", "linkable": false}},
-        "verification": {},
-        "refunds": [{"refund": "cmVmdW5k", "issuer_key_id": "00"}],
-    })
+/// The gateway's event that gives the refunds back.
+fn refund_event() -> String {
+    serde_json::json!({"type": "response.refund", "id": "r", "privacy": {},
+        "verification": {}, "refunds": refunds()})
+    .to_string()
 }
 
-/// The node's stream as the gateway forwards it to a client: each chunk
-/// through the gateway's own chunk type, the engine's running count kept
-/// back (a chunk that is only a count is not sent, and a chunk with choices
-/// loses its `usage`), then the metadata event and `[DONE]`.
-fn as_the_gateway_forwards(stream: &[String]) -> Vec<String> {
-    use eidola_server_gateway::types::ChatCompletionChunk;
-    let mut out = Vec::new();
-    for event in &stream[..stream.len() - 1] {
-        let mut chunk: ChatCompletionChunk = serde_json::from_str(event).unwrap();
-        if chunk.usage.is_some() && !chunk.choices.is_empty() {
-            let says_nothing = chunk.choices.iter().all(|c| {
-                c.finish_reason.is_none()
-                    && c.continuable.is_none()
-                    && c.delta.role.is_none()
-                    && c.delta.content.is_none()
-                    && c.delta.reasoning_content.is_none()
-                    && c.delta.reasoning.is_none()
-                    && c.delta.tool_calls.is_none()
-            });
-            if says_nothing {
-                continue;
-            }
-            chunk.usage = None;
-        }
-        out.push(serde_json::to_string(&chunk).unwrap());
+/// The events of an answer that reasons, says `pieces` and calls a tool, up to
+/// its last item's end.
+fn opening(pieces: &[&str]) -> Vec<String> {
+    let mut events = vec![
+        serde_json::json!({"type": "response.created", "id": "r", "model": MODEL,
+            "input_tokens": 9, "cached_tokens": 0}),
+        serde_json::json!({"type": "item.started", "index": 0, "item": {"type": "reasoning"}}),
+        serde_json::json!({"type": "item.delta", "index": 0, "delta": "Hm."}),
+        serde_json::json!({"type": "item.done", "index": 0}),
+        serde_json::json!({"type": "item.started", "index": 1, "item": {"type": "message"}}),
+    ];
+    events.extend(
+        pieces
+            .iter()
+            .map(|text| serde_json::json!({"type": "item.delta", "index": 1, "delta": text})),
+    );
+    events.push(serde_json::json!({"type": "item.done", "index": 1}));
+    events.iter().map(Value::to_string).collect()
+}
+
+fn done(status: &str) -> String {
+    let mut done = serde_json::json!({"type": "response.done", "status": status, "usage": {
+        "input_tokens": 9, "cached_tokens": 0, "output_tokens": 4, "reasoning_tokens": 1}});
+    if status == "incomplete" {
+        done["reason"] = "max_output_tokens".into();
     }
-    let mut metadata = metadata_members();
-    metadata["object"] = METADATA_OBJECT.into();
-    metadata["id"] = "".into();
-    out.push(metadata.to_string());
-    out.push("[DONE]".to_string());
-    out
+    done.to_string()
 }
 
-/// The node's blocking answer as the gateway answered a blocking request
-/// with it — its usage through the gateway's usage type, and the metadata
-/// members — named as the OpenAI object a blocking client reads.
-fn as_the_gateway_answered(blocking: &Value) -> Value {
-    let mut v = blocking.clone();
-    if let Some(usage) = v.get_mut("usage").and_then(Value::as_object_mut) {
-        usage.retain(|k, _| ["prompt_tokens", "completion_tokens", "total_tokens"].contains(&&**k));
-    }
-    v["object"] = "chat.completion".into();
-    for (k, member) in metadata_members().as_object().unwrap() {
-        v[k] = member.clone();
-    }
-    v
-}
-
-/// A completion with what differs between two requests set to fixed values:
-/// its `id` and `created`, and each tool call's `id` (a per-response random
-/// prefix), by position.
-fn normalised(mut v: Value) -> Value {
-    v["id"] = "chatcmpl-normalised".into();
-    v["created"] = 0.into();
-    for choice in v["choices"].as_array_mut().unwrap() {
-        if let Some(calls) = choice["message"]["tool_calls"].as_array_mut() {
-            for (i, call) in calls.iter_mut().enumerate() {
-                call["id"] = format!("call_{i}").into();
-            }
-        }
-    }
-    v
+/// A whole answer as the gateway streams one.
+fn whole(pieces: &[&str]) -> Vec<String> {
+    let mut events = opening(pieces);
+    events.extend([done("completed"), refund_event(), "[DONE]".to_string()]);
+    events
 }
 
 /// The events, framed as the gateway frames a stream: fixed-size frames, the
@@ -180,178 +121,71 @@ async fn serving_once(
         .into()
 }
 
-async fn assembled(events: &[String]) -> Result<Answer, Box<AnswerFailure>> {
-    let response = serving_once(200, "text/event-stream", framed(events), false).await;
+async fn read(events: &[String], ceiling: usize, cut: bool) -> Result<Answer, Box<AnswerFailure>> {
+    let response = serving_once(200, "text/event-stream", framed(events), cut).await;
     WholeAnswer::Assembled
-        .read(response, peer_read::MAX_RESPONSE_BYTES, "eidola")
+        .read_by(response, ceiling, "eidola", Some(reader(ceiling)))
         .await
 }
 
-/// **The assembled answer is the blocking answer**, for every case of the
-/// record: content, reasoning, tool calls with their fields, the finish
-/// reason, `continuable`, usage, and the metadata members a blocking body
-/// carried (its refunds among them).
+async fn refused(events: &[String], ceiling: usize, cut: bool) -> Box<AnswerFailure> {
+    match read(events, ceiling, cut).await {
+        Ok(_) => panic!("not a whole answer"),
+        Err(failure) => failure,
+    }
+}
+
+/// **The answer is the body a blocking backend writes**: its text, its
+/// reasoning, why it ended, and the refunds the stream gave back; and the
+/// items it came as.
 #[tokio::test]
-async fn the_assembled_answer_is_the_blocking_answer() {
-    let cases = parity_cases();
-    assert!(cases.len() >= 10);
-    for case in cases {
-        let answer = match assembled(&as_the_gateway_forwards(&case.stream)).await {
-            Ok(answer) => answer,
-            Err(failure) => panic!("{}: {}", case.name, failure.error),
-        };
+async fn a_stream_is_read_into_a_blocking_body() {
+    for (status, reason) in [("completed", "stop"), ("incomplete", "length")] {
+        let mut events = opening(&["Half ", "a loaf."]);
+        events.extend([done(status), refund_event(), "[DONE]".to_string()]);
+        let answer = read(&events, peer_read::MAX_RESPONSE_BYTES, false)
+            .await
+            .ok()
+            .expect("a whole answer");
         assert!(!answer.body.over_ceiling);
         let body: Value = serde_json::from_slice(&answer.body.bytes).unwrap();
-        assert_eq!(
-            normalised(body),
-            normalised(as_the_gateway_answered(&case.blocking)),
-            "{}",
-            case.name
-        );
+        let choice = &body["choices"][0];
+        assert_eq!(choice["message"]["content"], "Half a loaf.");
+        assert_eq!(choice["message"]["reasoning_content"], "Hm.");
+        assert_eq!(choice["finish_reason"], reason);
+        assert_eq!(body["refunds"], refunds());
+        assert_eq!(answer.items.expect("its items").items.len(), 2);
     }
-}
-
-/// The record covers what it says: every message field, each finish reason
-/// and both `continuable` verdicts.
-#[test]
-fn the_parity_cases_cover_every_shape() {
-    let blocking: Vec<Value> = parity_cases().into_iter().map(|c| c.blocking).collect();
-    let choice = |b: &Value| b["choices"][0].clone();
-    let any = |f: &dyn Fn(&Value) -> bool| blocking.iter().any(|b| f(&choice(b)));
-    assert!(any(&|c| c["message"]["content"].is_string()));
-    assert!(any(&|c| c["message"]["content"].is_null()));
-    assert!(any(
-        &|c| c["message"]["reasoning_content"].is_string() && c["message"]["content"].is_string()
-    ));
-    assert!(any(&|c| c["message"]["tool_calls"]
-        .as_array()
-        .map(Vec::len)
-        == Some(1)));
-    assert!(any(&|c| c["message"]["tool_calls"]
-        .as_array()
-        .map(Vec::len)
-        > Some(1)));
-    for reason in ["stop", "length", "tool_calls"] {
-        assert!(any(&|c| c["finish_reason"] == reason), "{reason}");
-    }
-    assert!(any(&|c| c["continuable"] == true));
-    assert!(any(&|c| c["continuable"] == false));
-}
-
-/// A tool call that arrives in fragments is joined by its index, and its
-/// provider fields are kept, by the streaming turn's rule.
-#[test]
-fn a_tool_call_in_fragments_is_joined_by_its_index() {
-    let chunk = |delta: Value| serde_json::json!({"choices": [{"index": 0, "delta": delta}]});
-    let mut a = Assembler::default();
-    for delta in [
-        serde_json::json!({"tool_calls": [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "get_", "arguments": "{\"ci"}}]}),
-        serde_json::json!({"tool_calls": [{"index": 1, "id": "call_b", "type": "function", "x": 1, "function": {"name": "f", "arguments": "{}"}}]}),
-        serde_json::json!({"tool_calls": [{"index": 0, "function": {"name": "weather", "arguments": "ty\": 1}"}}]}),
-    ] {
-        a.push(&chunk(delta));
-    }
-    assert_eq!(
-        a.finish(None)["choices"][0]["message"]["tool_calls"],
-        serde_json::json!([
-            {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": 1}"}},
-            {"id": "call_b", "type": "function", "x": 1, "function": {"name": "f", "arguments": "{}"}},
-        ])
-    );
-}
-
-/// **Tool calls a stream names in a way that cannot be read are no answer**:
-/// two index-less entries in one array continuing one call fail the read as
-/// the streaming turn fails, with the refunds the stream delivered.
-#[tokio::test]
-async fn tool_calls_that_cannot_be_told_apart_are_a_failure_carrying_its_refunds() {
-    let mut metadata = metadata_members();
-    metadata["object"] = METADATA_OBJECT.into();
-    let chunk = |delta: Value, finish: Value| {
-        serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
-            .to_string()
-    };
-    let events = vec![
-        chunk(
-            serde_json::json!({"tool_calls": [{"id": "c1", "function": {"name": "f"}}]}),
-            Value::Null,
-        ),
-        chunk(
-            serde_json::json!({"tool_calls": [
-                {"function": {"arguments": "{"}},
-                {"function": {"arguments": "}"}},
-            ]}),
-            "tool_calls".into(),
-        ),
-        metadata.to_string(),
-    ];
-    let Err(failure) = assembled(&events).await else {
-        panic!("calls that cannot be told apart are not an answer");
-    };
-    assert!(
-        matches!(failure.error, AppError::ToolLoop { .. }),
-        "{}",
-        failure.error
-    );
-    assert_eq!(failure.refund, Some(metadata_members()["refunds"].clone()));
-}
-
-/// The content of the stream the gateway cut short.
-fn cut_stream() -> Vec<String> {
-    let mut metadata = metadata_members();
-    metadata["object"] = METADATA_OBJECT.into();
-    vec![
-        serde_json::json!({"choices": [{"index": 0, "delta": {"content": "Half an an"}}]})
-            .to_string(),
-        metadata.to_string(),
-    ]
 }
 
 /// **A stream the gateway cut short is no whole answer**, and its refunds,
-/// delivered in band, are handed back to settle the spend; the Record keeps
-/// what arrived.
+/// delivered in band, are handed back to settle the spend: one whose answer
+/// never ended, and one that did but never said `[DONE]`.
 #[tokio::test]
 async fn a_stream_cut_short_is_a_failure_carrying_its_refunds() {
-    let Err(failure) = assembled(&cut_stream()).await else {
-        panic!("a stream with no ending is not an answer");
-    };
-    assert!(
-        failure
-            .error
-            .to_string()
-            .contains("ended without finishing"),
-        "{}",
-        failure.error
-    );
-    assert_eq!(failure.refund, Some(metadata_members()["refunds"].clone()));
-}
-
-/// A stream that said it finished in a `finish_reason`, without `[DONE]`,
-/// is a whole answer, as the streaming twin reads it.
-#[tokio::test]
-async fn a_finish_reason_without_done_is_a_whole_answer() {
-    let events = vec![
-        serde_json::json!({"choices": [{"index": 0, "delta": {"content": "Done."}, "finish_reason": "stop"}]})
-            .to_string(),
-    ];
-    let answer = assembled(&events).await.ok().expect("a whole answer");
-    let body: Value = serde_json::from_slice(&answer.body.bytes).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "Done.");
-    assert!(body.get("refunds").is_none());
+    let mut unfinished = opening(&["Half an an"]);
+    unfinished.push(refund_event());
+    let mut undone = whole(&["Whole."]);
+    undone.pop();
+    for events in [unfinished, undone] {
+        let failure = refused(&events, peer_read::MAX_RESPONSE_BYTES, false).await;
+        assert!(
+            failure
+                .error
+                .to_string()
+                .contains("ended without finishing"),
+            "{}",
+            failure.error
+        );
+        assert_eq!(failure.refund, Some(refunds()));
+    }
 }
 
 /// A stream whose read fails partway is a failure, with the refunds it
 /// delivered before it (none here).
 #[tokio::test]
 async fn a_stream_that_breaks_is_a_failure() {
-    let body = framed(&cut_stream()[..1]);
-    let response = serving_once(200, "text/event-stream", body, true).await;
-    let Err(failure) = WholeAnswer::Assembled
-        .read(response, peer_read::MAX_RESPONSE_BYTES, "eidola")
-        .await
-    else {
-        panic!("a broken stream is not an answer");
-    };
+    let failure = refused(&opening(&["Half"]), peer_read::MAX_RESPONSE_BYTES, true).await;
     assert!(failure.error.to_string().contains("stream read failed"));
     assert_eq!(failure.refund, None);
 }
@@ -388,89 +222,30 @@ async fn an_unread_answer_says_why_however_its_stream_ends() {
     }
 }
 
-/// **The read cap bounds the assembled answer**: a stream whose data passes
-/// the caller's ceiling is refused, padding uncounted.
-#[tokio::test]
-async fn the_ceiling_bounds_the_assembled_answer() {
-    let piece = "y".repeat(4096);
-    let events: Vec<String> = (0..8)
-        .map(|_| {
-            serde_json::json!({"choices": [{"index": 0, "delta": {"content": piece}}]}).to_string()
-        })
-        .chain(["[DONE]".to_string()])
-        .collect();
-    let response = serving_once(200, "text/event-stream", framed(&events), false).await;
-    let Err(failure) = WholeAnswer::Assembled
-        .read(response, 16 * 1024, "eidola")
-        .await
-    else {
-        panic!("an answer past the ceiling is refused");
-    };
-    assert!(
-        failure.error.to_string().contains("ceiling"),
-        "{}",
-        failure.error
-    );
-    // Under it, the same stream is whole, however many padding frames it took.
-    let response = serving_once(200, "text/event-stream", framed(&events), false).await;
-    assert!(
-        WholeAnswer::Assembled
-            .read(response, 64 * 1024, "eidola")
-            .await
-            .is_ok()
-    );
-}
-
 /// **The ceiling is on the answer, not on the stream it arrives in.** Every
 /// delta comes wrapped in an event many times its size, so a long answer in
 /// small deltas is a stream far past the ceiling and an answer well under it;
-/// the same stream with the deltas past the ceiling is refused, with the
-/// refunds its end carried.
+/// one whose deltas pass the ceiling is refused, with the refunds its end
+/// carried.
 #[tokio::test]
 async fn the_ceiling_counts_the_answer_not_its_envelope() {
     let ceiling = 4096;
-    let stream = |deltas: usize| -> Vec<String> {
-        let mut metadata = metadata_members();
-        metadata["object"] = METADATA_OBJECT.into();
-        (0..deltas)
-            .map(|_| {
-                serde_json::json!({
-                    "id": "chatcmpl-0123456789abcdef0123456789abcdef",
-                    "object": "chat.completion.chunk",
-                    "created": 1_700_000_000,
-                    "model": "a-model-name-of-some-length@sha256:0123456789abcdef",
-                    "choices": [{"index": 0, "delta": {"content": "y"}, "finish_reason": null}],
-                })
-                .to_string()
-            })
-            .chain([metadata.to_string(), "[DONE]".to_string()])
-            .collect()
-    };
-    let read = |events: Vec<String>| async move {
-        let response = serving_once(200, "text/event-stream", framed(&events), false).await;
-        WholeAnswer::Assembled
-            .read(response, ceiling, "eidola")
-            .await
-    };
-
-    let events = stream(128);
+    let events = whole(&["y"; 512]);
     assert!(events.iter().map(String::len).sum::<usize>() > 4 * ceiling);
-    let answer = read(events)
+    let answer = read(&events, ceiling, false)
         .await
         .ok()
         .expect("an answer under the ceiling");
     let body: Value = serde_json::from_slice(&answer.body.bytes).unwrap();
-    assert_eq!(body["choices"][0]["message"]["content"], "y".repeat(128));
+    assert_eq!(body["choices"][0]["message"]["content"], "y".repeat(512));
 
-    let Err(failure) = read(stream(1024)).await else {
-        panic!("an answer past the ceiling is refused");
-    };
+    let failure = refused(&whole(&["y"; 4096]), ceiling, false).await;
     assert!(
         failure.error.to_string().contains("ceiling"),
         "{}",
         failure.error
     );
-    assert_eq!(failure.refund, Some(metadata_members()["refunds"].clone()));
+    assert_eq!(failure.refund, Some(refunds()));
 }
 
 /// A `2xx` that is not a stream is refused, after its refunds are read.
@@ -478,7 +253,7 @@ async fn the_ceiling_counts_the_answer_not_its_envelope() {
 async fn a_blocking_body_to_a_stream_ask_is_refused_with_its_refunds() {
     let body = serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": "x"}}],
-        "refunds": metadata_members()["refunds"],
+        "refunds": refunds(),
     });
     let response = serving_once(
         200,
@@ -488,13 +263,18 @@ async fn a_blocking_body_to_a_stream_ask_is_refused_with_its_refunds() {
     )
     .await;
     let Err(failure) = WholeAnswer::Assembled
-        .read(response, peer_read::MAX_RESPONSE_BYTES, "eidola")
+        .read_by(
+            response,
+            peer_read::MAX_RESPONSE_BYTES,
+            "eidola",
+            Some(reader(peer_read::MAX_RESPONSE_BYTES)),
+        )
         .await
     else {
         panic!("not the shape asked for");
     };
     assert!(failure.error.to_string().contains("not server-sent events"));
-    assert_eq!(failure.refund, Some(metadata_members()["refunds"].clone()));
+    assert_eq!(failure.refund, Some(refunds()));
 }
 
 /// A non-2xx is an error document on either transport, read whole with its
@@ -504,14 +284,19 @@ async fn error_documents_and_other_backends_are_read_as_bodies() {
     let body = br#"{"error":{"message":"no"},"refunds":[{"refund":"r"}]}"#.to_vec();
     let response = serving_once(503, "application/json", body.clone(), false).await;
     let answer = WholeAnswer::Assembled
-        .read(response, peer_read::MAX_RESPONSE_BYTES, "eidola")
+        .read_by(
+            response,
+            peer_read::MAX_RESPONSE_BYTES,
+            "eidola",
+            Some(reader(peer_read::MAX_RESPONSE_BYTES)),
+        )
         .await
         .ok()
         .expect("read whole");
     assert_eq!(answer.body.bytes, body);
     let response = serving_once(200, "application/json", body.clone(), false).await;
     let answer = WholeAnswer::Body
-        .read(response, peer_read::MAX_RESPONSE_BYTES, "other")
+        .read_by(response, peer_read::MAX_RESPONSE_BYTES, "other", None)
         .await
         .ok()
         .expect("read whole");

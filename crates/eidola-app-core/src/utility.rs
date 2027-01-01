@@ -212,25 +212,19 @@ impl Inner {
             turn_items::message(Role::System, system),
             turn_items::message(Role::User, user),
         ];
-        // A backend that answers chat only as a stream is asked for one, and
-        // its answer assembled into the body read below (`whole_answer`).
+        // A backend that answers only as a stream has its answer read into the
+        // body read below (`whole_answer`).
         let whole = route.upstream.whole_answer();
         let wire = route.wire;
         let body = match wire {
             Wire::Items => {
                 turn_items::request_body(&route.wire_model, &asks, max_completion_tokens, &[], None)
             }
-            Wire::Chat => {
-                let mut body = serde_json::json!({
-                    "model": route.wire_model,
-                    "messages": turn_items::chat_messages(&asks, &Default::default()),
-                    "max_completion_tokens": max_completion_tokens,
-                });
-                if whole.streams() {
-                    body["stream"] = true.into();
-                }
-                body
-            }
+            Wire::Chat => serde_json::json!({
+                "model": route.wire_model,
+                "messages": turn_items::chat_messages(&asks, &Default::default()),
+                "max_completion_tokens": max_completion_tokens,
+            }),
         };
 
         // The spend side runs only for a remote (eidola) target.
