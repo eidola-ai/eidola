@@ -1,4 +1,4 @@
-//! The Muse executor's memory on real bytes: idle blocks of both groups ciphertext and a
+//! The Muse executor's memory on real bytes: idle blocks of every group ciphertext and a
 //! hit after them exact, the host tier round trip, expiry zeroing what the cache held, and
 //! a randomized workload, all under the harness's per-step checks (every free block zero,
 //! every free slot empty, every idle block ciphertext).
@@ -12,12 +12,12 @@ use muse_common::*;
 #[test]
 fn idle_blocks_are_ciphertext_and_a_hit_after_them_is_exact() {
     let g = SamplingParams::greedy();
-    for model in fixtures() {
+    for rig in rigs() {
         let prompt = TestRng(1).tokens(37, VOCAB);
         // The same KV under two keys, each alone in a fresh executor: equal blocks, so
         // what differs between the images is the encryption.
         let run = |key| {
-            let mut h = Harness::new(model.clone(), exec_config(128, 64), chunked(256));
+            let mut h = rig.harness(exec_config(128, 64), chunked(256));
             let out = h.run_one(request(1, prompt.clone(), g, 7, keyed(key)));
             let held = h.eng.kv().cache_blocks();
             let x = h.eng.executor();
@@ -33,7 +33,7 @@ fn idle_blocks_are_ciphertext_and_a_hit_after_them_is_exact() {
         let (mut h, out, one) = run(1);
         let (_, same, two) = run(2);
         assert_eq!(out, same);
-        assert!(h.held(GLOBAL) > 0 && h.held(SLIDING) > 0);
+        assert!(rig.groups().all(|g| h.held(g) > 0));
         for ((at, a), (bt, b)) in one.iter().zip(&two) {
             assert_eq!(at, bt);
             let equal = a.iter().zip(b).filter(|(a, b)| a == b).count();
@@ -42,7 +42,7 @@ fn idle_blocks_are_ciphertext_and_a_hit_after_them_is_exact() {
         let mark = h.eng.executor().crypt_log().len();
         let again = h.run_one(request(2, prompt.clone(), g, 7, keyed(1)));
         assert_eq!((h.cached[&2], again), (36, out));
-        for group in [GLOBAL, SLIDING] {
+        for group in rig.groups() {
             let log = &h.eng.executor().crypt_log()[mark..];
             assert!(log.iter().any(|c| c.1 == group && !c.3), "group {group}");
         }
@@ -52,13 +52,13 @@ fn idle_blocks_are_ciphertext_and_a_hit_after_them_is_exact() {
 }
 
 #[test]
-fn the_host_tier_round_trips_both_groups() {
+fn the_host_tier_round_trips_every_group() {
     let _guard = memlock_guard();
     let g = SamplingParams::greedy();
-    for model in fixtures() {
+    for rig in rigs() {
         let mut cfg = exec_config(30, 22);
         cfg.host_blocks = 64;
-        let mut h = Harness::new(model, cfg, chunked(16));
+        let mut h = rig.harness(cfg, chunked(16));
         let mut rng = TestRng(3);
         let first = rng.tokens(33, VOCAB);
         let out = h.run_one(request(1, first.clone(), g, 6, keyed(1)));
@@ -68,7 +68,7 @@ fn the_host_tier_round_trips_both_groups() {
         let mark = h.eng.executor().transfer_log().len();
         let again = h.run_one(request(9, first, g, 6, keyed(1)));
         assert_eq!((h.cached[&9], again), (32, out));
-        for group in [GLOBAL, SLIDING] {
+        for group in rig.groups() {
             let log = h.eng.executor().transfer_log();
             let moved = |log: &[(u64, u32, u32, u32, bool)], out| {
                 log.iter().any(|t| t.1 == group && t.4 == out)
@@ -82,14 +82,14 @@ fn the_host_tier_round_trips_both_groups() {
 
 #[test]
 fn expiry_zeroes_what_the_cache_held() {
-    for model in fixtures() {
+    for rig in rigs() {
         let mut s = chunked(256);
         s.cache.idle_ttl_ms = 50;
-        let mut h = Harness::new(model, exec_config(128, 64), s);
+        let mut h = rig.harness(exec_config(128, 64), s);
         let prompt = TestRng(4).tokens(31, VOCAB);
         h.run_one(request(1, prompt, SamplingParams::greedy(), 6, keyed(1)));
         let held = h.eng.kv().cache_blocks();
-        assert!(h.held(GLOBAL) > 0 && h.held(SLIDING) > 0);
+        assert!(rig.groups().all(|g| h.held(g) > 0));
         h.now += 1_000;
         h.eng.sweep(h.now).unwrap();
         h.check();
@@ -106,13 +106,14 @@ fn expiry_zeroes_what_the_cache_held() {
 fn a_randomized_workload_keeps_every_invariant() {
     let _guard = memlock_guard();
     let (mut hits, mut preemptions) = (0, 0);
-    for seed in 0..8u64 {
-        let model = fixtures()[seed as usize % 2].clone();
+    let rigs = rigs();
+    for seed in 0..rigs.len() as u64 {
+        let rig = &rigs[seed as usize];
         let mut cfg = exec_config(40 + seed as u32 * 4, 20 + seed as u32 * 2);
         if seed % 4 >= 2 {
             cfg.host_blocks = 48;
         }
-        let mut h = Harness::new(model, cfg, chunked(1 + seed as u32 * 3));
+        let mut h = rig.harness(cfg, chunked(1 + seed as u32 * 3));
         let mut rng = TestRng(seed + 1000);
         let mut prompts: Vec<Vec<u32>> = Vec::new();
         for id in 0..18u64 {
@@ -154,4 +155,15 @@ fn a_randomized_workload_keeps_every_invariant() {
     }
     println!("{hits} hits, {preemptions} preemptions");
     assert!(hits > 0 && preemptions > 0);
+}
+
+#[test]
+#[ignore = "every draft width: see AGENTS.md"]
+fn every_draft_width() {
+    at_every_width(tests![
+        idle_blocks_are_ciphertext_and_a_hit_after_them_is_exact,
+        the_host_tier_round_trips_every_group,
+        expiry_zeroes_what_the_cache_held,
+        a_randomized_workload_keeps_every_invariant,
+    ]);
 }

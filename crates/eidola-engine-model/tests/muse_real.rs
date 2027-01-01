@@ -106,7 +106,9 @@ fn real_checkpoint_matches_the_reference() {
     }
     let anchor = ids(&g, "draft.anchor")[0];
     let width = d.config().block_size - 1;
-    let block = d.draft(&m, &context, anchor, width).unwrap();
+    let block = d
+        .draft(&m, &context, anchor, width, m.config().vocab_size as u32)
+        .unwrap();
     same(&g, "draft.normed", &block.normed.data);
     same(&g, "draft.logits", &block.logits.data);
     assert_eq!(block.candidates.concat(), ids(&g, "draft.candidates"));

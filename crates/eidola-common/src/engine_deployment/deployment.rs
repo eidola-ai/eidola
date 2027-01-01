@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Architecture, CacheConfig, ExecutorSettings, GpuCc, MeasuredConfig, ModelPack, Tee,
+    Architecture, CacheConfig, Executor, ExecutorSettings, GpuCc, MeasuredConfig, ModelPack, Tee,
     WeightsStorage, check_container_gpu_access, check_cvm_image, check_env_names,
     check_gpu_attestation, check_kernels_dir, check_secrets, check_shim_paths, check_weights_pack,
     deployment_env, env, is_safe_component, parse_cvm_version, parse_measured,
@@ -414,6 +414,13 @@ pub fn check_deployment(
 
     // The sidecar, and the weights it records.
     let side = Sidecar::parse(sidecar, sidecar_path)?;
+    check_draft_width(
+        &n(env::DRAFT_TOKENS),
+        side.architecture,
+        measured.executor.kind(),
+        measured.sizing.draft_tokens,
+    )
+    .map_err(|e| format!("{at}: {e}"))?;
     let packs: Vec<ModelPack<'_>> = c
         .packs
         .iter()
@@ -452,6 +459,26 @@ pub fn check_deployment(
         expected_gpus: side.expected_gpus,
         platform: side.platform,
     })
+}
+
+/// A deployment drafts no wider than its own architecture can
+/// ([`Architecture::max_draft_tokens`]): the boot grammar, which does not know
+/// the architecture, holds `setting` only to the widest of any.
+fn check_draft_width(
+    setting: &str,
+    architecture: Architecture,
+    executor: Executor,
+    draft_tokens: u32,
+) -> Result<(), String> {
+    let widest = architecture.max_draft_tokens(executor);
+    if draft_tokens > widest {
+        return Err(format!(
+            "{setting} is {draft_tokens}, but {architecture} drafts at most {widest} with the \
+             {} executor",
+            executor.as_str()
+        ));
+    }
+    Ok(())
 }
 
 impl Deployment {
@@ -1318,11 +1345,57 @@ shim:
         assert!(err.contains("unknown field"), "{err}");
     }
 
+    /// Every architecture drafts at every width up to its own on either
+    /// executor, and one wider is refused, by the boot grammar or by the
+    /// architecture's own check, which is also held to it alone.
+    #[test]
+    fn a_deployment_drafts_no_wider_than_its_architecture() {
+        for architecture in Architecture::ALL {
+            if !architecture.is_implemented() {
+                continue;
+            }
+            for (executor, widest) in [(Executor::Cpu, 8), (Executor::Cuda, 3)] {
+                let check = |k: u32| {
+                    let mut fixture = match executor {
+                        Executor::Cpu => DeploymentFixture::cpu(architecture),
+                        Executor::Cuda => DeploymentFixture::cuda(architecture),
+                    };
+                    fixture.env.insert(env::DRAFT_TOKENS, k.to_string());
+                    check_deployment(
+                        "config",
+                        fixture.config_yaml().as_bytes(),
+                        "sidecar",
+                        fixture.sidecar_json().as_bytes(),
+                    )
+                };
+                for k in 0..=widest {
+                    let d = check(k).unwrap_or_else(|e| panic!("{architecture} at {k}: {e}"));
+                    assert_eq!(d.measured.sizing.draft_tokens, k);
+                }
+                let err = check(widest + 1).unwrap_err();
+                let cap = format!("at most {widest}");
+                assert!(
+                    err.contains("ENGINE_DRAFT_TOKENS") && err.contains(&cap),
+                    "{architecture}: {err}"
+                );
+
+                let own = |k| check_draft_width("DRAFT_TOKENS", architecture, executor, k);
+                own(widest).unwrap();
+                let err = own(widest + 1).unwrap_err();
+                let named = format!("{architecture} drafts at most {widest}");
+                assert!(
+                    err.contains(&named) && err.contains(executor.as_str()),
+                    "{err}"
+                );
+            }
+        }
+    }
+
     /// What the platform does not attest is not pinned: the VM's shape, and
-    /// whether the KV budgets, the host tier and the drafts fit the machine
-    /// or the model, are liveness, so a deployment sized past any machine
-    /// still checks (and its node refuses to boot or serves less). The sizing
-    /// aids say so instead; the platform's own rule, positive values, stays.
+    /// whether the KV budgets and the host tier fit the machine, are liveness,
+    /// so a deployment sized past any machine still checks (and its node
+    /// refuses to boot or serves less). The sizing aids say so instead; the
+    /// platform's own rule, positive values, stays.
     #[test]
     fn sizing_is_not_pinned() {
         let text = std::str::from_utf8(MIMO_CONFIG).unwrap();

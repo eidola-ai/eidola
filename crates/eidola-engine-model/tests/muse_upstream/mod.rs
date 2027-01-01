@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eidola_engine_model::WeightSet;
-use eidola_engine_model::muse::{MuseDrafter, MuseModel, drafter_of, model_of};
+use eidola_engine_model::muse::{MuseConfig, MuseDrafter, MuseModel, drafter_of, model_of};
 use eidola_engine_model::safetensors::SEMANTIC_FILES;
 
 const RECORDED: &str = include_str!("../../golden/muse/upstream-sha256.json");
@@ -62,11 +62,12 @@ pub fn model(layers: usize) -> MuseModel {
 
 /// The checked drafter (`EIDOLA_MUSE_DRAFTER_DIR`).
 pub fn drafter(target: &MuseModel) -> MuseDrafter {
-    drafter_of(
-        checked("EIDOLA_MUSE_DRAFTER_DIR", "drafter"),
-        target.config(),
-    )
-    .unwrap()
+    drafter_for(target.config())
+}
+
+/// The checked drafter for a target configured as `target`.
+pub fn drafter_for(target: &MuseConfig) -> MuseDrafter {
+    drafter_of(checked("EIDOLA_MUSE_DRAFTER_DIR", "drafter"), target).unwrap()
 }
 
 /// Each row's most likely token (the lowest index among equals).

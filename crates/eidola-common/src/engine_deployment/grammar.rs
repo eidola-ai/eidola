@@ -212,6 +212,16 @@ pub enum Executor {
     Cuda,
 }
 
+impl Executor {
+    /// The configuration spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Executor::Cpu => "cpu",
+            Executor::Cuda => "cuda",
+        }
+    }
+}
+
 /// What backs the weights directory, as the measured configuration declares
 /// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,7 +636,7 @@ pub fn parse_measured(
     }
     // The CUDA executor drafts with the model's MTP layers, one per depth:
     // no wider than any implemented architecture ships (a deployment is held
-    // to its own architecture's layers by `deployment::check_deployment`,
+    // to its own architecture's width by `deployment::check_deployment`,
     // and the node to its checkpoint's when it loads).
     if kind == Executor::Cuda && sizing.draft_tokens > caps::CUDA_DRAFT_TOKENS {
         return Err(ConfigError(format!(

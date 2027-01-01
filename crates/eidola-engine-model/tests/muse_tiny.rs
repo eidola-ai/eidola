@@ -216,7 +216,11 @@ fn the_drafter_matches_the_reference_exactly() {
                 f.same(&format!("{name}.context.{i}.values"), &c.values);
             }
             let anchor = f.ids(&format!("{name}.anchor"))[0];
-            let d = f.drafter.draft(&f.model, &context, anchor, 7).unwrap();
+            let vocab = f.model.config().vocab_size as u32;
+            let d = f
+                .drafter
+                .draft(&f.model, &context, anchor, 7, vocab)
+                .unwrap();
             f.same(&format!("{name}.normed"), &d.normed.data);
             assert_eq!(d.candidates.concat(), f.ids(&format!("{name}.candidates")));
             f.same(&format!("{name}.logits"), &d.logits.data);
@@ -224,6 +228,36 @@ fn the_drafter_matches_the_reference_exactly() {
             f.same(&format!("{name}.scores"), &scores);
             assert_eq!(d.drafts, f.ids(&format!("{name}.drafts")), "{name}");
         }
+    }
+}
+
+/// With fewer emittable ids a block is the same block, its candidates the best
+/// below the limit in the same order.
+#[test]
+fn candidates_are_the_best_emittable_ids() {
+    for f in fixtures() {
+        let tokens = f.ids("tokens");
+        let (out, _) = f.run(&tokens, &[tokens.len()]);
+        let context = f.context(&out, &[64]);
+        let anchor = f.ids("draft.anchor")[0];
+        let draft = |emittable| {
+            (f.drafter)
+                .draft(&f.model, &context, anchor, 7, emittable)
+                .unwrap()
+        };
+        let whole = draft(f.model.config().vocab_size as u32);
+        let limit = whole.candidates.concat().into_iter().max().unwrap();
+        let d = draft(limit);
+        assert_eq!(d.normed, whole.normed);
+        let logits = f.model.raw_logits(&d.normed);
+        for (r, got) in d.candidates.iter().enumerate() {
+            let row = &logits.row(r)[..limit as usize];
+            let mut ids: Vec<u32> = (0..limit).collect();
+            ids.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+            assert_eq!(got[..], ids[..4], "{} row {r}", f.name);
+        }
+        assert_ne!(d.candidates, whole.candidates);
+        assert!(d.drafts.iter().all(|&t| t < limit));
     }
 }
 
@@ -248,6 +282,10 @@ fn bad_input_is_refused() {
     }
     let context = f.drafter.new_context();
     for drafts in [0, 8] {
-        assert!(f.drafter.draft(&f.model, &context, 1, drafts).is_err());
+        assert!(f.drafter.draft(&f.model, &context, 1, drafts, v).is_err());
+    }
+    for emittable in [3, v + 1] {
+        let d = f.drafter.draft(&f.model, &context, 1, 7, emittable);
+        assert!(d.is_err(), "4 candidates among {emittable} ids");
     }
 }

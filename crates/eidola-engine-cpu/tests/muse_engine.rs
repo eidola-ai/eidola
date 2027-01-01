@@ -1,15 +1,18 @@
 //! The Muse executor through the real engine on the committed fixtures, NVFP4 and BF16:
 //! the logits at every position every step computed and every produced token equal to the
 //! dense reference forward, bit for bit, across chunk sizes, step budgets, interleavings,
-//! prefix hits, preemption and sequences past the window.
+//! prefix hits, preemption and sequences past the window, without drafting and drafting.
 
 mod muse_common;
 
-use eidola_engine::engine::{CacheScope, FinishReason};
+use std::sync::Arc;
+
+use eidola_engine::engine::{CacheScope, FinishReason, SchedulerConfig};
 use eidola_engine::sampling::{Logits, SamplingParams, argmax};
 use eidola_engine::spec::{AttentionKind, Bucket};
-use eidola_engine_cpu::muse::MuseCpuExecutor;
+use eidola_engine_cpu::muse::{MuseCpuExecutor, MuseCpuExecutorConfig, RowRecord};
 use eidola_engine_model::WeightSet;
+use eidola_engine_model::muse::load_drafter;
 use muse_common::*;
 
 /// The fixtures' golden sequence, four windows long with an image placeholder in it, gives
@@ -25,7 +28,8 @@ fn the_golden_sequence_gives_the_released_codes_logits() {
         let want = golden.get("logits").unwrap().to_f32("logits").unwrap();
         let vocab = model.config().vocab_size;
         for chunk in [1, 7, 256] {
-            let mut h = Harness::new(model.clone(), exec_config(64, 64), chunked(chunk));
+            let rig = undrafted(model.clone());
+            let mut h = rig.harness(exec_config(64, 64), chunked(chunk));
             let g = SamplingParams::greedy();
             h.run_one(request(1, tokens.clone(), g, 1, CacheScope::Private));
             let mut seen = 0;
@@ -41,9 +45,9 @@ fn the_golden_sequence_gives_the_released_codes_logits() {
 
 #[test]
 fn requests_match_the_reference_at_every_chunking() {
-    for model in fixtures() {
+    for rig in rigs() {
         for chunk in [1, 3, 4, 5, 15, 16, 17, 256] {
-            let mut h = Harness::new(model.clone(), exec_config(512, 256), chunked(chunk));
+            let mut h = rig.harness(exec_config(512, 256), chunked(chunk));
             let mut rng = TestRng(chunk as u64);
             for id in 0..6 {
                 let prompt = rng.var_tokens(1, 60, VOCAB);
@@ -66,12 +70,13 @@ fn requests_match_the_reference_at_every_chunking() {
 
 #[test]
 fn interleaved_rows_under_any_budget_match_the_reference() {
-    for model in fixtures() {
+    for rig in rigs() {
         for budget in [8, 13, 64] {
             let mut s = chunked(5);
-            s.max_batched_tokens = budget;
+            // A step holds at least one decode row.
+            s.max_batched_tokens = budget.max(1 + rig.drafts);
             s.max_seqs = 8;
-            let mut h = Harness::new(model.clone(), exec_config(512, 256), s);
+            let mut h = rig.harness(exec_config(512, 256), s);
             let mut rng = TestRng(budget as u64);
             for id in 0..8u64 {
                 let prompt = rng.var_tokens(2, 40, VOCAB);
@@ -92,11 +97,11 @@ fn interleaved_rows_under_any_budget_match_the_reference() {
 /// others, which put it in another slot, other blocks and another row of the step.
 #[test]
 fn a_row_does_not_depend_on_its_batch_mates() {
-    for model in fixtures() {
+    for rig in rigs() {
         let prompt = TestRng(7).tokens(37, VOCAB);
         let g = SamplingParams::greedy();
         let run = |mates: u64| {
-            let mut h = Harness::new(model.clone(), exec_config(512, 256), chunked(6));
+            let mut h = rig.harness(exec_config(512, 256), chunked(6));
             let mut rng = TestRng(8 + mates);
             for id in 10..10 + mates {
                 let n = 3 + rng.below(40) as usize;
@@ -109,15 +114,21 @@ fn a_row_does_not_depend_on_its_batch_mates() {
             h.submit(request(1, prompt.clone(), g, 10, CacheScope::Private));
             h.run();
             let all = [&prompt[..], &h.outputs[&1]].concat();
-            let mine = h.records.iter().filter(|r| all.starts_with(&r.tokens));
+            let host = |r: &RowRecord| r.tokens[..(r.context_len + r.num_tokens) as usize].to_vec();
+            let mine = h.records.iter().filter(|r| all.starts_with(&host(r)));
             let slot = mine.clone().next().unwrap().slot;
-            let logits: Vec<(u32, Vec<u32>)> = mine
+            let logits: Vec<(u32, Vec<u32>)> = (mine.clone())
                 .flat_map(|r| r.target_logits.iter().map(|(p, l)| (*p, bits(l))))
                 .collect();
-            (h.outputs[&1].clone(), logits, slot)
+            let drafted: Vec<_> = mine
+                .map(|r| (r.block.clone(), r.produced.clone()))
+                .collect();
+            (h.outputs[&1].clone(), logits, slot, drafted)
         };
         let alone = run(0);
-        assert_eq!(alone.1.len(), 37 + 10 - 1);
+        if rig.drafts == 0 {
+            assert_eq!(alone.1.len(), 37 + 10 - 1);
+        }
         for mates in [1, 4, 9] {
             let beside = run(mates);
             assert_ne!(beside.2, alone.2, "another slot");
@@ -125,6 +136,7 @@ fn a_row_does_not_depend_on_its_batch_mates() {
                 (&beside.0, &beside.1) == (&alone.0, &alone.1),
                 "{mates} batch-mates changed a row"
             );
+            assert!(beside.3 == alone.3, "{mates} batch-mates changed a draft");
         }
     }
 }
@@ -134,9 +146,9 @@ fn a_row_does_not_depend_on_its_batch_mates() {
 #[test]
 fn prefix_hits_match_the_reference() {
     let g = SamplingParams::greedy();
-    for model in fixtures() {
+    for rig in rigs() {
         for chunk in [5, 256] {
-            let mut h = Harness::new(model.clone(), exec_config(512, 256), chunked(chunk));
+            let mut h = rig.harness(exec_config(512, 256), chunked(chunk));
             let mut rng = TestRng(9);
             let prompt = rng.tokens(42, VOCAB);
             let out = h.run_one(request(1, prompt.clone(), g, 7, keyed(1)));
@@ -165,10 +177,10 @@ fn prefix_hits_match_the_reference() {
 #[test]
 fn sequences_far_past_the_window_run_through_a_small_sliding_pool() {
     let g = SamplingParams::greedy();
-    for model in fixtures() {
+    for rig in rigs() {
         // ⌈15 / 4⌉ + 1 blocks a window.
         let pool = 1 + (4 * 5 + 1) + 64 / 4;
-        let mut h = Harness::new(model, exec_config(512, pool), chunked(64));
+        let mut h = rig.harness(exec_config(512, pool), chunked(64));
         let mut rng = TestRng(60);
         let prompt = rng.tokens(330, VOCAB);
         let out = h.run_one(request(1, prompt.clone(), g, 30, keyed(1)));
@@ -201,7 +213,22 @@ fn a_window_of_2048_positions_matches_the_reference() {
     }];
     let mut s = chunked(200);
     s.max_seqs = 1;
-    let mut h = Harness::new(model, cfg, s);
+    // The drafter's window is its own: 2,048 too.
+    let mut drafter = load_drafter(&fixture_dir("muse_tiny_bf16").join("drafter"), &model).unwrap();
+    drafter.weights.config.attention.window = 2048;
+    drafter.weights.config.block_size = 16;
+    let drafting = Rig {
+        model: model.clone(),
+        drafter: Some(Arc::new(drafter)),
+        drafts: 15,
+    };
+    for rig in [undrafted(model), drafting] {
+        crosses_a_window_of_2048(&rig, cfg.clone(), s.clone());
+    }
+}
+
+fn crosses_a_window_of_2048(rig: &Rig, cfg: MuseCpuExecutorConfig, s: SchedulerConfig) {
+    let mut h = rig.harness(cfg, s);
     assert_eq!(
         h.spec.kv_groups[SLIDING as usize].attention,
         AttentionKind::Sliding { window: 2048 }
@@ -211,7 +238,9 @@ fn a_window_of_2048_positions_matches_the_reference() {
     let out = h.run_one(request(1, prompt.clone(), g, 300, keyed(1)));
     // The points are at 18 and 21 blocks, and each needs the 16 blocks before it.
     assert_eq!(h.held(GLOBAL), 21);
-    assert_eq!(h.held(SLIDING), 16 + 3);
+    for window in rig.groups().skip(1) {
+        assert_eq!(h.held(window), 16 + 3);
+    }
     let next = [&prompt[..], &out, &[1, 2, 3]].concat();
     h.run_one(request(2, next, params(1), 4, keyed(1)));
     assert_eq!(h.cached[&2], 21 * 128);
@@ -226,9 +255,10 @@ fn a_window_of_2048_positions_matches_the_reference() {
 /// it have another, higher id on top.
 #[test]
 fn greedy_ties_at_the_soft_cap_go_to_the_lower_id() {
-    for model in fixtures() {
+    for rig in rigs() {
+        let model = &rig.model;
         let cap = model.config().logit_cap;
-        let mut h = Harness::new(model.clone(), exec_config(512, 256), chunked(256));
+        let mut h = rig.harness(exec_config(512, 256), chunked(256));
         let mut rng = TestRng(80);
         for id in 0..24 {
             let prompt = rng.var_tokens(1, 30, VOCAB);
@@ -238,12 +268,13 @@ fn greedy_ties_at_the_soft_cap_go_to_the_lower_id() {
         h.run();
         let (mut tied, mut made_by_the_cap) = (0, 0);
         for r in h.records.iter().filter(|r| !r.produced.is_empty()) {
-            let (pos, capped) = r.target_logits.last().unwrap();
+            let p = r.context_len + r.num_tokens - 1;
+            let (pos, capped) = r.target_logits.iter().find(|(pos, _)| *pos == p).unwrap();
             let top = capped.iter().copied().fold(f32::MIN, f32::max);
             let at_top: Vec<u32> = (0..SAMPLEABLE)
                 .filter(|&t| capped[t as usize] == top)
                 .collect();
-            assert_eq!(r.produced, [at_top[0]]);
+            assert_eq!(r.produced[0], at_top[0]);
             if top == cap && at_top.len() > 1 {
                 tied += 1;
                 let dense = h.oracle().run(&r.tokens).unwrap();
@@ -252,7 +283,6 @@ fn greedy_ties_at_the_soft_cap_go_to_the_lower_id() {
                 made_by_the_cap += usize::from(before > at_top[0]);
             }
         }
-        println!("{tied} ties at the cap, {made_by_the_cap} made by it");
         assert!(tied > 0 && made_by_the_cap > 0);
         h.check_all();
     }
@@ -260,11 +290,11 @@ fn greedy_ties_at_the_soft_cap_go_to_the_lower_id() {
 
 #[test]
 fn preemption_and_resumes_match_the_reference() {
-    for model in fixtures() {
+    for rig in rigs() {
         // Short of global blocks, then of sliding ones.
         for (blocks, window_blocks) in [(31, 256), (512, 17)] {
             let cfg = exec_config(blocks, window_blocks);
-            let mut h = Harness::new(model.clone(), cfg, chunked(11));
+            let mut h = rig.harness(cfg, chunked(11));
             let mut rng = TestRng(blocks as u64);
             for id in 0..8u64 {
                 let prompt = rng.var_tokens(20, 40, VOCAB);
@@ -287,11 +317,11 @@ fn preemption_and_resumes_match_the_reference() {
 /// Head rows past the sampleable vocabulary are computed and never chosen.
 #[test]
 fn padded_head_rows_are_never_sampled() {
-    for model in fixtures() {
+    for rig in rigs() {
         let mut cfg = exec_config(256, 128);
         // The fixtures' tied rows 7 and 11 win most positions; neither may be chosen.
         cfg.sampleable_vocab_size = 7;
-        let mut h = Harness::new(model, cfg, chunked(256));
+        let mut h = rig.harness(cfg, chunked(256));
         let mut rng = TestRng(61);
         for id in 0..6 {
             let prompt = rng.var_tokens(2, 12, 7);
@@ -309,8 +339,24 @@ fn padded_head_rows_are_never_sampled() {
 #[test]
 fn a_model_of_one_layer_kind_is_refused() {
     let model = load("muse_tiny_bf16", |c| c.truncated(1).unwrap());
-    let build = std::panic::AssertUnwindSafe(|| MuseCpuExecutor::new(model, exec_config(8, 8)));
+    let build =
+        std::panic::AssertUnwindSafe(|| MuseCpuExecutor::new(model, None, exec_config(8, 8)));
     let err = std::panic::catch_unwind(build).expect_err("a refused construction");
     let msg = err.downcast_ref::<&str>().copied().unwrap_or_default();
     assert!(msg.contains("both layer kinds"), "{msg}");
+}
+
+#[test]
+#[ignore = "every draft width: see AGENTS.md"]
+fn every_draft_width() {
+    at_every_width(tests![
+        requests_match_the_reference_at_every_chunking,
+        interleaved_rows_under_any_budget_match_the_reference,
+        a_row_does_not_depend_on_its_batch_mates,
+        prefix_hits_match_the_reference,
+        sequences_far_past_the_window_run_through_a_small_sliding_pool,
+        greedy_ties_at_the_soft_cap_go_to_the_lower_id,
+        preemption_and_resumes_match_the_reference,
+        padded_head_rows_are_never_sampled,
+    ]);
 }

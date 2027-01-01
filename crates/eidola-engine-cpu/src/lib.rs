@@ -13,7 +13,7 @@
 //! * [`qwen4`] — [`qwen4::Qwen4CpuExecutor`], for Qwen4 over
 //!   [`eidola_engine_model::qwen4::Qwen4Model`].
 //! * [`muse`] — [`muse::MuseCpuExecutor`], for Muse Glimmer 1.5 over
-//!   [`eidola_engine_model::muse::MuseModel`], without drafting, and its dense oracle.
+//!   [`eidola_engine_model::muse::MuseModel`] and its block drafter, and its dense oracle.
 //! * [`recurrent`] — the executor and dense oracle those two share: full-attention KV
 //!   paged per group beside a recurrent state kept as buffers at block boundaries and a
 //!   per-slot tail of inputs, with MTP drafting.
