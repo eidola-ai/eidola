@@ -8687,6 +8687,33 @@ fn an_external_backend_is_never_sent_reasoning() {
     });
 }
 
+/// **Nothing after `[DONE]` is added to an external backend's answer**, though
+/// it came in the same read.
+#[test]
+fn an_external_backends_answer_ends_where_its_stream_says() {
+    use chat_harness::{STREAM_CONTENT, StreamEnd};
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::StreamingMetadataThen(StreamEnd::DoneThenEvent),
+            ..MockConfig::default()
+        });
+        external_backend(&core, &mock.base_url);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let answer = core
+            .runtime()
+            .block_on(core.chat_stream("hi".into(), EXTERNAL_MODEL.into(), None, tx))
+            .expect("a whole answer");
+        assert_eq!(answer.content, STREAM_CONTENT);
+        let mut shown = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ChatStreamEvent::ContentDelta(text) = event {
+                shown.push_str(&text);
+            }
+        }
+        assert_eq!(shown, STREAM_CONTENT);
+    });
+}
+
 /// A turn that ended on a trace (the round cap) leaves a `tool_result` as the
 /// literal newest action in the space. The next post must still continue the
 /// **thread**, not hang off that trace — `db::last_action_in_space` returns the

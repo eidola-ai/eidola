@@ -11311,7 +11311,7 @@ impl Inner {
         // its stream came to after; one whose stream said it was over is whole,
         // whatever followed.
         let unread = items_reader.as_mut().and_then(items_answer::Reader::failed);
-        if let Some(e) = unread.or(read_error.filter(|_| !finished)) {
+        if let Some(e) = unread.or(read_error) {
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 

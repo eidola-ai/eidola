@@ -121,6 +121,15 @@ async fn serving_once(
         .into()
 }
 
+/// A whole event stream that arrives in a single read.
+fn in_one_read(body: Vec<u8>) -> crate::transport::Response {
+    let response = http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(body)
+        .unwrap();
+    reqwest::Response::from(response).into()
+}
+
 async fn read(events: &[String], ceiling: usize, cut: bool) -> Result<Answer, Box<AnswerFailure>> {
     let response = serving_once(200, "text/event-stream", framed(events), cut).await;
     WholeAnswer::Assembled
@@ -206,6 +215,58 @@ async fn a_stream_is_whole_whatever_follows_its_end() {
             .expect("a whole answer");
         let body: Value = serde_json::from_slice(&answer.body.bytes).unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], "Whole.");
+    }
+}
+
+/// **Nothing after `[DONE]` reaches a reader or fails the read**, though it
+/// came in the same read: another event, one past the ceiling of any, or one
+/// that never ends. The refunds before it are kept.
+#[tokio::test]
+async fn nothing_after_a_streams_end_is_read() {
+    let idle = std::time::Duration::from_secs(10);
+    let flood = "x".repeat(peer_read::MAX_SSE_EVENT_BYTES + 1);
+    let item = r#"{"type":"item.delta","index":1,"delta":"More."}"#;
+    let delta = r#"{"choices":[{"delta":{"content":"More."}}]}"#;
+    for after in [
+        format!("data: {item}\n\n"),
+        format!("data: {delta}\n\n"),
+        format!("data: {{\"type\":\"{flood}\"}}\n\n"),
+        format!("data: {flood}"),
+    ] {
+        let stream = || {
+            let mut stream = framed(&whole(&["Whole."]));
+            stream.extend(after.bytes());
+            in_one_read(stream)
+        };
+        let of = &after[..after.len().min(60)];
+        for strictness in [
+            Strictness::Node(idle),
+            Strictness::Padded(idle),
+            Strictness::Lenient,
+        ] {
+            let mut events = Vec::new();
+            let ceiling = peer_read::MAX_ASSEMBLED_STREAM_BYTES;
+            let read = read_events(stream(), "b", ceiling, strictness, |event| {
+                events.push(event.to_string());
+            })
+            .await;
+            assert_eq!(events.len(), whole(&["Whole."]).len() - 1, "{of}");
+            assert!(!events.iter().any(|event| event.contains("More.")), "{of}");
+            assert!(read.finished && read.read_error.is_none(), "{of}");
+            // A node sends none.
+            if !matches!(strictness, Strictness::Node(_)) {
+                assert_eq!(read.refund, Some(refunds()), "{of}");
+            }
+        }
+        for kind in [WholeAnswer::Node(idle), WholeAnswer::Assembled] {
+            let answer = kind
+                .read_by(stream(), 1_000, "b", Some(reader(1_000)))
+                .await
+                .ok()
+                .expect("a whole answer");
+            let body: Value = serde_json::from_slice(&answer.body.bytes).unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], "Whole.", "{of}");
+        }
     }
 }
 

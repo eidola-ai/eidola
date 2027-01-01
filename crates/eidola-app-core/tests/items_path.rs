@@ -519,6 +519,7 @@ fn a_continuation_declares_the_answer_it_goes_on_from() {
 fn an_answer_stays_whole_whatever_follows_its_end() {
     for (end, recovered) in [
         (StreamEnd::DoneThenAbort, 0),
+        (StreamEnd::DoneThenEvent, 0),
         (StreamEnd::DoneThenFlood, 0),
         (StreamEnd::DoneThenFloodUnrefunded, 1),
     ] {

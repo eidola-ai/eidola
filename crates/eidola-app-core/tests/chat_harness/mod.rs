@@ -88,6 +88,9 @@ pub enum StreamEnd {
     Abort,
     /// `[DONE]`, then the connection dropped inside the padding after it.
     DoneThenAbort,
+    /// `[DONE]` and, in the same chunk, an event that would add to the answer
+    /// where chat chunks are read and fail it where items are.
+    DoneThenEvent,
     /// `[DONE]`, then an event past what any is read to.
     DoneThenFlood,
     /// [`Self::DoneThenFlood`], and no refund before it.
@@ -3803,6 +3806,15 @@ async fn handle_chat(
                     })
                     .end(),
                 StreamEnd::DoneThenAbort => sse.event("[DONE]").raw(b"40\r\n:    "),
+                StreamEnd::DoneThenEvent => {
+                    let late = serde_json::json!({
+                        "error": { "message": "late" },
+                        "type": "item.done",
+                        "index": 9,
+                        "choices": [{ "delta": { "content": "More." } }],
+                    });
+                    sse.chunk(format!("data: [DONE]\n\ndata: {late}\n\n")).end()
+                }
             }
             .play(stream)
             .await
