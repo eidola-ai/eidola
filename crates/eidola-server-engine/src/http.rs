@@ -1213,13 +1213,15 @@ impl Source for ItemEvents {
             self.finish(&decoder, &step, reason, &mut events);
         } else {
             self.decoder = Some(decoder);
-            if !told && generated != self.reported {
-                // The count moved and no text came of it: the count alone.
-                events.push(Event::Usage {
-                    output_tokens: generated,
-                });
-                told = true;
-            }
+        }
+        if !told && generated != self.reported {
+            // The count moved and no text came of it: the count alone. At the end too:
+            // a `replay` can take a while to check and to write, and an answer whose
+            // client leaves meanwhile is billed by the last count.
+            events.push(Event::Usage {
+                output_tokens: generated,
+            });
+            told = true;
         }
         if told {
             self.reported = generated;
