@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, FinishReason};
 use eidola_engine::executor::Executor;
-use eidola_engine::sampling::{Logits, SamplingParams, argmax};
+use eidola_engine::sampling::{Logits, SamplingParams, argmax, processed_probs};
 use eidola_engine_cpu::muse::{MuseCpuExecutor, MuseCpuExecutorConfig, ReplaceDrafts};
 use eidola_engine_model::muse::{DrafterWeights, MuseDrafter, load_drafter};
 use muse_common::*;
@@ -441,6 +441,29 @@ fn the_drafters_heads_keep_their_own_width() {
         h.run();
         assert!(h.eng.stats().drafted > 0);
         h.check_all();
+    }
+}
+
+/// What the suites hold a path to is the sampler's own distribution, bit for bit.
+#[test]
+fn the_expected_path_draws_from_the_samplers_distribution() {
+    let mut rng = TestRng(11);
+    let ids: Vec<u32> = (0..16).collect();
+    for i in 0..2000 {
+        let scores: Vec<f32> = (rng.tokens(16, 1 << 16).iter())
+            .map(|&x| x as f32 / 8192.0)
+            .collect();
+        for p in [
+            SamplingParams::random(0.9, i).unwrap(),
+            SamplingParams::new(0.7, 3, 1.0, 0.0, i).unwrap(),
+        ] {
+            let want = processed_probs(Logits::new(&scores, 16), &p);
+            let got = expected_probs(&ids, &scores, &p);
+            for (id, want) in ids.iter().zip(want) {
+                let got = got.get(id).copied().unwrap_or(0.0);
+                assert_eq!(got.to_bits(), want.to_bits(), "{p:?} id {id}");
+            }
+        }
     }
 }
 

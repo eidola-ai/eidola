@@ -216,6 +216,42 @@ pub fn at_every_width(tests: &[(&str, fn())]) {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+/// What a request with `p` chooses from, worked out from the definition: each id's
+/// probability, those it never chooses left out.
+pub fn expected_probs(ids: &[u32], scores: &[f32], p: &SamplingParams) -> BTreeMap<u32, f64> {
+    let t = f64::from(p.temperature());
+    let z: BTreeMap<u32, f64> = (ids.iter().zip(scores))
+        .map(|(&id, &s)| (id, f64::from(s) / t))
+        .collect();
+    let max = z.values().copied().fold(f64::NEG_INFINITY, f64::max);
+    let e: BTreeMap<u32, f64> = z.iter().map(|(&id, z)| (id, det_exp(z - max))).collect();
+    let total: f64 = e.values().sum();
+    let mut q: BTreeMap<u32, f64> = e.iter().map(|(&id, e)| (id, e / total)).collect();
+    if p.top_k() == 0 && p.top_p() == 1.0 && p.min_p() == 0.0 {
+        return q;
+    }
+    // Best first; a stable sort of ids in order leaves the lower of a tie first.
+    let mut rank: Vec<u32> = q.keys().copied().collect();
+    rank.sort_by(|a, b| q[b].total_cmp(&q[a]));
+    if p.top_k() > 0 {
+        rank.truncate(p.top_k() as usize);
+    }
+    let mass = |kept: &[u32]| -> f64 {
+        (q.iter().filter(|(id, _)| kept.contains(id)))
+            .map(|(_, q)| q)
+            .sum()
+    };
+    let enough = f64::from(p.top_p()) * mass(&rank);
+    let n = (1..=rank.len()).find(|&n| mass(&rank[..n]) >= enough);
+    rank.truncate(n.unwrap());
+    let floor = f64::from(p.min_p()) * q[&rank[0]];
+    rank.retain(|id| q[id] >= floor);
+    let kept = mass(&rank);
+    q.retain(|id, _| rank.contains(id));
+    q.values_mut().for_each(|q| *q /= kept);
+    q
+}
+
 /// The path a request with `p` takes through `block` from position `first`, worked out from
 /// the definition and by none of the code the executor runs for it.
 pub fn expected_path(block: &DraftBlock, p: &SamplingParams, first: u64) -> Vec<u32> {
@@ -228,34 +264,9 @@ pub fn expected_path(block: &DraftBlock, p: &SamplingParams, first: u64) -> Vec<
             path.push(ids[before]);
             continue;
         }
-        let t = f64::from(p.temperature());
-        let z: BTreeMap<u32, f64> = (ids.iter().zip(scores))
-            .map(|(&id, &s)| (id, f64::from(s) / t))
-            .collect();
-        let max = z.values().copied().fold(f64::NEG_INFINITY, f64::max);
-        let e: BTreeMap<u32, f64> = z.iter().map(|(&id, z)| (id, det_exp(z - max))).collect();
-        let total: f64 = e.values().sum();
-        let mut q: BTreeMap<u32, f64> = e.iter().map(|(&id, e)| (id, e / total)).collect();
-        // Best first; a stable sort of ids in order leaves the lower of a tie first.
-        let mut rank: Vec<u32> = q.keys().copied().collect();
-        rank.sort_by(|a, b| q[b].total_cmp(&q[a]));
-        if p.top_k() > 0 {
-            rank.truncate(p.top_k() as usize);
-        }
-        let mass = |kept: &[u32]| -> f64 {
-            (q.iter().filter(|(id, _)| kept.contains(id)))
-                .map(|(_, q)| q)
-                .sum()
-        };
-        let enough = f64::from(p.top_p()) * mass(&rank);
-        let n = (1..=rank.len()).find(|&n| mass(&rank[..n]) >= enough);
-        rank.truncate(n.unwrap());
-        let floor = f64::from(p.min_p()) * q[&rank[0]];
-        rank.retain(|id| q[id] >= floor);
-        let kept = mass(&rank);
-        q.retain(|id, _| rank.contains(id));
-        q.values_mut().for_each(|q| *q /= kept);
+        let q = expected_probs(ids, scores, p);
         let u = uniform(p.seed(), first + i as u64, Stream::Sample) * q.values().sum::<f64>();
+        // `u` is under the whole sum, and this is that sum in the same order.
         let mut sum = 0.0;
         let chosen = q.iter().find(|(_, q)| {
             sum += **q;
