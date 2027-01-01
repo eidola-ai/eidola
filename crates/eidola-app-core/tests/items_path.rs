@@ -1,6 +1,6 @@
-//! Turns on `/v1/responses`: what only items say. Everything the chat route
-//! does as well is held there by `chat_path.rs`, run with
-//! `EIDOLA_TEST_WIRE=items`.
+//! Turns on an Eidola route, by the items they send and are answered with:
+//! what only a scripted list of events says. The rest of a turn is
+//! `chat_path.rs`'s.
 
 mod chat_harness;
 
@@ -38,7 +38,6 @@ fn answers(scripts: &[Script]) -> Arc<Mutex<std::collections::VecDeque<Script>>>
 /// A core that asks for items, its account funded and [`Lookup`] registered.
 fn setup(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) {
     let (mock, core, dir) = chat_harness::core_for(config);
-    core.test_ask_for_items();
     with_account(&core);
     core.register_tool(Arc::new(Lookup(Box::new(|| ()))))
         .unwrap();
@@ -187,7 +186,6 @@ fn an_interleaved_turn_is_sent_back_item_for_item() {
         turn(&core, "And low?", Some(&space)).unwrap();
         drop(core);
         let core = chat_harness::reopen_core(&dir, &mock.base_url);
-        core.test_ask_for_items();
         core.register_tool(Arc::new(Lookup(Box::new(|| ()))))
             .unwrap();
         turn(&core, "And tomorrow?", Some(&space)).unwrap();
@@ -329,7 +327,7 @@ fn a_refused_declaration_past_an_answer_falls_back() {
         let charges = mock.chat_charges();
         let whole = chat_harness::REQUEST_FEE
             + u128::from(
-                chat_harness::items::prompt_tokens_of(&mock.chat_bodies()[2]).unwrap()
+                chat_harness::items::prompt_tokens_of(&mock.chat_bodies()[2])
                     + bodies[2]["max_output_tokens"].as_u64().unwrap(),
             );
         assert_eq!(charges[2], Some(whole));

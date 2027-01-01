@@ -1,5 +1,6 @@
 //! The complete local development path, on an isolated disposable profile.
-use eidola_app_core::{AppCore, changes::Change};
+use eidola_app_core::tools::EchoTool;
+use eidola_app_core::{ActionType, AppCore, changes::Change};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 pub fn paid_turn() {
@@ -75,5 +76,44 @@ pub fn paid_turn() {
     let changes = super::drain(&mut changes);
     assert!(changes.contains(&Change::Wallet("eidola".into())));
     assert!(changes.contains(&Change::Record));
-    assert!(changes.contains(&Change::Space(answer.space_id)));
+    assert!(changes.contains(&Change::Space(answer.space_id.clone())));
+
+    // A round that calls a tool, in a conversation that sends the first answer
+    // back, and a turn that sends the call and its result back.
+    core.register_tool(std::sync::Arc::new(EchoTool)).unwrap();
+    for prompt in [
+        "Call the echo tool with the text \"high tide\", then tell me what it returned.",
+        "Which text did the tool return? Answer without calling a tool.",
+    ] {
+        let turn = rt
+            .block_on(core.chat(
+                prompt.into(),
+                "qwen3.5-2b@eidola".into(),
+                Some(answer.space_id.clone()),
+            ))
+            .expect("a further paid turn");
+        eprintln!("CPU stack answer: {}", turn.content);
+        assert!(!turn.content.trim().is_empty());
+        assert!(turn.credits_charged > 0);
+    }
+    let actions = rt
+        .block_on(core.test_space_actions(answer.space_id))
+        .unwrap();
+    for kind in [ActionType::ToolCall, ActionType::ToolResult] {
+        assert!(actions.iter().any(|a| a.action_type == kind), "{kind:?}");
+    }
+    assert!(
+        rt.block_on(core.wallet_spending_credentials("eidola"))
+            .unwrap()
+            .is_empty(),
+        "every refund settled its hold"
+    );
+    let asked: Vec<_> = rt
+        .block_on(core.list_requests(50, 0))
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.path == super::chat_harness::items::PATH)
+        .collect();
+    assert!(asked.len() >= 4, "{asked:?}");
+    assert!(asked.iter().all(|r| r.response_status == Some(200)));
 }

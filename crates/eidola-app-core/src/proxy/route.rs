@@ -1149,7 +1149,7 @@ impl Inner {
                     &db_conn,
                     &mut body,
                     pricing,
-                    request.counted_prompt(route.to.wire, pricing),
+                    request.counted_prompt(pricing),
                     declared,
                     crate::Funding::MayConvert,
                 )
@@ -1177,7 +1177,7 @@ impl Inner {
     /// ([`ProxyCacheStore::declaration`]) — never assumed, always compared. It
     /// reaches past that anchor's answer where the request repeats it as the
     /// engine gave it, token lengths included, and the format keeps it
-    /// ([`crate::prefix_cache::items_declaration`]).
+    /// ([`crate::prefix_cache::declaration`]).
     /// Its budget for what the request adds stops at the model's window, and
     /// it must lower the hold; otherwise the request declares nothing. The key
     /// is judged again at the claim, after the connection is open; one that
@@ -1194,8 +1194,7 @@ impl Inner {
         if !pricing.sells_cached_prompt() {
             return None;
         }
-        let wire = route.to.wire;
-        let prompt = PromptOf::new(wire, request, body);
+        let prompt = PromptOf::new(request, body);
         // Judged at the send margin of the client that will carry it, as the
         // pool judges the key before the send (the turn's rule).
         let margin = route.client.send_margin_ms();
@@ -1204,15 +1203,8 @@ impl Inner {
             &cache.key_model,
             &cache.scope,
             cache.clock.now_ms().saturating_add(margin),
-            |point| match wire {
-                Wire::Chat => crate::prefix_cache::declaration(
-                    point,
-                    prompt.settings,
-                    prompt.tools,
-                    prompt.sent,
-                    cache.context_length,
-                ),
-                Wire::Items => crate::prefix_cache::items_declaration(
+            |point| {
+                crate::prefix_cache::declaration(
                     point,
                     prompt.settings,
                     prompt.tools,
@@ -1227,12 +1219,12 @@ impl Inner {
                             follows,
                         )
                     },
-                ),
+                )
             },
         )?;
-        let ceiling = ceiling_of(wire, body);
+        let ceiling = ceiling_of(body);
         let declared = pricing.hold(declared_prompt(prefix), ceiling);
-        let counted = pricing.hold(request.counted_prompt(wire, pricing), ceiling);
+        let counted = pricing.hold(request.counted_prompt(pricing), ceiling);
         (declared != 0 && declared < counted).then_some(prefix)
     }
 
@@ -1258,8 +1250,7 @@ impl Inner {
             prefix.insert_into(body);
         }
         let prompt = declared.map_or(counted, declared_prompt);
-        // The two APIs name it apart; a body holds one.
-        let ceiling = ceiling_of(Wire::of_body(body), body);
+        let ceiling = ceiling_of(body);
         let charge = pricing.hold(prompt, ceiling);
         if charge == 0 {
             return Err(AppError::Credential {
@@ -2036,7 +2027,7 @@ impl<'a, T> Exchange<'a, T> {
                 &self.db_conn,
                 &mut self.body,
                 pricing,
-                self.request.counted_prompt(self.route.to.wire, pricing),
+                self.request.counted_prompt(pricing),
                 None,
                 crate::Funding::HeldOnly,
             )
@@ -2174,7 +2165,7 @@ struct PromptOf<'a> {
 }
 
 impl<'a> PromptOf<'a> {
-    fn new(wire: Wire, request: &ProxyRequest, body: &'a Value) -> Self {
+    fn new(request: &ProxyRequest, body: &'a Value) -> Self {
         let list = |name: &str| {
             body.get(name)
                 .and_then(Value::as_array)
@@ -2188,21 +2179,14 @@ impl<'a> PromptOf<'a> {
             } else {
                 list("tools")
             },
-            sent: list(match wire {
-                Wire::Chat => "messages",
-                Wire::Items => "input",
-            }),
+            sent: list("input"),
         }
     }
 }
 
-/// A sent body's completion ceiling.
-fn ceiling_of(wire: Wire, body: &Value) -> u32 {
-    let ceiling = &body[match wire {
-        Wire::Chat => "max_completion_tokens",
-        Wire::Items => "max_output_tokens",
-    }];
-    ceiling
+/// The output ceiling of a body asked for items.
+fn ceiling_of(body: &Value) -> u32 {
+    body["max_output_tokens"]
         .as_u64()
         .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
 }
@@ -2249,13 +2233,11 @@ fn note_answer(route: &ProxyRoute, request: &ProxyRequest, body: &Value, answer:
     if request.begun().is_some() {
         return;
     }
-    let wire = route.to.wire;
-    let prompt = PromptOf::new(wire, request, body);
+    let prompt = PromptOf::new(request, body);
     let given = &answer.answer;
     let replayed = given.ending.replays && !given.items.is_empty();
     let point = ResumePoint {
         prompt_digest: crate::prefix_cache::prompt_digest(
-            wire,
             prompt.settings,
             prompt.tools,
             prompt.sent,
@@ -3196,14 +3178,12 @@ mod tests {
             let request = asked(serde_json::json!({
                 "model": "m", "input": "hi", "tools": [tool], "tool_choice": choice,
             }));
-            for (wire, name) in [(Wire::Chat, "messages"), (Wire::Items, "input")] {
-                let body = request.body(wire, "m", 64, true);
-                assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{choice}");
-                let prompt = PromptOf::new(wire, &request, &body);
-                assert_eq!(prompt.tools.len(), shown, "{choice}");
-                assert_eq!(prompt.sent, body[name].as_array().unwrap().as_slice());
-                assert_eq!(ceiling_of(wire, &body), 64);
-            }
+            let body = request.body(Wire::Items, "m", 64, true);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{choice}");
+            let prompt = PromptOf::new(&request, &body);
+            assert_eq!(prompt.tools.len(), shown, "{choice}");
+            assert_eq!(prompt.sent, body["input"].as_array().unwrap().as_slice());
+            assert_eq!(ceiling_of(&body), 64);
         }
     }
 
@@ -3269,15 +3249,16 @@ mod tests {
         let declares = |body: Value| {
             let request = asked(body);
             let body = send(&route, &request);
-            let prompt = PromptOf::new(Wire::Chat, &request, &body);
+            let prompt = PromptOf::new(&request, &body);
             store
                 .declaration(&lineage, "m", &scope, 1_000, |point| {
                     crate::prefix_cache::declaration(
                         point,
                         prompt.settings,
                         prompt.tools,
-                        prompt.sent,
+                        &request.input,
                         8192,
+                        |_| false,
                     )
                 })
                 .is_some()

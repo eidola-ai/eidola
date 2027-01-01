@@ -406,7 +406,6 @@ jobs:
           # Each executable runs from its package's directory, as cargo runs it.
           while IFS=$'\t' read -r dir executable; do
             (cd "$dir" && EIDOLA_TEST_TRANSPORT=pipe "$executable" < /dev/null)
-            (cd "$dir" && EIDOLA_TEST_WIRE=items "$executable" < /dev/null)
           done < "$tests"
 
       - name: Test schema migrations, billing transactions, recovery and the load harness with PostgreSQL

@@ -1837,7 +1837,7 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         // **The gateway serves only streams**: the blocking ask went upstream
         // as a stream, and the answer is the one this app assembled from it,
         // its refund read in band.
-        assert_eq!(mock.blocking_asks(), 0, "no blocking ask reached it");
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
         assert_eq!(mock.chat_bodies()[0]["stream"], true);
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
         // The model is named as the caller named it, and the answer is the
@@ -1936,7 +1936,7 @@ fn a_non_streamed_answer_cut_short_fails_and_settles_in_band() {
                 .is_some_and(|m| m.contains("ended without finishing")),
             "{body}"
         );
-        assert_eq!(mock.blocking_asks(), 0);
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
 
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
         let wallet = runtime
@@ -3103,7 +3103,7 @@ fn a_caller_that_leaves_a_direct_engine_frees_its_slot() {
         );
         core.runtime().block_on(async {
             let (serving, client) = asking(&core, &request).await;
-            until("the node has the request", || node.chats().len() == 1).await;
+            until("the node has the request", || node.asked().len() == 1).await;
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert_eq!(core.proxy_work().running(), 1, "the node is padding");
             leave(serving, client).await;
@@ -6603,8 +6603,7 @@ fn an_unkeyed_proxied_completion_holds_the_fee_and_never_declares() {
         for (body, charge) in sent.iter().zip(mock.chat_charges()) {
             assert!(body.get("cached_prefix").is_none(), "{body}");
             assert!(body.get("cache_key").is_none(), "{body}");
-            let messages = body["messages"].as_array().unwrap();
-            let prompt = eidola_common::prompt_charge(messages, None).chargeable_prompt_tokens();
+            let prompt = chat_harness::items::prompt_tokens_of(body);
             let ceiling = body["max_completion_tokens"].as_u64().unwrap();
             assert_eq!(
                 charge,
@@ -7090,10 +7089,9 @@ fn tool_choice_none_and_auto_do_not_cross_declare_and_preserve_raw_holds() {
             // Undeclared `none` with tools still pays the raw advertised tool schemas.
             let held_none = charges[1].expect("hold on undeclared none");
             assert_eq!(held_none, undeclared_hold(&bodies[1]));
-            let mut without_tools = bodies[1].clone();
-            without_tools.as_object_mut().unwrap().remove("tools");
+            let without_tools = hold_without_tools(&mock.items_bodies()[1]);
             assert!(
-                held_none > undeclared_hold(&without_tools),
+                held_none > without_tools,
                 "raw tool schema pricing must be preserved under tool_choice: none"
             );
             // Declared requests pay less than their raw undeclared holds.
@@ -7577,7 +7575,6 @@ fn an_answer_a_tool_sends_back_is_declared_cached() {
                 config.declared_architecture = Some("Qwen38Dense27B");
             }
             let (mock, core, _dir) = core_for(config);
-            core.test_ask_for_items();
             with_account(&core);
             let key = armed(&core);
             let core = Arc::new(core);
@@ -7652,7 +7649,6 @@ fn an_incomplete_item_is_continued() {
             };
             let scripts = vec![say("The moon ", true), say("pulls.", false)];
             let (mock, core, _dir) = core_for(scripted(scripts, false));
-            core.test_ask_for_items();
             with_account(&core);
             let key = armed(&core);
             let core = Arc::new(core);
@@ -7687,7 +7683,6 @@ fn an_answer_from_other_weights_says_so_however_its_stream_ends() {
                     ),
                     ..Default::default()
                 });
-                core.test_ask_for_items();
                 with_account(&core);
                 let key = armed(&core);
                 let core = Arc::new(core);
@@ -7749,17 +7744,19 @@ fn a_request_sent_at_an_answers_end_declares_it() {
 /// rates (one credit a prompt and a completion token): the fee, the chargeable
 /// prompt, the ceiling.
 fn undeclared_hold(body: &serde_json::Value) -> u128 {
-    let messages = body["messages"].as_array().expect("messages array");
-    let tools = body
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(Vec::as_slice);
-    let prompt = chat_harness::items::prompt_tokens_of(body).unwrap_or_else(|| {
-        eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens()
-    });
+    let prompt = chat_harness::items::prompt_tokens_of(body);
     chat_harness::REQUEST_FEE
         + u128::from(prompt)
         + u128::from(body["max_completion_tokens"].as_u64().expect("ceiling"))
+}
+
+/// [`undeclared_hold`] of a request for items, had it sent no tools.
+fn hold_without_tools(body: &serde_json::Value) -> u128 {
+    let input: Vec<eidola_common::items::Item> =
+        serde_json::from_value(body["input"].clone()).expect("items");
+    chat_harness::REQUEST_FEE
+        + u128::from(eidola_common::items::prompt_tokens(&input, None))
+        + u128::from(body["max_output_tokens"].as_u64().expect("ceiling"))
 }
 
 /// REGRESSION: **a lineage withdrawn while its request was in flight is not
@@ -8169,7 +8166,7 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
             "{:?}",
             node.refused_bodies()
         );
-        for chat in node.chats() {
+        for chat in node.asked() {
             assert_eq!(
                 chat.authorization.as_deref(),
                 Some(format!("Bearer {}", fake_engine::FAKE_TOKEN).as_str())
@@ -8177,7 +8174,7 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
             assert_eq!(chat.weights.as_deref(), Some(fake_engine::FAKE_WEIGHTS));
             assert_eq!(chat.json()["model"], fake_engine::FAKE_WEIGHTS);
         }
-        assert_eq!(node.chats().len(), 2);
+        assert_eq!(node.asked().len(), 2);
         // The Record keeps the token as it was sent.
         for row in completion_rows(&core) {
             let detail = core
@@ -8289,7 +8286,7 @@ fn a_tool_naming_a_cache_key_is_keyed_at_a_direct_engine() {
             assert_eq!(status, 200, "{body}");
         }
         let keys: Vec<String> = node
-            .chats()
+            .asked()
             .iter()
             .map(|c| {
                 c.json()["cache_key"]
@@ -8301,7 +8298,7 @@ fn a_tool_naming_a_cache_key_is_keyed_at_a_direct_engine() {
         assert_eq!(keys.len(), 2);
         assert!(eidola_common::engine_protocol::is_cache_key_text(&keys[0]));
         assert_eq!(keys[0], keys[1], "one lineage, one key");
-        for chat in node.chats() {
+        for chat in node.asked() {
             let body = chat.json();
             assert!(body.get("cached_prefix").is_none());
             assert!(!String::from_utf8_lossy(&chat.body).contains("session-1"));
@@ -8990,7 +8987,7 @@ fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
         // own; the ones counted below find the wallet funded.
         complete(&core, &key, &unkeyed(0));
         let (chats_before, models_before) = (
-            rows(&core, chat_harness::items::path()).len(),
+            rows(&core, chat_harness::items::PATH).len(),
             rows(&core, "/v1/models").len(),
         );
         for n in 1..4 {
@@ -8998,7 +8995,7 @@ fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
             complete(&core, &key, &unkeyed(n));
             assert_eq!(shim.attestations(), opened + 1, "a connection of its own");
         }
-        let chats = rows(&core, chat_harness::items::path())[chats_before..].to_vec();
+        let chats = rows(&core, chat_harness::items::PATH)[chats_before..].to_vec();
         let catalogs = rows(&core, "/v1/models")[models_before..].to_vec();
         assert_eq!(chats.len(), 3);
         assert_eq!(
@@ -9016,7 +9013,7 @@ fn unkeyed_requests_never_share_a_connection_or_a_catalog() {
         });
         assert_eq!(shim.attestations(), opened + 1, "one for the lineage");
         assert_eq!(fetched, 1, "which read the catalog once");
-        let chats = rows(&core, chat_harness::items::path());
+        let chats = rows(&core, chat_harness::items::PATH);
         let lineage = &chats[chats_before + 3..];
         assert!(lineage.iter().all(|h| *h == lineage[0]), "{lineage:?}");
         assert!(!distinct.contains(&lineage[0]), "never an unkeyed one's");

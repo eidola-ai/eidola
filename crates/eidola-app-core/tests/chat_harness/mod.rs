@@ -91,19 +91,8 @@ pub enum StreamEnd {
     DoneThenFlood,
 }
 
-/// A chat body read as the gateway reads it: by its strict request type, then
-/// held to the subset it refuses by before verifying any spend.
-pub fn strict_gateway_read(body: &[u8]) -> Result<(), String> {
-    use eidola_common::chat_request::{ChatCompletionRequest, check_subset};
-    let shape =
-        eidola_common::engine_protocol::check_request_json(body).map_err(|e| e.to_string())?;
-    let request: ChatCompletionRequest = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    check_subset(&request, shape.values)
-        .map(|_| ())
-        .map_err(|r| format!("{}: {}", r.param, r.error))
-}
-
-/// [`strict_gateway_read`] for a request for items.
+/// A request for items read as the gateway reads it: by its strict request
+/// type, then held to the subset it refuses by before verifying any spend.
 pub fn strict_items_read(body: &[u8]) -> Result<eidola_common::items::Request, String> {
     let shape =
         eidola_common::engine_protocol::check_request_json(body).map_err(|e| e.to_string())?;
@@ -1567,21 +1556,16 @@ impl MockServer {
     pub fn keyed_spends(&self) -> usize {
         self.issuer.keyed_spends()
     }
-    /// Spends whose hold was not exactly the request's worst-case cost (each
-    /// refused, as the gateway refuses it).
-    /// Spending chat requests that did not ask for a stream: each refused,
-    /// as the gateway refuses it, before anything is taken.
-    pub fn blocking_asks(&self) -> u64 {
-        self.issuer.blocking_asks.load(Ordering::SeqCst)
-    }
-
-    /// Spending chat requests whose body the gateway's request type, or its
-    /// subset, refuses: each refused as the gateway refuses it, before any
-    /// spend is verified. What a client sends a gateway is never one.
+    /// Requests the gateway's request type, or its subset, refuses, and chat
+    /// completions that carried a spend: each refused as the gateway refuses
+    /// it, before any spend is verified. What a client sends a gateway is never
+    /// one.
     pub fn contract_refusals(&self) -> Vec<String> {
         self.issuer.contract_refusals.lock().unwrap().clone()
     }
 
+    /// Spends whose hold was not exactly the request's worst-case cost (each
+    /// refused, as the gateway refuses it).
     pub fn hold_mismatches(&self) -> u64 {
         self.issuer.hold_mismatches.load(Ordering::SeqCst)
     }
@@ -2202,9 +2186,6 @@ struct Issuer {
     listed: std::sync::Mutex<std::collections::HashMap<u64, (String, String)>>,
     /// Spends whose hold was not exactly the request's worst-case cost.
     hold_mismatches: AtomicU64,
-    /// Spending chat requests that did not ask for a stream, which the
-    /// gateway refuses.
-    blocking_asks: AtomicU64,
     /// Why each spending chat request the gateway's request type refused was
     /// refused.
     contract_refusals: std::sync::Mutex<Vec<String>>,
@@ -2292,7 +2273,6 @@ impl Issuer {
                 .expect("encode decoy public key"),
             listed: std::sync::Mutex::new(std::collections::HashMap::new()),
             hold_mismatches: AtomicU64::new(0),
-            blocking_asks: AtomicU64::new(0),
             contract_refusals: std::sync::Mutex::new(Vec::new()),
             engine_cache: std::sync::Mutex::new(Vec::new()),
             items_bodies: std::sync::Mutex::new(Vec::new()),
@@ -3031,6 +3011,15 @@ async fn handle_conn(
                 });
             }
         }
+        // An Eidola route is asked for items and nothing else.
+        ("POST", "/v1/chat/completions") if req.has_credentials && items::asked().is_none() => {
+            issuer
+                .contract_refusals
+                .lock()
+                .unwrap()
+                .push("a spend with a chat completion".into());
+            return write_json(&mut stream, 404, &error_body("not found")).await;
+        }
         ("POST", "/v1/chat/completions") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
             let is_router = parsed
@@ -3068,11 +3057,8 @@ async fn handle_conn(
             if req.has_credentials && (req.auth.is_some() || req.refund_key_header) {
                 return write_json(&mut stream, 400, &error_body("credential in a header")).await;
             }
-            // **The gateway serves chat only as a stream**: a spending
-            // request that does not ask for one is refused before anything
-            // is taken, as the gateway refuses it, and counted, so a test can
-            // say none was sent. A completion any streaming request is answered
-            // with is a stream ([`ASKED_STREAM`]).
+            // A completion any streaming request is answered with is a stream
+            // ([`ASKED_STREAM`]).
             let streams = parsed
                 .as_ref()
                 .and_then(|b| b.get("stream"))
@@ -3085,27 +3071,6 @@ async fn handle_conn(
                         gateway: req.has_credentials,
                     }));
                 });
-            }
-            if req.has_credentials {
-                if !streams {
-                    issuer.blocking_asks.fetch_add(1, Ordering::SeqCst);
-                    return write_json(
-                        &mut stream,
-                        400,
-                        &error_body("a chat completion must ask for a stream"),
-                    )
-                    .await;
-                }
-                // **The gateway's own reader**: its strict request type and
-                // the subset it refuses by, before any spend is verified.
-                if let Err(refusal) = strict_gateway_read(&req.body) {
-                    issuer
-                        .contract_refusals
-                        .lock()
-                        .unwrap()
-                        .push(refusal.clone());
-                    return write_json(&mut stream, 400, &error_body(&refusal)).await;
-                }
             }
             let inputs: Option<Vec<Presented>> = req
                 .spends
@@ -5321,7 +5286,8 @@ fn engine_declarations(
     let quantum = CACHED_PREFIX_QUANTUM;
     let window = model_context_length(config);
     let mut out = Vec::new();
-    if let Some(asked) = items::asked() {
+    let asked = items::asked().expect("a request for items");
+    {
         let input = items::without_status(&asked.input);
         let groups = eidola_common::items::chat_messages(&asked.input);
         // Every earlier prompt this one begins with, and every earlier prompt
@@ -5351,25 +5317,6 @@ fn engine_declarations(
                 .sum();
             out.push((cached, (resumed - cached + added + 32).min(window - cached)));
         }
-        return out;
-    }
-    for entry in issuer.engine_cache.lock().unwrap().iter() {
-        if entry.key != key || entry.tools != tools || entry.continued {
-            continue;
-        }
-        if messages.len() < entry.messages.len()
-            || messages[..entry.messages.len()] != entry.messages[..]
-        {
-            continue;
-        }
-        let (resumed, added) = (entry.prompt as u64, &messages[entry.messages.len()..]);
-        let cached = resumed.saturating_sub(1) / quantum * quantum;
-        if cached == 0 || resumed > window {
-            continue;
-        }
-        let byte_term = (engine_added_bytes(added) * 2).div_ceil(3);
-        let new = resumed - cached + byte_term + 8 * added.len() as u64 + 32;
-        out.push((cached, new.min(window - cached)));
     }
     out
 }
@@ -5425,20 +5372,12 @@ fn worst_case_cost(config: &MockConfig, request: &serde_json::Value) -> Option<u
         .as_array()?
         .iter()
         .find(|row| row.get("id").and_then(|id| id.as_str()) == Some(model))?;
-    let messages = request.get("messages")?.as_array()?;
-    let tools = request
-        .get("tools")
-        .and_then(|t| t.as_array())
-        .map(Vec::as_slice);
     // A counted prompt is held at most at the row's window, as the gateway
     // holds it.
     let length = match request.get("cached_prefix") {
         Some(prefix) => prefix["cached_tokens"].as_u64()? + prefix["new_tokens"].as_u64()?,
         None => items::asked()
-            .map_or_else(
-                || eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens(),
-                |asked| eidola_common::items::prompt_tokens(&asked.input, asked.tools.as_deref()),
-            )
+            .map(|asked| eidola_common::items::prompt_tokens(&asked.input, asked.tools.as_deref()))?
             .min(row.get("context_length")?.as_u64()?),
     };
     let base = row.get("pricing")?;
@@ -5936,14 +5875,6 @@ pub fn test_client() -> eidola_app_core::transport::Client {
     }
 }
 
-/// With `EIDOLA_TEST_WIRE=items`, `core` asks Eidola's routes for items, so
-/// every case runs on the route the app uses once its engines serve it.
-pub fn ask_by_environment(core: &AppCore) {
-    if items::by_default() {
-        core.test_ask_for_items();
-    }
-}
-
 pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) {
     // The injected plain client is built before `AppCore` (which installs the
     // rustls provider), so install it here first. Idempotent across tests.
@@ -5953,7 +5884,6 @@ pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) 
     let data_dir = dir.path().join("data");
     let core =
         AppCore::with_test_http_client(config_dir, data_dir, test_client()).expect("open core");
-    ask_by_environment(&core);
     if let Some(calendar) = config.issuer_calendar {
         core.test_set_issuer_calendar(calendar);
     }
@@ -5976,7 +5906,6 @@ pub fn core_on_host(
         .build()
         .expect("plain http client");
     let core = AppCore::on_host_with_test_http_client(profile, client).expect("open core");
-    ask_by_environment(&core);
     if let Some(calendar) = config.issuer_calendar {
         core.test_set_issuer_calendar(calendar);
     }
@@ -6032,7 +5961,6 @@ pub fn core_behind_shim(
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
-    ask_by_environment(&core);
     if let Some(calendar) = config.issuer_calendar {
         core.test_set_issuer_calendar(calendar);
     }
@@ -6163,7 +6091,6 @@ pub fn reopen_core(dir: &tempfile::TempDir, base_url: &str) -> AppCore {
     let data_dir = dir.path().join("data");
     let core =
         AppCore::with_test_http_client(config_dir, data_dir, test_client()).expect("reopen core");
-    ask_by_environment(&core);
     core.runtime()
         .block_on(core.set_base_url("eidola", base_url.to_string()))
         .expect("set base url");

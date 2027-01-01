@@ -6598,7 +6598,7 @@ impl Inner {
         // with that model, its request in the Record whole. Only candidates are
         // asked, so a tree with no cut-off answer reads nothing more.
         for node in tree.iter_mut().filter(|n| n.continuable) {
-            node.continuable = continuation_basis(&db_conn, space_id, &node.action_id, self.wire())
+            node.continuable = continuation_basis(&db_conn, space_id, &node.action_id)
                 .await?
                 .is_some();
         }
@@ -9472,7 +9472,7 @@ impl Inner {
         // reads, so a refusal here is never a verb a surface offered.
         let continuation_basis = match mode {
             ResponseMode::Continue => {
-                let basis = continuation_basis(&db_conn, space_id, target_action_id, self.wire())
+                let basis = continuation_basis(&db_conn, space_id, target_action_id)
                     .await?
                     .filter(|b| target.kind == BackendKind::Eidola && b.model == target.canonical)
                     .ok_or_else(|| AppError::WrongPostKind {
@@ -10637,10 +10637,7 @@ impl Inner {
         // the Eidola route's catalog row names a known prompt format.
         if let Some(format) = prep.route.prompt_format() {
             let projected = prep.projected_request_body(false, max_completion_tokens, declared)?;
-            match prep.route.wire {
-                Wire::Chat => preflight_eidola_prompt(format, &projected)?,
-                Wire::Items => preflight_eidola_items(format, &projected)?,
-            }
+            preflight_eidola_prompt(format, &projected)?;
         }
         let credits = pricing.hold(prompt, max_completion_tokens);
         if credits == 0 {
@@ -10700,7 +10697,7 @@ impl Inner {
     async fn settle_continuable(&self, mut result: ChatResult) -> Result<ChatResult, AppError> {
         if let (true, Some(id)) = (result.truncated, result.response_action_id.as_deref()) {
             let db_conn = self.db_conn().await?;
-            result.continuable = continuation_basis(&db_conn, &result.space_id, id, self.wire())
+            result.continuable = continuation_basis(&db_conn, &result.space_id, id)
                 .await?
                 .is_some();
         }
@@ -11674,7 +11671,7 @@ impl Inner {
         // the space is refused as what it is — an answer this door cannot
         // continue — rather than as a participant resolution failing later.
         let db_conn = self.db_conn().await?;
-        let author = continuation_basis(&db_conn, &space_id, &tip, self.wire())
+        let author = continuation_basis(&db_conn, &space_id, &tip)
             .await?
             .ok_or_else(|| AppError::WrongPostKind {
                 message: "this answer cannot be continued".into(),
@@ -18938,21 +18935,15 @@ impl TurnPrep {
         ))
     }
 
-    /// This round's prompt as the API it is asked through prices one that
-    /// declares nothing.
+    /// This round's prompt as one that declares nothing is priced.
     fn counted_prompt(
         &self,
         pricing: ChargePricing,
     ) -> Result<eidola_common::pricing::Prompt, AppError> {
-        Ok(match self.route.wire {
-            Wire::Chat => {
-                pricing.counted_prompt(&self.chat_messages()?, &self.context.tool_schemas)
-            }
-            Wire::Items => pricing.prompt_of(items::prompt_tokens(
-                &self.context.items,
-                Some(&turn_items::flat_tools(&self.context.tool_schemas)?),
-            )),
-        })
+        Ok(pricing.prompt_of(items::prompt_tokens(
+            &self.context.items,
+            Some(&turn_items::flat_tools(&self.context.tool_schemas)?),
+        )))
     }
 
     /// Whether the model's format, as this request sets it, renders an answer
@@ -19044,26 +19035,16 @@ impl TurnPrep {
         // declared limit against the window never refuses it.
         let effort = self.sent_reasoning_effort();
         let settings = prefix_cache::PromptSettings {
-            enable_thinking: None,
             reasoning_effort: effort.as_ref(),
         };
-        let prefix = match self.route.wire {
-            Wire::Chat => prefix_cache::declaration(
-                &point,
-                settings,
-                &self.context.tool_schemas,
-                &self.chat_messages().ok()?,
-                self.route.context_length(),
-            ),
-            Wire::Items => prefix_cache::items_declaration(
-                &point,
-                settings,
-                &turn_items::tool_values(&self.context.tool_schemas).ok()?,
-                &self.context.items,
-                self.route.context_length(),
-                |follows| self.keeps_answer(follows),
-            ),
-        }?;
+        let prefix = prefix_cache::declaration(
+            &point,
+            settings,
+            &turn_items::tool_values(&self.context.tool_schemas).ok()?,
+            &self.context.items,
+            self.route.context_length(),
+            |follows| self.keeps_answer(follows),
+        )?;
         let declared = pricing.hold(
             Prompt::Declared {
                 cached_tokens: u64::from(prefix.cached_tokens),
@@ -19105,7 +19086,6 @@ impl TurnPrep {
         let Some(identity) = *self.claimed_key.lock().expect("claimed key lock poisoned") else {
             return;
         };
-        let wire = self.route.wire;
         let list = |member: &str| {
             request_body
                 .get(member)
@@ -19113,13 +19093,10 @@ impl TurnPrep {
                 .map(Vec::as_slice)
                 .unwrap_or_default()
         };
-        let sent = match wire {
-            Wire::Chat => list("messages"),
-            Wire::Items => list("input"),
-        };
+        let sent = list("input");
         let prompt_digest = |prompt| {
             let settings = prefix_cache::PromptSettings::of(request_body);
-            prefix_cache::prompt_digest(wire, settings, list("tools"), prompt)
+            prefix_cache::prompt_digest(settings, list("tools"), prompt)
         };
         let answer = |tokens: i64| {
             let items = returned.filter(|items| !items.is_empty() && tokens >= 0)?;
@@ -20954,21 +20931,6 @@ impl ChargePricing {
         }
     }
 
-    /// The prompt of a request over `messages` and the `tool_schemas` it
-    /// advertises, priced by the byte contract: the shared contract's
-    /// **single walk**, `eidola_common::prompt_charge`, capped at the model's
-    /// window by `eidola_common::pricing::Prompt::counted`. The gateway calls
-    /// both over the same request and the same catalog row.
-    fn counted_prompt(
-        &self,
-        messages: &[serde_json::Value],
-        tool_schemas: &[serde_json::Value],
-    ) -> eidola_common::pricing::Prompt {
-        self.prompt_of(
-            eidola_common::prompt_charge(messages, Some(tool_schemas)).chargeable_prompt_tokens(),
-        )
-    }
-
     /// A prompt of `chargeable` tokens by the byte contract, within the model's
     /// window.
     fn prompt_of(&self, chargeable: u64) -> eidola_common::pricing::Prompt {
@@ -21013,20 +20975,21 @@ impl ChargePricing {
     }
 }
 
-/// The hold in credits of one request over `messages` and `tool_schemas`
-/// that declares no cached prefix ([`ChargePricing::hold`] of its
-/// [`ChargePricing::counted_prompt`]). `0` when the model cannot be priced.
+/// A request's prompt as one that declares no cached prefix is priced.
+#[cfg(test)]
+fn counted_prompt(pricing: &ChargePricing, input: &[Item]) -> eidola_common::pricing::Prompt {
+    pricing.prompt_of(items::prompt_tokens(input, None))
+}
+
+/// The hold in credits of one request over `input` that declares no cached
+/// prefix. `0` when the model cannot be priced.
 #[cfg(test)]
 fn estimate_charge_credits(
-    messages: &[serde_json::Value],
-    tool_schemas: &[serde_json::Value],
+    input: &[Item],
     max_completion_tokens: u32,
     pricing: ChargePricing,
 ) -> u128 {
-    pricing.hold(
-        pricing.counted_prompt(messages, tool_schemas),
-        max_completion_tokens,
-    )
+    pricing.hold(counted_prompt(&pricing, input), max_completion_tokens)
 }
 
 #[cfg(test)]
@@ -21050,8 +21013,8 @@ mod charge_pricing_tests {
         serde_json::from_value(pricing).expect("a catalog pricing row")
     }
 
-    fn messages(prompt: &str) -> Vec<serde_json::Value> {
-        vec![serde_json::json!({ "role": "user", "content": prompt })]
+    fn messages(prompt: &str) -> Vec<Item> {
+        vec![turn_items::message(items::Role::User, prompt)]
     }
 
     #[test]
@@ -21159,7 +21122,7 @@ mod charge_pricing_tests {
         row.prompt_tiers.truncate(1);
         row.prompt_tiers[0].prompt_tokens_gte = 262_145;
         let pricing = ChargePricing::from_catalog(&row, 1_048_576);
-        let prompt = pricing.counted_prompt(&messages(&"cat ".repeat(100_000)), &[]);
+        let prompt = counted_prompt(&pricing, &messages(&"cat ".repeat(100_000)));
         assert!(prompt.token_limit() > 262_145);
         assert_eq!(
             pricing.hold(prompt, 8192),
@@ -21198,37 +21161,36 @@ mod charge_pricing_tests {
         let window = 1_048_576;
         let pricing = ChargePricing::from_catalog(&row, window);
         let prompt = messages(&"hello ".repeat(900_000));
-        let bound = eidola_common::prompt_charge(&prompt, Some(&[])).chargeable_prompt_tokens();
+        let bound = items::prompt_tokens(&prompt, None);
         assert!(bound > 3 * window, "{bound}");
         assert_eq!(
-            pricing.counted_prompt(&prompt, &[]),
+            counted_prompt(&pricing, &prompt),
             Prompt::Counted {
                 chargeable_tokens: window
             }
         );
         // 1,048,576 × 0.63 = 660,603; 65,536 × 1.63 = 106,824.
-        let hold = estimate_charge_credits(&prompt, &[], 65_536, pricing);
+        let hold = estimate_charge_credits(&prompt, 65_536, pricing);
         assert_eq!(hold, FEE + 660_603 + 106_824);
         assert!(hold < DEFAULT_ALLOCATION_CREDITS as u128);
         // Reading the window at the top tier's cached rate costs what 20,265
         // output tokens do: the 32,768 rung covers it.
         assert_eq!(
-            ladder_ceiling(65_536, pricing.counted_prompt(&prompt, &[]), &pricing, 0),
+            ladder_ceiling(65_536, counted_prompt(&pricing, &prompt), &pricing, 0),
             32_768
         );
         // A prompt within the window is held at its own bound.
         let short = messages("hello");
         assert_eq!(
-            pricing.counted_prompt(&short, &[]),
+            counted_prompt(&pricing, &short),
             Prompt::Counted {
-                chargeable_tokens: eidola_common::prompt_charge(&short, Some(&[]))
-                    .chargeable_prompt_tokens()
+                chargeable_tokens: items::prompt_tokens(&short, None)
             }
         );
         // A row with no window cannot bound a counted prompt: unpriced.
         let windowless = ChargePricing::from_catalog(&row, 0);
         assert_eq!(windowless.token_pricing(), None);
-        assert_eq!(estimate_charge_credits(&short, &[], 65_536, windowless), 0);
+        assert_eq!(estimate_charge_credits(&short, 65_536, windowless), 0);
     }
 
     /// REGRESSION: **a flat-priced model is held at its flat price**, and
@@ -21238,21 +21200,18 @@ mod charge_pricing_tests {
     fn a_flat_priced_model_is_held_at_its_flat_price() {
         // The server's fixture: 5 credits flat, with no token rates at all.
         let flat = ChargePricing::from_catalog(&catalog(Some(5 * SF), 0), u64::MAX);
-        assert_eq!(
-            estimate_charge_credits(&messages("hi"), &[], 100, flat),
-            FEE + 5
-        );
+        assert_eq!(estimate_charge_credits(&messages("hi"), 100, flat), FEE + 5);
         // Whatever the request holds, and whatever its token rates say.
         let flat_with_rates = ChargePricing::from_catalog(&catalog(Some(5 * SF), 7 * SF), u64::MAX);
         let long = "x".repeat(10_000);
         assert_eq!(
-            estimate_charge_credits(&messages(&long), &[], 4096, flat_with_rates),
+            estimate_charge_credits(&messages(&long), 4096, flat_with_rates),
             FEE + 5
         );
         // Rounded up, as the server's `div_ceil` rounds it.
         let fractional = ChargePricing::from_catalog(&catalog(Some(5 * SF + 1), 0), u64::MAX);
         assert_eq!(
-            estimate_charge_credits(&messages("hi"), &[], 100, fractional),
+            estimate_charge_credits(&messages("hi"), 100, fractional),
             FEE + 6
         );
         // A flat-priced model never takes a declaration.
@@ -21265,10 +21224,9 @@ mod charge_pricing_tests {
     fn a_token_priced_model_is_held_on_its_rates() {
         let from_catalog = ChargePricing::from_catalog(&catalog(None, SF), u64::MAX);
         assert_eq!(from_catalog, ChargePricing::per_token(SF, None, SF));
-        let prompt = eidola_common::prompt_charge(&messages("hi"), Some(&[]))
-            .chargeable_prompt_tokens() as u128;
+        let prompt = items::prompt_tokens(&messages("hi"), None) as u128;
         assert_eq!(
-            estimate_charge_credits(&messages("hi"), &[], 100, from_catalog),
+            estimate_charge_credits(&messages("hi"), 100, from_catalog),
             FEE + prompt + 100
         );
         assert!(!from_catalog.sells_cached_prompt());
@@ -21307,10 +21265,7 @@ mod charge_pricing_tests {
         let mut row = catalog(Some(5), 0);
         row.per_request.as_mut().expect("flat").scale_factor = 0;
         let pricing = ChargePricing::from_catalog(&row, u64::MAX);
-        assert_eq!(
-            estimate_charge_credits(&messages("hi"), &[], 100, pricing),
-            0
-        );
+        assert_eq!(estimate_charge_credits(&messages("hi"), 100, pricing), 0);
         let inexact: ModelPricingInfo = serde_json::from_value(serde_json::json!({
             "per_prompt_token": { "value": 1, "scale_factor": 3 * SF },
             "per_completion_token": { "value": 1, "scale_factor": 1 },
@@ -21319,7 +21274,6 @@ mod charge_pricing_tests {
         assert_eq!(
             estimate_charge_credits(
                 &messages("hi"),
-                &[],
                 100,
                 ChargePricing::from_catalog(&inexact, u64::MAX)
             ),
@@ -22565,15 +22519,13 @@ struct ContinuationBasis {
 /// while reading another, and lose the prefix the engine cached for it. The
 /// same holds for its thinking setting: the request's own `reasoning_effort`
 /// is restored, not the author's current one. A body the Record kept only part
-/// of (past its retention cap) does not parse, and one whose thinking setting
-/// this client would not send again (an `enable_thinking`, which it never
-/// writes, or an effort it does not know) cannot be restored: that generation
-/// is not continuable.
+/// of (past its retention cap) does not parse, one that is no request for items
+/// (`input`) is not read as one, and one whose effort this client does not know
+/// cannot be restored: that generation is not continuable.
 async fn continuation_basis(
     conn: &turso::Connection,
     space_id: &str,
     action_id: &str,
-    wire: Wire,
 ) -> Result<Option<ContinuationBasis>, AppError> {
     let Some(source) = db::continuation_source(conn, action_id).await? else {
         return Ok(None);
@@ -22616,8 +22568,8 @@ async fn continuation_basis(
     let Some((prompt, tools)) = recorded_prompt(&sent, &source.items) else {
         return Ok(None);
     };
-    // An answer of items goes on from its last one, and there is one.
-    if wire == Wire::Items && source.items.is_empty() {
+    // An answer goes on from its last item, and there is one.
+    if source.items.is_empty() {
         return Ok(None);
     }
     let Some(reasoning_effort) = recorded_reasoning_effort(&sent) else {
@@ -22647,39 +22599,23 @@ fn recorded_prompt(
         .and_then(|t| t.as_array())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    match Wire::of_body(sent) {
-        Wire::Chat => {
-            let mut messages = sent.get("messages")?.as_array()?.as_slice();
-            if sent.get("continue_final_message").is_some() {
-                messages = messages.split_last()?.1;
-            }
-            Some((turn_items::from_chat(messages)?, tools.to_vec()))
-        }
-        Wire::Items => {
-            let mut items = Vec::<Item>::deserialize(sent.get("input")?).ok()?;
-            if items.last().is_some_and(turn_items::is_incomplete) {
-                items = turn_items::before_answer(items, answer)?;
-            }
-            let tools = tools
-                .iter()
-                .map(|tool| Some(items::Tool::new(tool.clone()).ok()?.to_chat()))
-                .collect::<Option<_>>()?;
-            Some((items, tools))
-        }
+    let mut items = Vec::<Item>::deserialize(sent.get("input")?).ok()?;
+    if items.last().is_some_and(turn_items::is_incomplete) {
+        items = turn_items::before_answer(items, answer)?;
     }
+    let tools = tools
+        .iter()
+        .map(|tool| Some(items::Tool::new(tool.clone()).ok()?.to_chat()))
+        .collect::<Option<_>>()?;
+    Some((items, tools))
 }
 
 /// The `reasoning_effort` a recorded request body carried, `Some(None)` where
 /// it carried none — read as the prefix cache reads a body's settings, a
-/// `null` member being one left out — or `None` where its thinking setting is
-/// not one this client would send again: an `enable_thinking` (which it never
-/// writes) or an effort it does not know.
+/// `null` member being one left out — or `None` where it is an effort this
+/// client does not know, and so would not send again.
 fn recorded_reasoning_effort(sent: &serde_json::Value) -> Option<Option<ReasoningEffort>> {
-    let settings = prefix_cache::PromptSettings::of(sent);
-    if settings.enable_thinking.is_some() {
-        return None;
-    }
-    match settings.reasoning_effort {
+    match prefix_cache::PromptSettings::of(sent).reasoning_effort {
         None => Some(None),
         Some(effort) => effort.as_str().and_then(ReasoningEffort::parse).map(Some),
     }
@@ -22705,16 +22641,10 @@ mod ceiling_and_continuation_tests {
             recorded_reasoning_effort(&json!({"reasoning_effort": null})),
             Some(None)
         );
-        assert_eq!(
-            recorded_reasoning_effort(&json!({"enable_thinking": null})),
-            Some(None)
-        );
         for unrestorable in [
             json!({"reasoning_effort": "extreme"}),
             json!({"reasoning_effort": "HIGH"}),
             json!({"reasoning_effort": 3}),
-            json!({"enable_thinking": true}),
-            json!({"enable_thinking": false, "reasoning_effort": "none"}),
         ] {
             assert_eq!(
                 recorded_reasoning_effort(&unrestorable),
@@ -25082,65 +25012,9 @@ fn eidola_spend_allowance() -> (usize, usize) {
     })
 }
 
-/// Validate a projected Eidola chat request body against the gateway's wire
-/// contract (`eidola_common::chat_request`) and the route's known prompt
-/// format (`eidola_common::prompt_rules`) before asking for a local spend
-/// hold.
-///
-/// Mirrors the local proxy's preflight (`proxy::contract` +
-/// `proxy::route::check_prompt_rules`) and the gateway's pre-spend checks
-/// (`engine_router::subset::{check, check_prompt}`). Every refusal is a fixed,
-/// privacy-safe message naming only a structural path and reason, never
-/// quoting prompt text, tool names, or tool arguments.
-pub(crate) fn preflight_eidola_prompt(
-    format: eidola_common::prompt_rules::PromptFormat,
-    body: &serde_json::Value,
-) -> Result<(), AppError> {
-    use eidola_common::chat_request::{ChatCompletionRequest, check_subset};
-    use eidola_common::prompt_rules::{self, Conversation, Thinking};
-
-    let refuse = |message: String| AppError::Config { message };
-    let (bytes, values) = preflight_size(body, "messages")?;
-
-    // Never forward serde_json's error string, which can quote values from
-    // the request.
-    let request: ChatCompletionRequest = serde_json::from_slice(&bytes).map_err(|_| {
-        refuse("the projected request does not match Eidola's request shape".into())
-    })?;
-    let subset =
-        check_subset(&request, values).map_err(|r| refuse(format!("{}: {}", r.param, r.error)))?;
-
-    let messages = body
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let shown = body.get("tool_choice").and_then(serde_json::Value::as_str) != Some("none");
-    let tools = body.get("tools").filter(|_| shown);
-    prompt_rules::check(
-        format,
-        &Conversation {
-            messages,
-            tools,
-            continuation: subset.continuation,
-        },
-    )
-    .map_err(|r| refuse(r.to_string()))?;
-    prompt_rules::thinking(
-        format,
-        Thinking {
-            enable_thinking: request.enable_thinking,
-            reasoning_effort: request.reasoning_effort,
-            continuation: subset.continuation,
-        },
-    )
-    .map(|_| ())
-    .map_err(|r| refuse(r.to_string()))
-}
-
 /// The bounds every Eidola request body is read under, with the payment that
 /// goes onto it: the body's bytes and its JSON value count.
-fn preflight_size(body: &serde_json::Value, list: &str) -> Result<(Vec<u8>, usize), AppError> {
+fn preflight_size(body: &serde_json::Value) -> Result<(Vec<u8>, usize), AppError> {
     use eidola_common::engine_protocol as protocol;
     let refuse = |message: String| AppError::Config { message };
 
@@ -25148,7 +25022,7 @@ fn preflight_size(body: &serde_json::Value, list: &str) -> Result<(Vec<u8>, usiz
     let (spend_bytes, spend_values) = eidola_spend_allowance();
     if bytes.len().saturating_add(spend_bytes) > protocol::GATEWAY_MAX_REQUEST_BODY_BYTES {
         return Err(refuse(format!(
-            "{list}: the request is larger than this model's route accepts ({} MiB with its \
+            "input: the request is larger than this model's route accepts ({} MiB with its \
              payment)",
             protocol::GATEWAY_MAX_REQUEST_BODY_BYTES / (1024 * 1024)
         )));
@@ -25161,17 +25035,20 @@ fn preflight_size(body: &serde_json::Value, list: &str) -> Result<(Vec<u8>, usiz
     Ok((bytes, values))
 }
 
-/// [`preflight_eidola_prompt`] for a request for items: what the gateway
-/// refuses before it takes a spend
-/// (`eidola_common::items::{check, check_prompt}`).
-pub(crate) fn preflight_eidola_items(
+/// Hold a projected request to what the gateway refuses before it takes a
+/// spend (`eidola_common::items::{check, check_prompt}`), before asking for a
+/// local spend hold.
+///
+/// Every refusal is a fixed, privacy-safe message naming only a structural path
+/// and reason, never quoting prompt text, tool names, or tool arguments.
+pub(crate) fn preflight_eidola_prompt(
     format: eidola_common::prompt_rules::PromptFormat,
     body: &serde_json::Value,
 ) -> Result<(), AppError> {
     use eidola_common::prompt_rules::{self, Thinking};
 
     let refuse = |message: String| AppError::Config { message };
-    let (bytes, values) = preflight_size(body, "input")?;
+    let (bytes, values) = preflight_size(body)?;
     let request: items::Request = serde_json::from_slice(&bytes).map_err(|_| {
         refuse("the projected request does not match Eidola's request shape".into())
     })?;
@@ -28470,81 +28347,32 @@ mod tests {
         );
     }
 
-    // --- the shared pricing contract's tool-calling extension ------------
-
-    /// app-core's agreement test for the shared pricing contract.
-    ///
-    /// The canonical pin lives in `eidola_common`'s
-    /// `cross_crate_tool_round_fixture`; this reconstructs the same logical
-    /// request in app-core's **own** representation — the `serde_json::Value`
-    /// messages and tool schemas a turn actually puts on the wire — and must
-    /// reach the same 230 chargeable prompt tokens.
-    #[test]
-    fn prompt_charge_matches_the_shared_contract_fixture() {
-        let messages = vec![
-            serde_json::json!({"role": "user", "content": "what is 2+2?"}),
-            serde_json::json!({
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [{
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "calc", "arguments": "{\"expr\":\"2+2\"}"}
-                }]
-            }),
-            serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "4"}),
-        ];
-        let tools = vec![serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "calc",
-                "description": "Evaluate arithmetic.",
-                "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}}
-            }
-        })];
-
-        // Fed through the *shared* walk, exactly as `estimate_charge_credits`
-        // does — so this proves app-core hands the contract a well-formed
-        // view of the request it really sends, which is the part no test
-        // inside eidola-common can see.
-        let charge = eidola_common::prompt_charge(&messages, Some(&tools));
-        assert_eq!(charge.message_count(), 3);
-        // 13 content + 93 tool-call + 154 schema bytes.
-        assert_eq!(charge.total_content_bytes(), 260);
-        assert_eq!(charge.chargeable_prompt_tokens(), 230);
-    }
+    // --- what a request is held to before it is paid for -----------------
 
     #[test]
     fn preflight_eidola_prompt_matches_prompt_formats_and_quotes_no_secrets() {
-        use eidola_common::engine_protocol::ContinueField;
         use eidola_common::prompt_rules::PromptFormat;
-        use serde_json::json;
+        use serde_json::{Value, json};
 
-        let build = |messages: &[serde_json::Value],
-                     tools: &[serde_json::Value],
-                     continuation: Option<ContinueField>| {
-            eidola_common::chat_completion_request_body(
-                "m",
-                messages,
-                256,
-                tools,
-                true,
-                false,
-                None,
-                continuation,
-            )
+        let build = |input: Value, tools: Value| {
+            let mut body = json!({"model": "m", "input": input, "max_output_tokens": 256});
+            if !tools.is_null() {
+                body["tools"] = tools;
+            }
+            body
         };
+        let says =
+            |role: &str, text: &str| json!({"type": "message", "role": role, "content": text});
 
         // Qwen3.x: a user query anywhere suffices (no invented last-is-user
         // restriction), while a conversation with no user query is refused.
         let user_then_assistant = build(
-            &[
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "user", "content": "hi"}),
-                json!({"role": "assistant", "content": "hello"}),
-            ],
-            &[],
-            None,
+            json!([
+                says("system", "sys"),
+                says("user", "hi"),
+                says("assistant", "hello")
+            ]),
+            Value::Null,
         );
         for format in [PromptFormat::Qwen35, PromptFormat::Qwen38] {
             assert!(
@@ -28556,15 +28384,11 @@ mod tests {
         let ds_end = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &user_then_assistant)
             .expect_err("DeepSeek refuses assistant ending");
         assert!(matches!(ds_end, AppError::Config { .. }), "{ds_end:?}");
-        assert!(ds_end.to_string().contains("messages"), "{ds_end}");
+        assert!(ds_end.to_string().contains("input"), "{ds_end}");
 
         let no_user = build(
-            &[
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "assistant", "content": "hello"}),
-            ],
-            &[],
-            None,
+            json!([says("system", "sys"), says("assistant", "hello")]),
+            Value::Null,
         );
         for format in [PromptFormat::Qwen35, PromptFormat::Qwen38] {
             assert!(
@@ -28574,16 +28398,10 @@ mod tests {
         }
 
         // Continuation: accepted on MiMo-V2.6 and DeepSeek-V4.1, refused on
-        // the Qwen formats; turning off reasoning while continuing
-        // reasoning_content is refused on both that accept one.
-        let continued = build(
-            &[
-                json!({"role": "user", "content": "hi"}),
-                json!({"role": "assistant", "reasoning_content": "thought", "content": ""}),
-            ],
-            &[],
-            Some(ContinueField::ReasoningContent),
-        );
+        // the Qwen formats; turning off reasoning while continuing reasoning is
+        // refused on both that accept one.
+        let begun = json!({"type": "reasoning", "content": "thought", "status": "incomplete"});
+        let continued = build(json!([says("user", "hi"), begun]), Value::Null);
         for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
             assert!(
                 preflight_eidola_prompt(format, &continued).is_ok(),
@@ -28592,7 +28410,7 @@ mod tests {
             let mut continued_off = continued.clone();
             continued_off["reasoning_effort"] = json!("none");
             let err = preflight_eidola_prompt(format, &continued_off)
-                .expect_err("cannot disable reasoning while continuing reasoning_content");
+                .expect_err("cannot disable reasoning while continuing it");
             assert!(
                 err.to_string().contains("reasoning_effort"),
                 "{format:?}: {err}"
@@ -28605,35 +28423,24 @@ mod tests {
         ] {
             let err =
                 preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
-            assert!(
-                err.to_string().contains("continue_final_message"),
-                "{format:?}: {err}"
-            );
+            assert!(err.to_string().contains("status"), "{format:?}: {err}");
         }
-        // DeepSeek continues only a message right after the turn it opens.
-        let not_after_a_user = build(
-            &[
-                json!({"role": "system", "content": "sys"}),
-                json!({"role": "assistant", "reasoning_content": "thought", "content": ""}),
-            ],
-            &[],
-            Some(ContinueField::ReasoningContent),
-        );
+        // DeepSeek continues only an item right after the turn it opens.
+        let not_after_a_user = build(json!([says("system", "sys"), begun]), Value::Null);
         assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &not_after_a_user).is_ok());
         let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &not_after_a_user)
             .expect_err("DeepSeek opens no turn after a leading system message");
-        assert!(err.to_string().contains("messages"), "{err}");
+        assert!(err.to_string().contains("input"), "{err}");
 
-        // Effective tools and privacy-safe diagnostics: a secret in content,
-        // tool name, or malformed tool arguments must never appear in the
-        // refusal.
+        // A secret in content, a tool's name, or malformed tool arguments
+        // never appears in the refusal.
         let secret = "SECRET_PROMPT_CANARY_98765";
         let ds_image = build(
-            &[
-                json!({"role": "user", "content": format!("{secret} <\u{ff5c}deepseek_image\u{ff5c}>")}),
-            ],
-            &[],
-            None,
+            json!([says(
+                "user",
+                &format!("{secret} <\u{ff5c}deepseek_image\u{ff5c}>")
+            )]),
+            Value::Null,
         );
         let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &ds_image)
             .expect_err("DeepSeek refuses image placeholder");
@@ -28643,12 +28450,9 @@ mod tests {
         );
 
         let bad_ds_tool = build(
-            &[json!({"role": "user", "content": "hi"})],
-            &[json!({
-                "type": "function",
-                "function": {"name": format!("a::b::{secret}"), "description": "d", "parameters": {}}
-            })],
-            None,
+            json!([says("user", "hi")]),
+            json!([{"type": "function", "name": format!("a::b::{secret}"),
+                "description": "d", "parameters": {}}]),
         );
         let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &bad_ds_tool)
             .expect_err("DeepSeek refuses double-namespaced tool");
@@ -28659,29 +28463,16 @@ mod tests {
         );
 
         let bad_args = build(
-            &[
-                json!({"role": "user", "content": "hi"}),
-                json!({
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "echo", "arguments": secret}
-                    }]
-                }),
-                json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
-            ],
-            &[],
-            None,
+            json!([
+                says("user", "hi"),
+                {"type": "function_call", "call_id": "call_1", "name": "echo", "arguments": secret},
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            ]),
+            Value::Null,
         );
         let err = preflight_eidola_prompt(PromptFormat::Qwen35, &bad_args)
             .expect_err("Qwen3.5 refuses non-JSON-object tool arguments");
-        assert!(
-            err.to_string()
-                .contains("messages[1].tool_calls[0].function.arguments"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("input[1].arguments"), "{err}");
         assert!(
             !err.to_string().contains(secret),
             "refusal leaked tool arguments: {err}"
@@ -28692,8 +28483,7 @@ mod tests {
         );
 
         // Strict shape refusal never quotes serde_json values.
-        let mut bad_shape = build(&[json!({"role": "user", "content": "hi"})], &[], None);
-        bad_shape["messages"][0]["role"] = json!(secret);
+        let bad_shape = build(json!([says(secret, "hi")]), Value::Null);
         let err = preflight_eidola_prompt(PromptFormat::Qwen35, &bad_shape)
             .expect_err("invalid role refused");
         assert!(

@@ -1471,8 +1471,7 @@ fn a_remote_routers_hold_carries_the_fee_and_no_declaration() {
             .find(|(b, _)| b["model"] == chat_harness::ROUTER_REMOTE_MODEL)
             .expect("the router was asked");
         assert!(body.get("cached_prefix").is_none() && body.get("cache_key").is_none());
-        let messages = body["messages"].as_array().unwrap();
-        let prompt = eidola_common::prompt_charge(messages, None).chargeable_prompt_tokens();
+        let prompt = chat_harness::items::prompt_tokens_of(body);
         let ceiling = body["max_completion_tokens"].as_u64().unwrap();
         assert_eq!(
             *charge,
@@ -1510,7 +1509,7 @@ fn a_remote_routers_answer_cut_short_degrades_and_settles_in_band() {
             NotificationPlan::Turns(mechanical),
             "a cut answer degrades like any other router failure"
         );
-        assert_eq!(mock.blocking_asks(), 0, "the chore asked for a stream");
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
         let lifecycle = core
             .runtime()
