@@ -78,6 +78,19 @@ impl PromptFormat {
         matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
     }
 
+    /// Whether a client's first request for an answer asks for less than the
+    /// model's whole output limit, to hold less credit, and continues the
+    /// answer when that cuts it short. A format that does not must be asked
+    /// for the whole limit at once, and so must one that continues no message
+    /// ([`Self::continues_messages`]): its answers would end there.
+    ///
+    /// A client's rule, which nothing renders by. Separate from whether an
+    /// answer can be continued: one asked for whole is still continued where
+    /// it was cut off sooner.
+    pub const fn starts_below_output_limit(self) -> bool {
+        matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
+    }
+
     /// Whether the format renders a system message only as the first message
     /// ([`check`] refuses a later one).
     pub const fn system_only_first(self) -> bool {
@@ -1103,6 +1116,16 @@ mod tests {
                 "{format:?}"
             );
             assert_eq!(format.continues_messages(), continued.is_ok(), "{format:?}");
+        }
+    }
+
+    /// An answer begun below the limit has to be one that can go on past it.
+    #[test]
+    fn only_a_format_that_continues_starts_below_its_limit() {
+        for format in PromptFormat::ALL {
+            let low = matches!(format, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41);
+            assert_eq!(format.starts_below_output_limit(), low, "{format:?}");
+            assert!(!low || format.continues_messages(), "{format:?}");
         }
     }
 

@@ -10624,10 +10624,10 @@ impl Inner {
             None => prep.counted_prompt(pricing)?,
         };
         // The declaration fixes the bound; the rung covers every rate
-        // schedule reachable within it. A turn whose answers might not be
-        // continued asks for the whole limit, fitted by the same rule.
+        // schedule reachable within it. Every other turn asks for what is left
+        // of the whole limit, fitted by the same rule.
         let generated = prep.answer.generated;
-        let max_completion_tokens = if prep.continues_automatically() && !prep.offers_tools() {
+        let max_completion_tokens = if prep.starts_below_output_limit() {
             ladder_ceiling(prep.output_limit, prompt, &pricing, generated)
         } else {
             whole_limit_ceiling(prep.output_limit, prompt, &pricing, generated)
@@ -19286,6 +19286,21 @@ impl TurnPrep {
         !self.context.tool_schemas.is_empty()
     }
 
+    /// Whether this turn's paid requests climb the ladder ([`ladder_ceiling`])
+    /// rather than ask for the whole limit ([`whole_limit_ceiling`]): its
+    /// model's format starts low, or is one this build does not know, and no
+    /// tool is offered. Apart from whether an answer cut off is continued
+    /// ([`Self::continues_automatically`]): one that asked for the whole limit
+    /// and was given a lower rung, for its price, is.
+    fn starts_below_output_limit(&self) -> bool {
+        use eidola_common::prompt_rules::PromptFormat;
+        !self.offers_tools()
+            && self
+                .route
+                .prompt_format()
+                .is_none_or(PromptFormat::starts_below_output_limit)
+    }
+
     /// Only paid Eidola turns continue automatically. A direct engine gets the
     /// whole limit up front and can still offer manual continuation.
     fn continues_automatically(&self) -> bool {
@@ -22408,8 +22423,8 @@ pub(crate) const FALLBACK_MAX_COMPLETION_TOKENS: u32 = 4096;
 /// prompt's real token count, where this side has only the pricing contract's
 /// estimate, which is deliberately an over-count and would cut answers short
 /// exactly when a conversation is long. Paid turns use [`ladder_ceiling`]
-/// where an answer can be continued and [`whole_limit_ceiling`] where it might
-/// not be: on formats known to reject a continuation, and with tools offered.
+/// where their format starts low and no tool is offered, and
+/// [`whole_limit_ceiling`] otherwise ([`TurnPrep::starts_below_output_limit`]).
 pub(crate) fn completion_ceiling(declared_max_output: Option<u64>, context_length: u64) -> u32 {
     let declared = declared_max_output.unwrap_or(u64::from(FALLBACK_MAX_COMPLETION_TOKENS));
     let ceiling = if context_length == 0 {
@@ -22438,9 +22453,10 @@ fn ceiling_rungs(limit: u64) -> Vec<u64> {
     rungs
 }
 
-/// The completion ceiling a request of a turn that continues its answers
-/// automatically, and offers no tool, asks for: a rung of a short public
-/// ladder, chosen by a pure function of the request (`prompt`, the pricing it
+/// The completion ceiling a request of a turn that starts below its model's
+/// output limit asks for
+/// ([`eidola_common::prompt_rules::PromptFormat::starts_below_output_limit`],
+/// and no tool is offered): a rung of a short public ladder, chosen by a pure function of the request (`prompt`, the pricing it
 /// states, and `generated`, the output its answer has already produced) and
 /// the model's published numbers (`limit`, its declared output limit within
 /// its window, and `pricing`, its published prices).
@@ -22486,10 +22502,10 @@ pub(crate) fn ladder_ceiling(
     ceiling(rungs[at])
 }
 
-/// A request whose answer might not be resumable asks for what is left of the
-/// declared limit once `generated` is produced: one in a format known not to
-/// resume an answer, and one that offers tools, since a call cut off partway is
-/// resumed in no format. If that would exceed one standard token, use the
+/// Every other paid request asks for what is left of the declared limit once
+/// `generated` is produced: one in a format that starts there, as every format
+/// that cannot resume an answer does, and one that offers tools, since a call
+/// cut off partway is resumed in no format. If that would exceed one standard token, use the
 /// highest public rung that fits. As in [`ladder_ceiling`], leave an oversized
 /// minimum rung for the normal funding checks. Neither choice consults the
 /// wallet.
