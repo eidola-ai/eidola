@@ -236,32 +236,45 @@ impl<'a> Given<'a> {
         self.walk.added(id);
     }
 
-    /// The ids of the run `text`, if lengths were given for it that are its tokens'.
+    /// Gives `push` the ids of the run `text` and answers `true`, if lengths were given
+    /// for it that are its tokens'. On `false` what was given is not the run's.
+    ///
+    /// Every piece is looked up, however few ids `push` keeps: whether the lengths are
+    /// the run's does not depend on a limit.
     pub(crate) fn run(
         &mut self,
         text: &str,
         token: impl Fn(&[u8]) -> Option<u32>,
-    ) -> Option<Vec<u32>> {
-        let (turn, slot) = self.walk.run(text)?;
-        ids_of(text.as_bytes(), self.turns.get(turn)?.get(slot)?, token)
+        push: impl FnMut(u32),
+    ) -> bool {
+        self.walk
+            .run(text)
+            .and_then(|(turn, slot)| self.turns.get(turn)?.get(slot))
+            .is_some_and(|lengths| split(text.as_bytes(), lengths, token, push))
     }
 }
 
-/// The ordinary tokens `text` splits into at `lengths`, if it does.
-fn ids_of(text: &[u8], lengths: &[u8], token: impl Fn(&[u8]) -> Option<u32>) -> Option<Vec<u32>> {
+/// Gives `push` the ordinary tokens `text` splits into at `lengths`; `false` where it
+/// does not, when some may have been given.
+fn split(
+    text: &[u8],
+    lengths: &[u8],
+    token: impl Fn(&[u8]) -> Option<u32>,
+    push: impl FnMut(u32),
+) -> bool {
     let total: usize = lengths.iter().map(|length| usize::from(*length)).sum();
-    if total != text.len() {
-        return None;
-    }
     let mut rest = text;
-    lengths
-        .iter()
-        .map(|length| {
-            let (piece, after) = rest.split_at(usize::from(*length));
-            rest = after;
-            token(piece)
-        })
-        .collect()
+    total == text.len()
+        && lengths
+            .iter()
+            .map_while(|length| {
+                let (piece, after) = rest.split_at(usize::from(*length));
+                rest = after;
+                token(piece)
+            })
+            .map(push)
+            .count()
+            == lengths.len()
 }
 
 /// A tokenizer an answer is checked against, and the prompts it encodes.
@@ -401,8 +414,9 @@ pub fn sampled_lengths<C: Codec>(
         let Some(sizes) = run_lengths(sizes) else {
             return Ok(None);
         };
-        let read_back = ids_of(run.as_bytes(), &sizes, |piece| codec.ordinary_token(piece));
-        if read_back.as_deref() != Some(sampled) {
+        let mut read_back = Vec::with_capacity(sampled.len());
+        let token = |piece: &[u8]| codec.ordinary_token(piece);
+        if !split(run.as_bytes(), &sizes, token, |id| read_back.push(id)) || read_back != sampled {
             return Ok(None);
         }
         lengths.push((slot, sizes));

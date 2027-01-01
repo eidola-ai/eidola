@@ -173,12 +173,19 @@ impl IdsEncoder {
             }
             Piece::Run(range) => {
                 let text = &text[range];
-                let sampled = given
-                    .as_mut()
-                    .and_then(|given| given.run(text, |piece| owner.ordinary_token(piece)));
-                match sampled {
-                    Some(ids) => Ok(ids.into_iter().all(|id| output.push(id))),
-                    None => self.plain(text, &mut output),
+                let before = output.ids.len();
+                // Past the limit an id is counted by none: `Output` keeps no more.
+                let sampled = given.as_mut().is_some_and(|given| {
+                    let token = |piece: &[u8]| owner.ordinary_token(piece);
+                    given.run(text, token, |id| {
+                        output.push(id);
+                    })
+                });
+                if sampled {
+                    Ok(output.remaining() > 0)
+                } else {
+                    output.ids.truncate(before);
+                    self.plain(text, &mut output)
                 }
             }
         })?;

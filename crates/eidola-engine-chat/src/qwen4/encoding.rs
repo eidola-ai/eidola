@@ -303,9 +303,15 @@ impl Qwen4Tokenizer {
                 return Ok(true);
             };
             let text = &prompt.text[first.start..last.end];
-            if let Some(ids) = given.run(text, |piece| self.base_token(piece)) {
-                out.extend(ids);
-            } else {
+            let before = out.len();
+            // No more than `limit` ids are held, whatever the lengths say.
+            let push = |id| {
+                if out.len() < limit {
+                    out.push(id);
+                }
+            };
+            if !given.run(text, |piece| self.base_token(piece), push) {
+                out.truncate(before);
                 for part in run.iter() {
                     if !self.encode_ordinary_into(&prompt.text[part.clone()], out, limit)? {
                         return Ok(false);
