@@ -120,8 +120,8 @@ exit 37
         format!("http://{}/v1", proxy.address)
     );
     assert_eq!(
-        config["providers"]["eidola"]["compatibility"],
-        serde_json::json!({ "supportsPromptCacheKey": true })
+        config["providers"]["eidola"]["package"],
+        "@opencode/ai/providers/openai-compatible/responses"
     );
     assert_eq!(
         config["providers"]["eidola"]["models"],

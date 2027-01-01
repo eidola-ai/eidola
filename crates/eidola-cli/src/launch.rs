@@ -81,12 +81,8 @@ impl Launch {
                     "enabled_providers": ["eidola"],
                     "providers": { "eidola": {
                         "name": "Eidola",
-                        "package": "@opencode/ai/providers/openai-compatible",
+                        "package": "@opencode/ai/providers/openai-compatible/responses",
                         "env": ["EIDOLA_PROXY_KEY"],
-                        // OpenCode sends its session as `prompt_cache_key` on
-                        // Chat Completions only to a provider that says it
-                        // takes one.
-                        "compatibility": { "supportsPromptCacheKey": true },
                         "settings": { "baseURL": format!("http://{}/v1", self.address) },
                         "models": { (&self.model): entry }
                     } }
