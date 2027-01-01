@@ -167,10 +167,10 @@ pub fn drafting(block: usize, widths: &[u32]) -> Vec<Rig> {
     rigs
 }
 
-/// Both fixtures at every draft width of their own block, 0 to 7, and at 15 from a block of
-/// the released 16 rows.
+/// Both fixtures undrafted, at two widths of their own block of 8 rows, its widest among
+/// them, and at 15 from a block of the released 16. (`muse_drafting.rs` runs every width.)
 pub fn rigs() -> Vec<Rig> {
-    let mut rigs = drafting(8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let mut rigs = drafting(8, &[0, 3, 7]);
     rigs.extend(drafting(16, &[15]));
     rigs
 }

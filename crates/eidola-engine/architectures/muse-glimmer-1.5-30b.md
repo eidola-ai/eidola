@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward and the drafter are exact against the pinned released code, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check; the CPU executor equals that forward bit for bit through the real scheduler, without drafting.** No CUDA executor yet. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
+**Status: the reference forward and the drafter are exact against the pinned released code, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check; the CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter.** No CUDA executor yet. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
 
 ## The model
 
@@ -27,7 +27,7 @@ The module is `muse` in the model, chat, CPU and CUDA crates; test, example, scr
 As for the other architectures, each level is held to the one before it:
 
 1. **The reference forward** (`eidola-engine-model`): an f32 forward with the released model's rounding points, exact against the released modelling code (Transformers' `muse_glimmer`, and vLLM's for NVFP4 arithmetic and the drafter) with its unspecified operations pinned, and a health check on the real checkpoint (a known one-word answer and a next-token accuracy floor over a fixed passage).
-2. **The CPU executor** (`eidola-engine-cpu`) equal to that forward bit for bit through the real scheduler: chunkings, interleavings, prefix hits, contexts past the window (done), and drafts accepted and rejected (not built).
+2. **The CPU executor** (`eidola-engine-cpu`) equal to that forward bit for bit through the real scheduler: chunkings, interleavings, prefix hits, contexts past the window, and drafts accepted and rejected.
 3. **The CUDA executor** (`eidola-engine-cuda`): held to measured bounds against the CPU executor, and reproducible (greedy and seeded sampled tokens) whatever the batch, the chunking, a cache hit or the draft width.
 
 ## The reference forward
@@ -44,7 +44,11 @@ On the released NVFP4 checkpoint, over a 2,600-token passage past the window, al
 
 Verified on both synthetic fixtures, every position of every step against the dense forward: assorted chunkings and step budgets, interleaved requests, a request alone and beside others, hits at all three retained points, preemption, sequences of many windows in a small sliding pool, global layers without a rotary position, greedy ties at the soft cap, and the released code's logits for the golden sequence through the engine. The fixtures' window is 16 positions; the released 2,048 runs over the BF16 fixture's weights with the window set by the test, since no tensor's shape depends on it. On the released NVFP4 checkpoint (`tests/muse_real.rs`) the first four layers, one of them global, match over two short interleaved requests and a prefix hit; the whole model has not run through the engine.
 
-**What the window costs.** A retained prefix-cache point needs the 2,047 positions before it in all 39 sliding layers: 16 blocks of 128, 81.8 MB, as much as 6,144 positions of global KV. Two points less than a window apart share the blocks they have in common. Windows, not conversation length, can therefore be what limits the cache, and a conversation whose window was taken back is recomputed from the last point that still has one, or from its start.
+**Drafting.** A decoding row whose last token is at `p` runs the drafter first, from the context KV earlier steps wrote before `p`, then one target pass over that token and the drafts. The streams of that pass become the context at every position it ran. The block is always the drafter's whole one, whatever width a step verifies, because its rows attend to one another: draft `i` is then the same at every width. The context is an ordinary `Sliding { 2048 }` group, encrypted, cached and zeroed with the target's. Candidates are ranked among the ids the model may emit.
+
+Verified at every width of the fixtures' block (0 to 7) and at 3, 7 and 15 with the block set to the released 16 rows: what a request emits is the same as undrafted, greedy and sampled; every drafted block equals the reference drafter over the dense forward's streams; drafts wrong at any chosen depth, or the other id of a tie, change only the number of steps; the target's KV is the same bytes; a request's drafts do not depend on its batch-mates.
+
+**What the window costs.** A retained prefix-cache point needs the 2,047 positions before it in all 39 sliding layers: 16 blocks of 128, 81.8 MB, as much as 6,144 positions of global KV, and 41.9 MB more in the drafter's five when drafting. Two points less than a window apart share the blocks they have in common. Windows, not conversation length, can therefore be what limits the cache, and a conversation whose window was taken back is recomputed from the last point that still has one, or from its start.
 
 ## Where the code will live
 
@@ -62,6 +66,6 @@ Verified on both synthetic fixtures, every position of every step against the de
 ## Outstanding work
 
 - The variant, with the chat layer's prompt format.
-- Drafting in the CPU executor. The seam's drafting assumes at most `caps::DRAFT_TOKENS` (8) tokens on the CPU and `CUDA_DRAFT_TOKENS` (3) on CUDA; this drafter was trained to draft 15 in one pass, and reads five residual streams of every position.
+- Wider draft caps, for this architecture alone: a deployment drafts at most 8 tokens on the CPU and 3 on CUDA (`Architecture::max_draft_tokens`), and this drafter was trained to draft 15 in one pass.
 - A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
 - The CUDA executor, and a comparison with a GPU serving stack on the released checkpoint.

@@ -1,6 +1,6 @@
 # eidola-engine-cpu
 
-CPU reference executors for Eidola's inference engine: `src/mimo/` (`MimoCpuExecutor`), `src/deepseek/` (`DsCpuExecutor`), `src/muse/` (`MuseCpuExecutor`, no drafting), and `src/recurrent/` (`RecurrentExecutor`, whose `RecurrentModel` seam `src/qwen/` fills for Qwen3.8/3.5 as `QwenCpuExecutor` and `src/qwen4/` as `Qwen4CpuExecutor`; the other three stay apart, so each reads whole). Shared root: `src/page.rs` (`PageBuf`, `Tag`), `src/maintenance.rs` (a group's blocks, host tier and tables, and the one maintenance interpreter), `src/pool.rs`, `src/state.rs` (state buffers and slot tails, laid out by `src/recurrent/state.rs`). Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
+CPU reference executors for Eidola's inference engine: `src/mimo/` (`MimoCpuExecutor`), `src/deepseek/` (`DsCpuExecutor`), `src/muse/` (`MuseCpuExecutor`), and `src/recurrent/` (`RecurrentExecutor`, whose `RecurrentModel` seam `src/qwen/` fills for Qwen3.8/3.5 as `QwenCpuExecutor` and `src/qwen4/` as `Qwen4CpuExecutor`; the other three stay apart, so each reads whole). Shared root: `src/page.rs` (`PageBuf`, `Tag`), `src/maintenance.rs` (a group's blocks, host tier and tables, and the one maintenance interpreter), `src/pool.rs`, `src/state.rs` (state buffers and slot tails, laid out by `src/recurrent/state.rs`). Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
 
 Oracle every GPU executor diffs against: proves paged, chunked, prefix-cached, preempted, and speculative execution through `Engine` reproduces `eidola-engine-model` **bit for bit** (`f32::to_bits`, zero tolerance).
 
@@ -17,6 +17,7 @@ Oracle every GPU executor diffs against: proves paged, chunked, prefix-cached, p
 
 ## Drafter and architecture row-layout invariants
 
+- **Muse drafter:** always the drafter's whole block, never `k + 1` rows: they attend both ways, so a shorter block is another draft.
 - **MiMo MTP (normative for GPU):** depth `d` at slot `s` (`s >= d + 1`) consumes token `s` and **target** hidden state at anchor `a = s - 1 - d` (non-chained vendor convention).
 - Uses RoPE `a`, writes KV at `s`, predicts `s + 1`.
 - Consumed-token indexing preserves the block invariant; every drafter block stores a **boundary tap** (levels `0..k`) for prefix-hit resumes.

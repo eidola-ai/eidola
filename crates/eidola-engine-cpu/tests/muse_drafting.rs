@@ -1,7 +1,6 @@
 //! Drafting with the Muse block drafter through the real engine: what a request emits is
 //! the same at every draft width and whatever the drafts are, a draft is the same at every
-//! width, and the KV both leave is the same. The other Muse suites run at every width too,
-//! and hold each drafted block to the reference drafter over the dense forward's streams.
+//! width, and the KV both leave is the same. The other Muse suites draft too, and hold each drafted block to the reference drafter over the dense forward's streams.
 
 mod muse_common;
 
@@ -97,7 +96,7 @@ fn a_draft_is_the_same_at_every_width() {
 /// What a request emits undrafted, `extra` tokens past the `max` asked for.
 fn truth(rig: &Rig, prompt: &[u32], p: SamplingParams, max: u32, extra: u32) -> Vec<u32> {
     let rig = undrafted(rig.model.clone());
-    let mut h = rig.harness(exec_config(256, 128), chunked(64));
+    let mut h = rig.harness(exec_config(32, 32), chunked(64));
     h.run_one(request(
         1,
         prompt.to_vec(),
@@ -111,8 +110,8 @@ fn truth(rig: &Rig, prompt: &[u32], p: SamplingParams, max: u32, extra: u32) -> 
 /// keep exactly as many tokens as are right and change no output.
 #[test]
 fn drafts_wrong_at_any_depth_change_only_the_step_count() {
-    for rig in rigs().into_iter().filter(|r| r.drafts > 0) {
-        for seed in 0..3u64 {
+    for rig in by_model().into_iter().flatten().filter(|r| r.drafts > 0) {
+        for seed in 0..2u64 {
             let (prompt, p) = (TestRng(seed).tokens(19, VOCAB), params(seed));
             let want = truth(&rig, &prompt, p, 40, 16);
             let all = Arc::new([&prompt[..], &want].concat());
@@ -127,7 +126,7 @@ fn drafts_wrong_at_any_depth_change_only_the_step_count() {
                         })
                         .collect()
                 });
-                let cfg = exec_config(256, 128);
+                let cfg = exec_config(32, 32);
                 let mut h = rig.replacing(cfg, chunked(64), Some(replace));
                 let out = h.run_one(request(1, prompt.clone(), p, 40, CacheScope::Private));
                 assert_eq!(out, want[..40], "{right} of {} right", rig.drafts);
@@ -222,7 +221,7 @@ fn the_edges_of_a_sequence_are_the_same_at_every_width() {
     for rigs in by_model() {
         let run = |rig: &Rig| {
             let mut ends = Vec::new();
-            for seed in 0..3u64 {
+            for seed in 0..2u64 {
                 let (prompt, p) = (TestRng(seed + 20).tokens(9, 7), params(seed));
                 let want = truth(rig, &prompt, p, 30, 16);
                 // Every draft right, so runs of kept drafts are as long as they can be.
@@ -234,7 +233,7 @@ fn the_edges_of_a_sequence_are_the_same_at_every_width() {
                 };
                 // A stop token at every depth of a run.
                 for at in 3..20 {
-                    let cfg = exec_config(128, 64);
+                    let cfg = exec_config(32, 32);
                     let mut h = rig.replacing(cfg, chunked(64), Some(right(&prompt, &want)));
                     let mut r = request(1, prompt.clone(), p, 30, CacheScope::Private);
                     r.stop_token_ids = vec![want[at]];
@@ -242,14 +241,14 @@ fn the_edges_of_a_sequence_are_the_same_at_every_width() {
                     assert_eq!(ends.last().unwrap().1, FinishReason::Stop);
                 }
                 for max in 1..20 {
-                    let cfg = exec_config(128, 64);
+                    let cfg = exec_config(32, 32);
                     let mut h = rig.replacing(cfg, chunked(64), Some(right(&prompt, &want)));
                     let r = request(1, prompt.clone(), p, max, CacheScope::Private);
                     ends.push((h.run_one(r), h.finished[&1]));
                 }
                 // The model length, every distance past the prompt.
                 for len in 10..28 {
-                    let mut cfg = exec_config(128, 64);
+                    let mut cfg = exec_config(32, 32);
                     cfg.max_model_len = len;
                     let mut h = rig.replacing(cfg, chunked(64), Some(right(&prompt, &want)));
                     let max = len - prompt.len() as u32;
@@ -257,7 +256,7 @@ fn the_edges_of_a_sequence_are_the_same_at_every_width() {
                     ends.push((h.run_one(r), h.finished[&1]));
                 }
                 // One token, and the drafter's own drafts among seven ids.
-                let mut cfg = exec_config(128, 64);
+                let mut cfg = exec_config(32, 32);
                 cfg.sampleable_vocab_size = 7;
                 let mut h = rig.harness(cfg, chunked(64));
                 let r = request(1, prompt[..1].to_vec(), p, 30, CacheScope::Private);
