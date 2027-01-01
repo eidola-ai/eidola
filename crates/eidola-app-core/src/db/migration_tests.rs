@@ -1101,3 +1101,246 @@ async fn a_v0_1_1_profile_keeps_its_wallet_and_its_participants_unseeded() {
     // Reopening is an ordinary open of a current database.
     initialize(&conn).await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// 0009: a turn's output as items
+// ---------------------------------------------------------------------------
+
+/// Conversations as every version since v0.1.0 wrote them: two branches under
+/// one answer, a tool round that reasoned and narrated, answers cut off after
+/// some text and before any, a regenerated one, and a room opened from one.
+const CONVERSATIONS: &str = "
+    INSERT INTO space (id, title, linkability, created_at) VALUES ('talk', 'Talk', 'unlinked', 40);
+    INSERT INTO space_participant (space_id, participant_id, participant_scope, role, joined_at) VALUES
+        ('talk', 'user', 'global', 'owner', 40), ('talk', 'helper', 'global', 'member', 40);
+    INSERT INTO space (id, parent_space_id, title, linkability, created_at)
+        VALUES ('room', 'talk', 'A room', 'unlinked', 50);
+    INSERT INTO space_participant (space_id, participant_id, participant_scope, role, joined_at)
+        VALUES ('room', 'helper', 'global', 'member', 50);
+    INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, action_type, status, truncated, resumable, created_at) VALUES
+        ('t-ask', 'talk', 'user', 'global', 't-ask', 'user_input', 'complete', 0, 0, 41),
+        ('t-call', 'talk', 'helper', 'global', 't-call', 'tool_call', 'complete', 0, 0, 42),
+        ('t-result', 'talk', 'helper', 'global', 't-result', 'tool_result', 'error', 0, 0, 43),
+        ('t-answer', 'talk', 'helper', 'global', 't-answer', 'inference', 'complete', 0, 0, 44),
+        ('t-left', 'talk', 'user', 'global', 't-left', 'user_input', 'complete', 0, 0, 45),
+        ('t-right', 'talk', 'user', 'global', 't-right', 'user_input', 'complete', 0, 0, 46),
+        ('t-cut', 'talk', 'helper', 'global', 't-cut', 'inference', 'complete', 1, 1, 47),
+        ('t-thinking', 'talk', 'helper', 'global', 't-thinking', 'inference', 'complete', 1, 1, 48),
+        ('r-brief', 'room', 'helper', 'global', 'r-brief', 'brief', 'complete', 0, 0, 51),
+        ('r-answer', 'room', 'helper', 'global', 'r-answer', 'inference', 'complete', 0, 0, 52);
+    INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, supersedes_action_id, supersedes_item_id, action_type, created_at)
+        VALUES ('t-again', 'talk', 'helper', 'global', 't-answer', 't-answer', 't-answer', 'inference', 49);
+    INSERT INTO action_antecedent (action_id, antecedent_action_id, ordinal, relation) VALUES
+        ('t-call', 't-ask', 0, 'reply'), ('t-result', 't-call', 0, 'reply'),
+        ('t-answer', 't-ask', 0, 'reply'), ('t-again', 't-ask', 0, 'reply'),
+        ('t-left', 't-answer', 0, 'reply'), ('t-right', 't-answer', 0, 'reply'),
+        ('t-cut', 't-left', 0, 'reply'), ('t-thinking', 't-right', 0, 'reply'),
+        ('r-answer', 'r-brief', 0, 'reply');
+    INSERT INTO content_block (id, action_id, ordinal, block_type, text_content, tool_name, tool_call_id, data) VALUES
+        ('b01', 't-ask', 0, 'text', 'What is the tide?', NULL, NULL, NULL),
+        ('b02', 't-call', 0, 'thinking', 'Two sources,
+  then compare.', NULL, NULL, NULL),
+        ('b03', 't-call', 1, 'text', 'Looking it up — twice.', NULL, NULL, NULL),
+        ('b04', 't-call', 2, 'tool_use', NULL, 'search', 'c1', '{\"q\": \"tide\" }'),
+        ('b05', 't-call', 3, 'tool_use', NULL, 'search', 'c2', ''),
+        ('b06', 't-result', 0, 'tool_result', 'High at noon.', NULL, 'c1', NULL),
+        ('b07', 't-result', 1, 'tool_result', 'error: no query', NULL, 'c2', NULL),
+        ('b08', 't-answer', 0, 'thinking', 'One worked.', NULL, NULL, NULL),
+        ('b09', 't-answer', 1, 'text', 'High at **noon**.', NULL, NULL, NULL),
+        ('b10', 't-left', 0, 'text', 'Why?', NULL, NULL, NULL),
+        ('b11', 't-right', 0, 'text', 'And low?', NULL, NULL, NULL),
+        ('b12', 't-cut', 0, 'thinking', 'The moon.', NULL, NULL, NULL),
+        ('b13', 't-cut', 1, 'text', 'The moon pulls ', NULL, NULL, NULL),
+        ('b14', 't-thinking', 0, 'thinking', 'Half a period la', NULL, NULL, NULL),
+        ('b15', 't-again', 0, 'text', 'At noon.', NULL, NULL, NULL),
+        ('b16', 'r-brief', 0, 'text', 'Explain tides.', NULL, NULL, NULL),
+        ('b17', 'r-answer', 0, 'text', 'They rise and fall. 🌊', NULL, NULL, NULL);
+    INSERT INTO context_assembly (id, action_id, created_at) VALUES ('t-assembly', 't-answer', 44);
+    INSERT INTO context_assembly_action (context_assembly_id, action_id, position) VALUES
+        ('t-assembly', 't-ask', 0), ('t-assembly', 't-call', 1), ('t-assembly', 't-result', 2);
+    INSERT INTO prefix_cache_key (space_id, participant_id, backend_id, model, trust_domain, generation, key_bytes, created_at, last_used_at, resume_prompt_digest, resume_message_count, resume_prompt_tokens)
+        VALUES ('talk', 'helper', 'eidola', 'model-a', 'domain', 1, randomblob(32), 44, 44, zeroblob(32), 3, 900);
+";
+
+/// The fixture and [`CONVERSATIONS`], at the schema `migrations` of the
+/// anchor's reach.
+async fn with_conversations(conn: &Connection, migrations: usize) -> i64 {
+    make_v0_1_0_profile(conn).await;
+    if migrations > 0 {
+        run_migrations(conn, ANCHOR_VERSION, &MIGRATIONS[..migrations])
+            .await
+            .unwrap();
+    }
+    conn.execute_batch(CONVERSATIONS).await.unwrap();
+    get_user_version(conn).await.unwrap()
+}
+
+/// **Every conversation comes through to items**, from the oldest schema and
+/// from the one before: no row or value differs.
+#[tokio::test]
+async fn conversations_are_carried_into_items() {
+    for migrated in [0, MIGRATIONS.len() - 1] {
+        let (_db, conn) = memory().await;
+        let version = with_conversations(&conn, migrated).await;
+        let before = rows_of(&conn).await;
+        migrate(&conn, version).await.unwrap();
+        let changed = row_changes(&before, &rows_of(&conn).await);
+        assert_eq!(changed, if migrated == 0 { CHANGED } else { &[] });
+        assert_eq!(dangling(&conn).await, Vec::<String>::new());
+
+        let given = rows(
+            &conn,
+            "SELECT count(*) FROM content_block WHERE phase IS NOT NULL \
+             OR tool_namespace IS NOT NULL OR token_lengths IS NOT NULL",
+        )
+        .await;
+        assert_eq!(given[0][0], "0", "nothing is said that was not known");
+    }
+}
+
+/// **0009 stopped anywhere leaves the profile it found**: after any of its
+/// statements, whether the next one fails or the app is gone.
+#[tokio::test]
+async fn items_half_migrated_are_not_kept() {
+    let last = MIGRATIONS.len() - 1;
+    let sql = MIGRATIONS[last];
+    // Each statement's end: a `;` that ends its line outside a trigger's body.
+    let mut ends = Vec::new();
+    let (mut at, mut body) = (0, false);
+    for line in sql.split_inclusive('\n') {
+        at += line.len();
+        body = (body || line.starts_with("BEGIN")) && !line.starts_with("END;");
+        if line.trim_end().ends_with(';') && !body && !line.starts_with("--") {
+            ends.push(at);
+        }
+    }
+    assert_eq!(ends.len(), 7);
+    for end in ends {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eidola.db");
+        let (version, schema, before) = {
+            let (_db, conn) = open_file(&path).await;
+            let version = with_conversations(&conn, last).await;
+            (version, schema_of(&conn).await, rows_of(&conn).await)
+        };
+        {
+            let (_db, conn) = open_file(&path).await;
+            let broken = format!("{} INSERT INTO no_such_table VALUES (1);", &sql[..end]);
+            run_migrations(&conn, version, &[&broken])
+                .await
+                .expect_err("it stops there");
+        }
+        {
+            let (_db, conn) = open_file(&path).await;
+            conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+            conn.execute_batch(&sql[..end]).await.unwrap();
+        }
+        let (_db, conn) = open_file(&path).await;
+        assert_eq!(get_user_version(&conn).await.unwrap(), version);
+        assert_eq!(schema_of(&conn).await, schema);
+        assert_eq!(row_changes(&before, &rows_of(&conn).await), [""; 0]);
+        migrate(&conn, version).await.unwrap();
+    }
+}
+
+/// **Token lengths are of the text beside them**: whatever changes a block's
+/// text drops them, and writing the same text, or anything else, does not.
+#[tokio::test]
+async fn changed_text_forgets_its_token_lengths() {
+    let (_db, conn) = memory().await;
+    with_conversations(&conn, 0).await;
+    migrate(&conn, ANCHOR_VERSION).await.unwrap();
+    let lengths = async |id: &str| {
+        let sql = format!("SELECT token_lengths FROM content_block WHERE id = '{id}'");
+        rows(&conn, &sql).await[0][0].clone()
+    };
+    conn.execute_batch("UPDATE content_block SET token_lengths = 'BC' WHERE id IN ('b09', 'b04');")
+        .await
+        .unwrap();
+    for (id, same, edit) in [
+        (
+            "b09",
+            "text_content = text_content",
+            "text_content = 'At one.'",
+        ),
+        ("b04", "data = data, ordinal = 9", "data = '{}'"),
+    ] {
+        for (set, kept) in [(same, "BC"), (edit, "NULL")] {
+            conn.execute(
+                &format!("UPDATE content_block SET {set} WHERE id = '{id}'"),
+                (),
+            )
+            .await
+            .unwrap();
+            assert_eq!(lengths(id).await, kept, "{id}: {set}");
+        }
+    }
+}
+
+/// **0009 over a large profile**: run by hand for its time and memory, with
+/// `EIDOLA_ITEMS_PROFILE_THREADS` threads of 40 turns each.
+#[tokio::test]
+#[ignore = "generates a profile of hundreds of megabytes"]
+async fn items_migration_over_a_large_profile() {
+    let threads: usize =
+        std::env::var("EIDOLA_ITEMS_PROFILE_THREADS").map_or(500, |n| n.parse().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("eidola.db");
+    let last = MIGRATIONS.len() - 1;
+    let (version, blocks) = {
+        let (_db, conn) = open_file(&path).await;
+        let version = with_conversations(&conn, last).await;
+        let text = "The tide rises and falls twice a day, drawn by the moon. ".repeat(40);
+        for t in 0..threads {
+            let mut sql = format!(
+                "BEGIN; INSERT INTO space (id, title, linkability, created_at) \
+                 VALUES ('s{t}', 'S', 'unlinked', 60);"
+            );
+            for turn in 0..40 {
+                sql += &format!(
+                    "INSERT INTO action (id, space_id, participant_id, participant_scope, item_id, \
+                     action_type, created_at) VALUES \
+                     ('u{t}-{turn}', 's{t}', 'user', 'global', 'u{t}-{turn}', 'user_input', 61), \
+                     ('c{t}-{turn}', 's{t}', 'helper', 'global', 'c{t}-{turn}', 'tool_call', 62), \
+                     ('r{t}-{turn}', 's{t}', 'helper', 'global', 'r{t}-{turn}', 'tool_result', 63), \
+                     ('a{t}-{turn}', 's{t}', 'helper', 'global', 'a{t}-{turn}', 'inference', 64); \
+                     INSERT INTO content_block (id, action_id, ordinal, block_type, text_content, \
+                     tool_name, tool_call_id, data) VALUES \
+                     ('x1-{t}-{turn}', 'u{t}-{turn}', 0, 'text', '{text}', NULL, NULL, NULL), \
+                     ('x2-{t}-{turn}', 'c{t}-{turn}', 0, 'thinking', '{text}', NULL, NULL, NULL), \
+                     ('x3-{t}-{turn}', 'c{t}-{turn}', 1, 'tool_use', NULL, 'n', 'c', '{{}}'), \
+                     ('x4-{t}-{turn}', 'r{t}-{turn}', 0, 'tool_result', '{text}', NULL, 'c', NULL), \
+                     ('x5-{t}-{turn}', 'a{t}-{turn}', 0, 'thinking', '{text}', NULL, NULL, NULL), \
+                     ('x6-{t}-{turn}', 'a{t}-{turn}', 1, 'text', '{text}', NULL, NULL, NULL);"
+                );
+            }
+            conn.execute_batch(&(sql + "COMMIT;")).await.unwrap();
+        }
+        let count = rows(&conn, "SELECT count(*) FROM content_block").await;
+        (version, count[0][0].clone())
+    };
+    let rss = || {
+        // SAFETY: a zeroed `rusage` is a valid one, which the call fills in.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a live, writable `rusage`.
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        usage.ru_maxrss as u64
+            / if cfg!(target_os = "macos") {
+                1 << 20
+            } else {
+                1 << 10
+            }
+    };
+    let size = std::fs::metadata(&path).unwrap().len() >> 20;
+    let (_db, conn) = open_file(&path).await;
+    let (before, at) = (rss(), std::time::Instant::now());
+    migrate(&conn, version).await.unwrap();
+    println!(
+        "{blocks} blocks, {size} MB: {:?}, peak {} MB, {} MB before",
+        at.elapsed(),
+        rss(),
+        before
+    );
+    let after = rows(&conn, "SELECT count(*) FROM content_block").await;
+    assert_eq!(after[0][0], blocks);
+}

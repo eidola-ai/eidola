@@ -38,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0006_post_edits.sql"),
     include_str!("../schema/migrations/0007_participant_seed.sql"),
     include_str!("../schema/migrations/0008_delegation_end.sql"),
+    include_str!("../schema/migrations/0009_items.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
