@@ -1175,6 +1175,28 @@ fn events_are_exactly_this() {
     }
 }
 
+/// Holds more where `serde_json` keeps a map's order, as a whole-workspace build has it.
+#[test]
+fn a_tools_members_keep_their_order_as_chat_json() {
+    let tool: Tool = serde_json::from_str(
+        r#"{"type":"function","namespace":"n","name":"f","description":"d","strict":true,"parameters":{"b":1,"a":2}}"#,
+    )
+    .unwrap();
+    let names = |value: &Value| {
+        let members = value.as_object().unwrap().keys();
+        members.cloned().collect::<Vec<String>>()
+    };
+    let mut kept = names(tool.as_value());
+    kept.retain(|name| name != "type" && name != "namespace");
+    let chat = tool.to_chat();
+    assert_eq!(names(&chat["function"]), kept);
+    assert_eq!(
+        chat["function"]["parameters"],
+        tool.as_value()["parameters"]
+    );
+    assert_eq!(chat["namespace"], "n");
+}
+
 #[cfg(feature = "openapi")]
 #[test]
 fn a_clients_schema_has_only_what_it_is_sent() {

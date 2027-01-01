@@ -293,16 +293,22 @@ impl Tool {
 
     /// The tool as a chat format is shown it: its members within a
     /// `function`, but for its `type` and its `namespace`, which stay beside it.
+    ///
+    /// Where a `Value` keeps its members in order, they stay in the tool's: the
+    /// order is part of the prompt, and taking one out of a map may move another.
     pub fn to_chat(&self) -> Value {
         let mut tool = serde_json::json!({"type": "function"});
-        let mut function = self.0.clone();
-        if let Some(members) = function.as_object_mut() {
-            members.remove("type");
-            if let Some(namespace) = members.remove("namespace") {
-                tool["namespace"] = namespace;
+        let mut function = serde_json::Map::new();
+        for (name, value) in self.0.as_object().into_iter().flatten() {
+            match name.as_str() {
+                "type" => {}
+                "namespace" => tool["namespace"] = value.clone(),
+                _ => {
+                    function.insert(name.clone(), value.clone());
+                }
             }
         }
-        tool["function"] = function;
+        tool["function"] = function.into();
         tool
     }
 }
