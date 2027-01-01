@@ -1344,7 +1344,7 @@ async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
             "{account}: {} {:?} {} {:?}",
             a.secret_hash, a.stripe_customer_id, a.billing_state, a.created_at
         ));
-        let balance = store.available_balance(account).await.unwrap();
+        let balance = store.balance_summary(account).await.unwrap().available;
         out.push(format!("{account} balance: {balance}"));
         let lots = store.balance_pools(account).await.unwrap();
         let lots: Vec<_> = lots
@@ -1502,7 +1502,7 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
             .await
             .unwrap();
     assert!(matches!(issued, issuance::IssuanceRecord::Issued { .. }));
-    assert_eq!(store.available_balance(a).await.unwrap(), 1_950);
+    assert_eq!(store.balance_summary(a).await.unwrap().available, 1_950);
 
     let prunable: i64 = client
         .query_one(
@@ -1536,7 +1536,7 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
         .collect();
     assert_eq!(left, [(0, 0)]);
 
-    assert_eq!(store.available_balance(b).await.unwrap(), -900);
+    assert_eq!(store.balance_summary(b).await.unwrap().available, -900);
     let won = eidola_billing::observation::DisputeObservation {
         id: "dp_b1".into(),
         charge_id: "ch_b1".into(),
@@ -1548,7 +1548,7 @@ async fn the_binaries_answer_the_same_through_the_migrations() {
     guard.apply_observations(&[], &[], &[won]).await.unwrap();
     guard.release().await.unwrap();
     assert!(store.debts(b).await.unwrap().is_empty());
-    assert_eq!(store.available_balance(b).await.unwrap(), 100);
+    assert_eq!(store.balance_summary(b).await.unwrap().available, 100);
     drop(client);
     pool.close();
 }

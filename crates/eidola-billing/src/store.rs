@@ -11,6 +11,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::BillingError;
+use crate::balance::BalanceSummary;
 use crate::inbox;
 use crate::observation::{
     AccountState, DisputeObservation, DisputeStatus, Purchase, PurchaseKind, RefundObservation,
@@ -801,14 +802,15 @@ impl Store {
             .map(|row| row_refund(&row))
             .collect()
     }
-    /// The account's available balance ([`crate::balance::AVAILABLE_BALANCE`]).
-    pub async fn available_balance(&self, account: Uuid) -> Result<i64, BillingError> {
+    /// The account's balance and what sizes its conversions
+    /// ([`crate::balance::balance_summary`]).
+    pub async fn balance_summary(&self, account: Uuid) -> Result<BalanceSummary, BillingError> {
         eidola_telemetry::trace::in_span(
             tracing::info_span!(
-                "db.get_available_balance",
+                "db.get_balance_summary",
                 otel.status_code = tracing::field::Empty
             ),
-            async { crate::balance::available_balance(&self.client().await?, account).await },
+            async { crate::balance::balance_summary(&self.client().await?, account).await },
         )
         .await
     }

@@ -813,6 +813,9 @@
         "description": "Credit balance breakdown. All amounts are credits, denominated in\nmicro-USD (1 credit = $0.000001).",
         "required": [
           "available",
+          "subscription_grant_30d",
+          "converted_30d",
+          "ever_converted",
           "pools",
           "debts",
           "terms_outstanding",
@@ -824,6 +827,11 @@
             "format": "int64",
             "description": "Total spendable credits (expired pools excluded)."
           },
+          "converted_30d": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Credits converted to credentials in the last 30 days, from any source."
+          },
           "debts": {
             "type": "array",
             "items": {
@@ -831,12 +839,21 @@
             },
             "description": "Unrecovered chargeback value, valued in the original payment currency."
           },
+          "ever_converted": {
+            "type": "boolean",
+            "description": "Whether this account has ever converted credits to credentials."
+          },
           "pools": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/BalancePool"
             },
             "description": "Per-pool breakdown, earliest expiry first."
+          },
+          "subscription_grant_30d": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Credits the current subscription period grants per 30 days: its grant\ndivided by the calendar months it covers, rounded down, so a yearly\nplan counts as the monthly plan it equals. A period shorter than a\nmonth counts as one month. Converting credits does not lower it;\ncredits a refund or dispute took back are not counted. Several current\nsubscriptions are summed. 0 without one."
           },
           "terms_outstanding": {
             "type": "array",
