@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use eidola_common::items::{Request as ItemsBody, events::Event};
+use eidola_common::items::{Request as ItemsBody, events::ClientEvent};
 use eidola_common::pricing;
 use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
@@ -297,7 +297,7 @@ pub async fn chat_completions(
     tag = "Unlinked",
     request_body = ItemsBody,
     responses(
-        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = Event),
+        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ClientEvent),
         (status = 400, description = "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
         (status = 401, description = "Authentication failed", body = ErrorResponse),
         (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),

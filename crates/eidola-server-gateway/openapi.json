@@ -2278,9 +2278,13 @@
           "tokens": {
             "type": "array",
             "items": {
-              "type": [
-                "string",
-                "null"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/TokenLengths"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "description": "For each output item, the `tokens` to send back with it, or `null`\nwhere its text alone encodes to them."
@@ -2368,15 +2372,6 @@
                 "format": "int32",
                 "minimum": 0
               },
-              "output_tokens": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int32",
-                "description": "The tokens generated so far. A node tells the gateway, which bills\nan answer that ends early by it and never passes it on.",
-                "minimum": 0
-              },
               "type": {
                 "type": "string",
                 "enum": [
@@ -2412,27 +2407,6 @@
                 "type": "string",
                 "enum": [
                   "item.done"
-                ]
-              }
-            }
-          },
-          {
-            "type": "object",
-            "description": "The tokens generated so far, where no text came of them. Only a node\nsends it, to the gateway.",
-            "required": [
-              "output_tokens",
-              "type"
-            ],
-            "properties": {
-              "output_tokens": {
-                "type": "integer",
-                "format": "int32",
-                "minimum": 0
-              },
-              "type": {
-                "type": "string",
-                "enum": [
-                  "usage"
                 ]
               }
             }
@@ -2875,7 +2849,7 @@
         "type": "string",
         "description": "The byte lengths of one or more tokens, in order, held as they are written.",
         "minLength": 1,
-        "pattern": "^(_+[A-Za-z0-9-]|[B-Za-z0-9-])+$"
+        "pattern": "^([B-Za-z0-9-]|_{1,3}[A-Za-z0-9-]|_{4}[A-D])+$"
       },
       "Tool": {
         "$ref": "#/components/schemas/FunctionTool",
