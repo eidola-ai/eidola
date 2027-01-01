@@ -419,6 +419,7 @@ fn a_refused_declaration_of_a_turns_own_reasoning_is_forgotten() {
         let mut config = declaring(MIMO, true, &scripts);
         config.declared_max_output = Some(131_072);
         config.context_length = Some(262_144);
+        config.token_rates = chat_harness::ONE_RUNG_RATES;
         let refuse_next = config.refuse_next_declared.clone();
         let (mock, core, _dir) = setup(config);
         // The round after the tool meets an emptied cache, and its
@@ -549,6 +550,7 @@ fn a_continuation_declares_the_answer_it_goes_on_from() {
         let mut config = declaring(MIMO, true, &scripts);
         config.declared_max_output = Some(131_072);
         config.context_length = Some(262_144);
+        config.token_rates = chat_harness::ONE_RUNG_RATES;
         let (mock, core, _dir) = setup(config);
         let answer = turn(&core, &question(), None).unwrap();
         assert_eq!(answer.content, "The moon pulls.");
