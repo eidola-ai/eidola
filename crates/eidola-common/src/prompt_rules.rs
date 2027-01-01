@@ -77,6 +77,12 @@ impl PromptFormat {
     pub const fn continues_messages(self) -> bool {
         matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
     }
+
+    /// Whether the format renders a system message only as the first message
+    /// ([`check`] refuses a later one).
+    pub const fn system_only_first(self) -> bool {
+        matches!(self, PromptFormat::Qwen38 | PromptFormat::Qwen35)
+    }
 }
 
 impl Architecture {
