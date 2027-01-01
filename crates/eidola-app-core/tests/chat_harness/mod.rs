@@ -90,6 +90,8 @@ pub enum StreamEnd {
     DoneThenAbort,
     /// `[DONE]`, then an event past what any is read to.
     DoneThenFlood,
+    /// [`Self::DoneThenFlood`], and no refund before it.
+    DoneThenFloodUnrefunded,
 }
 
 /// A request for items read as the gateway reads it: by its strict request
@@ -3786,16 +3788,16 @@ async fn handle_chat(
             metadata["privacy"] =
                 serde_json::json!({ "authorization": { "method": "anonymous_credential" } });
             metadata["verification"] = serde_json::json!({});
-            let sse = Sse::new()
-                .content(STREAM_CONTENT)
-                .event(usage)
-                .event(metadata);
+            let mut sse = Sse::new().content(STREAM_CONTENT).event(usage);
+            if end != StreamEnd::DoneThenFloodUnrefunded {
+                sse = sse.event(metadata);
+            }
             match end {
                 StreamEnd::Done => sse.done(),
                 StreamEnd::Eof => sse.end(),
                 // Half of a chunk, and the connection closes under it.
                 StreamEnd::Abort => sse.raw(b"40\r\ndata: {\"cho"),
-                StreamEnd::DoneThenFlood => (0..24)
+                StreamEnd::DoneThenFlood | StreamEnd::DoneThenFloodUnrefunded => (0..24)
                     .fold(sse.event("[DONE]").chunk(":"), |sse, _| {
                         sse.chunk(vec![b' '; 64 * 1024])
                     })

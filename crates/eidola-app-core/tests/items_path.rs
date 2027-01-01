@@ -375,6 +375,31 @@ fn a_continuation_declares_the_answer_it_goes_on_from() {
     });
 }
 
+/// **An answer whose stream said it was over is whole**, though what follows
+/// its end cannot be read: it is written, and its hold settles, by recovery
+/// where no refund came before.
+#[test]
+fn an_answer_stays_whole_whatever_follows_its_end() {
+    for (end, recovered) in [
+        (StreamEnd::DoneThenAbort, 0),
+        (StreamEnd::DoneThenFlood, 0),
+        (StreamEnd::DoneThenFloodUnrefunded, 1),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::StreamingMetadataThen(end),
+                ..MockConfig::default()
+            });
+            let answer = turn(&core, "When is high tide?", None).expect("a whole answer");
+            assert_eq!(answer.content, chat_harness::STREAM_CONTENT, "{end:?}");
+            assert!(answer.response_action_id.is_some());
+            let wallet = core.runtime().block_on(core.wallet_lifecycle("eidola"));
+            assert!(wallet.unwrap().iter().all(|c| c.state != "spending"));
+            assert_eq!(mock.refund_hits(), recovered, "{end:?}");
+        });
+    }
+}
+
 /// **An answer from other weights than were asked is refused**, its text
 /// kept from the conversation and its charge settled, and that is the reason
 /// given however its stream then ends.

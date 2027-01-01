@@ -2005,7 +2005,7 @@ struct BilledEnding {
 /// refund arrived — those three under `NotStored`, where the in-band token is
 /// the only copy — and a transport failure before it, which only recovery
 /// settles.
-const BILLED_ENDINGS: [BilledEnding; 6] = [
+const BILLED_ENDINGS: [BilledEnding; 7] = [
     BilledEnding {
         chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Done),
         refund: RefundMode::NotStored,
@@ -2018,6 +2018,13 @@ const BILLED_ENDINGS: [BilledEnding; 6] = [
         refund: RefundMode::NotStored,
         whole: true,
         in_band: true,
+        failure: None,
+    },
+    BilledEnding {
+        chat: ChatBehavior::StreamingMetadataThen(StreamEnd::DoneThenFloodUnrefunded),
+        refund: RefundMode::Succeed,
+        whole: true,
+        in_band: false,
         failure: None,
     },
     BilledEnding {

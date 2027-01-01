@@ -11308,9 +11308,10 @@ impl Inner {
         // hold has settled above, and the Record keeps the raw exchange with
         // the failure as its error. No `inference` — the upstream never claimed
         // a completion. An answer that could not be read failed there, whatever
-        // its stream came to after.
+        // its stream came to after; one whose stream said it was over is whole,
+        // whatever followed.
         let unread = items_reader.as_mut().and_then(items_answer::Reader::failed);
-        if let Some(e) = unread.or(read_error) {
+        if let Some(e) = unread.or(read_error.filter(|_| !finished)) {
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 

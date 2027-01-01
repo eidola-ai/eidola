@@ -190,6 +190,25 @@ async fn a_stream_that_breaks_is_a_failure() {
     assert_eq!(failure.refund, None);
 }
 
+/// An answer whose stream said it was over is whole, though the connection
+/// then breaks inside the padding after it, or what comes with its end is
+/// nothing a node sends.
+#[tokio::test]
+async fn a_stream_is_whole_whatever_follows_its_end() {
+    for after in ["", "event: other\ndata: x\n\n"] {
+        let mut stream = framed(&whole(&["Whole."]));
+        stream.extend(after.bytes());
+        let response = serving_once(200, "text/event-stream", stream, true).await;
+        let answer = WholeAnswer::Node(std::time::Duration::from_secs(10))
+            .read_by(response, 1_000, "engine", Some(reader(1_000)))
+            .await
+            .ok()
+            .expect("a whole answer");
+        let body: Value = serde_json::from_slice(&answer.body.bytes).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "Whole.");
+    }
+}
+
 /// **An answer of items that could not be read says so**, whether its stream
 /// then ends, ends unfinished or breaks.
 #[tokio::test]

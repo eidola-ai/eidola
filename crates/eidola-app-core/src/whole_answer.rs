@@ -148,9 +148,11 @@ impl WholeAnswer {
         })
         .await;
         // An answer that could not be read failed there, whatever its stream
-        // came to after. Past its ceiling it is read to its end all the same:
-        // the stream's refunds are there.
-        let answer = if let Some(error) = items.failed().or(read.read_error) {
+        // came to after, and one whose stream said it was over is whole,
+        // whatever followed. Past its ceiling it is read to its end all the
+        // same: the stream's refunds are there.
+        let broke = read.read_error.filter(|_| !read.finished);
+        let answer = if let Some(error) = items.failed().or(broke) {
             Err(error)
         } else if items.past_ceiling() {
             Err(peer_read::answer_past_ceiling(backend_id))
