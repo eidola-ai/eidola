@@ -149,6 +149,19 @@ fn decode(codes: &[u8], out: &mut [f32]) {
     }
 }
 
+/// One row's `code · S_w`, each exact in BF16: the terms of a W4A16 product
+/// without `weight_scale_2`, which stays a factor on the sum.
+pub fn widen(codes: &[u8], scales: &[u8], out: &mut [f32]) {
+    assert!(out.len() == codes.len() * 2 && out.len() == scales.len() * BLOCK);
+    decode(codes, out);
+    for (block, &s) in out.as_chunks_mut::<BLOCK>().0.iter_mut().zip(scales) {
+        let s = fp8_e4m3_to_f32(s);
+        for v in block {
+            *v *= s;
+        }
+    }
+}
+
 /// One token's MLP input in FP4: E2M1 values and E4M3 block scales; a value
 /// is `code · scale · input_scale`.
 pub fn quantise_input(x: &[f32], input_scale: f32, codes: &mut [f32], scales: &mut [f32]) {
@@ -206,13 +219,7 @@ fn w4a16(x: &Matrix, w: &Nvfp4Matrix) -> Matrix {
         || vec![0.0f32; w.cols],
         |n, row, out| {
             let (c, s) = w.parts(codes, scales, n);
-            decode(c, row);
-            for (block, &s) in row.as_chunks_mut::<BLOCK>().0.iter_mut().zip(s) {
-                let s = fp8_e4m3_to_f32(s);
-                for v in block {
-                    *v *= s;
-                }
-            }
+            widen(c, s, row);
             for (t, o) in out.iter_mut().enumerate() {
                 *o = bf16_round(dot(x.row(t), row) * w.scale);
             }
@@ -327,6 +334,54 @@ mod tests {
         let mut out = [0.0; 4];
         decode(&[0x71, 0x9c], &mut out);
         assert_eq!(out, [0.5, 6.0, -2.0, -0.5]);
+    }
+
+    /// Every code under every scale a weight may hold (`open` refuses the
+    /// rest) widens to BF16 without rounding, its sign of zero included.
+    #[test]
+    fn widening_is_exact_for_every_code_and_scale() {
+        let codes: Vec<u8> = (0..8).map(|i| (2 * i) | (2 * i + 1) << 4).collect();
+        let (mut least, mut most) = (f32::INFINITY, 0.0f32);
+        for s in 0..0x7fu8 {
+            let mut out = [0.0f32; BLOCK];
+            widen(&codes, &[s], &mut out);
+            for (code, v) in out.into_iter().enumerate() {
+                let real = E2M1_VALUES[code] as f64 * fp8_e4m3_to_f32(s) as f64;
+                assert_eq!((v as f64).to_bits(), real.to_bits(), "{code} × {s:#x}");
+                assert_eq!(v.to_bits() & 0xffff, 0, "{code} × {s:#x}: {v} is not BF16");
+                if v != 0.0 {
+                    (least, most) = (least.min(v.abs()), most.max(v.abs()));
+                }
+            }
+        }
+        assert_eq!((least, most), (1.0 / 1024.0, 2688.0));
+    }
+
+    /// A widened weight in the BF16 product, its sum scaled after: the W4A16
+    /// product's bits. Under the large scale a widened value times it overflows,
+    /// so the sum is what either path scales.
+    #[test]
+    fn a_widened_weight_gives_the_same_product() {
+        let (rows, cols) = (70, 288);
+        for (scale, size) in [(3.7e-4, 1.0), (1e36, 2.0f32.powi(-20))] {
+            let (mut x, mut w) = (input(3, cols), matrix(rows, cols, None));
+            x.data.iter_mut().for_each(|v| *v *= size);
+            w.scale = scale;
+            let y = linear_nvfp4_rows(&x, &w);
+            for n in 0..rows {
+                let (c, s) = w.parts(w.codes.bytes(), w.scales.bytes(), n);
+                let mut row = vec![0.0; cols];
+                widen(c, s, &mut row);
+                for v in &mut row {
+                    *v = f32::from_bits(v.to_bits() & 0xffff_0000);
+                }
+                for t in 0..x.rows {
+                    let (got, want) = (bf16_round(dot(x.row(t), &row) * w.scale), y.row(t)[n]);
+                    assert!(got.is_finite(), "token {t} row {n}: {got}");
+                    assert_eq!(got.to_bits(), want.to_bits(), "token {t} row {n}");
+                }
+            }
+        }
     }
 
     /// The bound the W4A4 product rests on: the largest block dot and any two

@@ -102,8 +102,8 @@ impl KvCache {
 
     /// Whether it holds the keys and the values of exactly `positions`.
     pub fn holds(&self, positions: usize, width: usize) -> bool {
-        let want = positions * width;
-        self.keys.len() == want && self.values.len() == want
+        (positions.checked_mul(width))
+            .is_some_and(|want| self.keys.len() == want && self.values.len() == want)
     }
 
     /// The keys and the values of head `g` (of width `d`) at `positions`, in
@@ -285,7 +285,7 @@ impl MuseModel {
     ) -> Result<Matrix> {
         let a = &self.config().attention;
         let (d, nq, width) = (a.head_dim, a.num_q_heads, a.kv_width());
-        if cache.len(width) != start {
+        if !cache.holds(start, width) {
             return Err(Error::Input(format!(
                 "attention cache holds {} positions, the call starts at {start}",
                 cache.len(width)

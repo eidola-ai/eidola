@@ -73,7 +73,7 @@ impl<'a, F: Fn(usize, usize) -> (&'a [f32], &'a [f32]) + Sync> Context<'a> for F
 /// One side of a convolution over a block's rows: `coefficients` holds
 /// `[rows, 2 sides · taps · groups]`. Terms add in tap order in f32, rounded
 /// once to BF16.
-fn convolve(
+pub fn convolve(
     x: &Matrix,
     w: &ConvWeights,
     coefficients: &Matrix,
@@ -340,7 +340,7 @@ impl MuseDrafter {
 
 /// The indices of the `k` largest values, best first, ties to the lower one.
 /// A NaN ranks below every number.
-fn top_k(row: &[f32], k: usize) -> Vec<u32> {
+pub fn top_k(row: &[f32], k: usize) -> Vec<u32> {
     let key = |i: u32| {
         let v = row[i as usize];
         // `-0` and `+0` tie.

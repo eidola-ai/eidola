@@ -234,9 +234,14 @@ pub fn silu32(x: f32) -> f32 {
 }
 
 /// `tanh x` as `(1 - e) / (1 + e)` with `e = e^(-2|x|)` and `x`'s sign,
-/// evaluated in f64 and rounded to f32.
+/// evaluated in f64 and rounded to f32. Under 2^-12 it is `x` itself, which is
+/// `tanh x` rounded; `1 - e` would lose the digits of a small `x`, and then all
+/// of it.
 #[inline]
 pub fn tanh32(x: f32) -> f32 {
+    if x.abs() < f32::from_bits(0x3980_0000) {
+        return x;
+    }
     let x = x as f64;
     let e = det_exp(-2.0 * x.abs());
     ((1.0 - e) / (1.0 + e)).copysign(x) as f32
@@ -368,6 +373,13 @@ mod tests {
         // The bits are the contract.
         for (x, bits) in [(0.5f32, 0x3eec_9a9fu32), (-1.25, 0xbf59_291e)] {
             assert_eq!(tanh32(x).to_bits(), bits, "{:08x}", tanh32(x).to_bits());
+        }
+        // Rounded right at every small BF16 value, down to the least.
+        for b in 0..0x3a00u32 {
+            let x = f32::from_bits(b << 16);
+            let want = (x as f64).tanh() as f32;
+            assert_eq!(bf16_round(tanh32(x)), bf16_round(want), "{x:e}");
+            assert_eq!(tanh32(-x).to_bits(), (-tanh32(x)).to_bits(), "{x:e}");
         }
         for i in 0..4000 {
             let x = i as f32 * 0.005;
