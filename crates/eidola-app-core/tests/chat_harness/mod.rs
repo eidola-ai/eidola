@@ -803,6 +803,11 @@ pub enum RefundMode {
 /// [`MockConfig::published_sha256`]).
 pub type PublishedSha = Arc<std::sync::Mutex<Option<String>>>;
 
+/// [`MockConfig::token_rates`] of a model so dear that one standard token pays
+/// for no ceiling past the first rung, 8,192: what makes a turn that offers
+/// tools, which would ask for its whole limit, continue an answer.
+pub const ONE_RUNG_RATES: Option<(u64, u64)> = Some((1_000_000, 100_000_000));
+
 /// Credits added to [`MODEL`]'s completion rate (see
 /// [`MockConfig::completion_rate_bump`]).
 pub type RateBump = Arc<AtomicU64>;

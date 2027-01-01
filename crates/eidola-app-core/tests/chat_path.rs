@@ -10940,8 +10940,8 @@ fn the_ceiling_is_the_models_declared_output_limit() {
 // ===========================================================================
 // The ceiling ladder and automatic continuation
 //
-// A paid turn that can continue uses a public ladder (8,192 doubling up to the
-// model's declared limit), chosen from the request and the model's published
+// A paid turn that can continue, and offers no tool, uses a public ladder (8,192
+// doubling up to the model's declared limit), chosen from the request and the model's published
 // prices; an answer that stops at its ceiling, exactly continuable, is
 // continued at once with the request that began it plus the answer so far,
 // until it ends or reaches the declared limit, and written as one generation.
@@ -11258,13 +11258,16 @@ fn a_continuation_that_fails_leaves_the_answer_written_and_continuable() {
 #[test]
 fn a_failed_continuation_does_not_withdraw_tools() {
     run(|| {
-        let config = ladder_config(
-            ChatBehavior::LongAnswer {
-                requests: 3,
-                fail_at: Some(2),
-            },
-            131_072,
-        );
+        let config = MockConfig {
+            token_rates: chat_harness::ONE_RUNG_RATES,
+            ..ladder_config(
+                ChatBehavior::LongAnswer {
+                    requests: 3,
+                    fail_at: Some(2),
+                },
+                131_072,
+            )
+        };
         let fail = config.fail_next_chat.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
@@ -11516,8 +11519,8 @@ fn a_continuation_the_budget_cannot_pay_leaves_the_answer_written() {
 
 /// **A continuation may end in tool calls**: the continued text is the tool
 /// round's narration, and the request after the tool round is an ordinary
-/// one, a new answer on the first rung, declaring the anchor that began the
-/// round.
+/// one, a new answer, declaring the anchor that began the round. The model is
+/// dear enough that every request is on the first rung.
 #[test]
 fn an_automatic_continuation_may_end_in_a_tool_round() {
     run(|| {
@@ -11525,6 +11528,7 @@ fn an_automatic_continuation_may_end_in_a_tool_round() {
             declared_prompt_cache: Some(supported_prompt_cache()),
             cached_prompt_price: Some(CACHED_RATE),
             engine_prompt_tokens: Some(0),
+            token_rates: chat_harness::ONE_RUNG_RATES,
             ..ladder_config(ChatBehavior::ContinueIntoToolRound, 131_072)
         });
         with_account(&core);
@@ -11555,6 +11559,85 @@ fn an_automatic_continuation_may_end_in_a_tool_round() {
             call.blocks
         );
         assert_declarations_exact(&mock);
+    });
+}
+
+/// **A turn that offers tools asks for the whole limit at once**, on a model
+/// that can resume an answer: a call cut off at a lower ceiling could never be
+/// finished. The same turn without tools starts on the first rung. Either is
+/// held for exactly what it asks.
+#[test]
+fn a_turn_that_offers_tools_asks_for_its_whole_limit() {
+    for (tools, asked) in [(true, 131_072), (false, 8_192)] {
+        run(move || {
+            let (mock, core, _dir) = setup(ladder_config(ChatBehavior::OkEitherTransport, 131_072));
+            with_account(&core);
+            if tools {
+                with_echo_tool(&core);
+            }
+            turn(&core, "How high is the tide?", None, None);
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies[0].get("tools").is_some(), tools);
+            assert_eq!(ceilings(&bodies), [asked], "tools {tools}");
+            assert_eq!(mock.hold_mismatches(), 0, "tools {tools}");
+        });
+    }
+}
+
+/// Rates at which one standard token pays for 32,768 tokens of output and not
+/// for 40,000.
+const STEPPED_DOWN_RATES: Option<(u64, u64)> = Some((1_000_000, 27_000_000));
+
+/// **A tool turn stepped down from its whole limit still continues a text
+/// answer, and never past that limit**: the continuation asks for what the
+/// answer has left. Continued by the reader instead, it is a request of its
+/// own and asks for the whole limit, stepped down the same way.
+#[test]
+fn a_stepped_down_tool_turn_continues_within_its_limit() {
+    for fail_at in [None, Some(2)] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                token_rates: STEPPED_DOWN_RATES,
+                ..ladder_config(
+                    ChatBehavior::LongAnswer {
+                        requests: 2,
+                        fail_at,
+                    },
+                    40_000,
+                )
+            });
+            with_account(&core);
+            with_echo_tool(&core);
+            let (result, _, _) = ladder_turn(&core, "Tell me everything.");
+            let result = result.expect("an answer");
+            assert_eq!(ceilings(&mock.chat_bodies()), [32_768, 7_232]);
+            assert_eq!(result.truncated, fail_at.is_some());
+            if fail_at.is_some() {
+                let target = result.response_action_id.expect("an answer");
+                let (continued, _, _) = continue_streaming(&core, &target);
+                assert_eq!(continued.expect("continued").content, long_answer(2));
+                assert_eq!(ceilings(&mock.chat_bodies()), [32_768, 7_232, 32_768]);
+            }
+            assert!(mock.chat_bodies().iter().all(|b| b.get("tools").is_some()));
+            assert_eq!(mock.hold_mismatches(), 0);
+        });
+    }
+}
+
+/// **A turn whose tools are refused goes back to the ladder**: its toolless
+/// retry asks for the first rung, and is held for that.
+#[test]
+fn a_turn_whose_tools_are_refused_goes_back_to_the_ladder() {
+    run(|| {
+        let (mock, core, _dir) = setup(ladder_config(ChatBehavior::RejectTools, 131_072));
+        with_account(&core);
+        // The turn's own tool, which it can withdraw.
+        core.set_memory_enabled(true);
+        turn(&core, "How high is the tide?", None, None);
+        let bodies = mock.chat_bodies();
+        assert!(bodies[0].get("tools").is_some() && bodies[1].get("tools").is_none());
+        assert_eq!(ceilings(&bodies), [131_072, 8_192]);
+        assert_eq!(mock.hold_mismatches(), 0);
     });
 }
 
@@ -11709,7 +11792,7 @@ fn a_turn_on_another_backend_is_neither_laddered_nor_continued() {
 // continuable. A turn on such a model asks for the whole declared limit at
 // once, fitted under one denomination by the ladder's own rule, and is never
 // continued by itself; a row naming MiMo's or DeepSeek's format, or none this
-// build knows, keeps the ladder.
+// build knows, keeps the ladder for a turn that offers no tool.
 // ---------------------------------------------------------------------------
 
 const QWEN_MODELS: [&str; 2] = ["qwen3.8-27b", "qwen4-35b-a3b"];

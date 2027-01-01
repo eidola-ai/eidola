@@ -593,6 +593,7 @@ fn a_driven_turns_answer_is_continued_within_its_turn() {
             },
             declared_max_output: Some(65_536),
             context_length: Some(262_144),
+            token_rates: chat_harness::ONE_RUNG_RATES,
             ..MockConfig::default()
         });
         // On Eidola's own backend, the one whose answers can be continued.

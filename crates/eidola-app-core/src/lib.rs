@@ -10624,12 +10624,13 @@ impl Inner {
             None => prep.counted_prompt(pricing)?,
         };
         // The declaration fixes the bound; the rung covers every rate
-        // schedule reachable within it. A turn whose answers cannot be
+        // schedule reachable within it. A turn whose answers might not be
         // continued asks for the whole limit, fitted by the same rule.
-        let max_completion_tokens = if prep.continues_automatically() {
-            ladder_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated)
+        let generated = prep.answer.generated;
+        let max_completion_tokens = if prep.continues_automatically() && !prep.offers_tools() {
+            ladder_ceiling(prep.output_limit, prompt, &pricing, generated)
         } else {
-            whole_limit_ceiling(prep.output_limit, prompt, &pricing)
+            whole_limit_ceiling(prep.output_limit, prompt, &pricing, generated)
         };
         // Validate the final projected request (messages, effective tools,
         // flags and continuation) before asking for a local spend hold when
@@ -19279,8 +19280,14 @@ impl TurnPrep {
             .is_none_or(eidola_common::prompt_rules::PromptFormat::continues_messages)
     }
 
-    /// Only paid Eidola turns use the ladder. A direct engine gets the whole
-    /// limit up front and can still offer manual continuation.
+    /// Whether this turn's requests offer the model any tool. A call cut off
+    /// at its ceiling can never be continued, in any format.
+    fn offers_tools(&self) -> bool {
+        !self.context.tool_schemas.is_empty()
+    }
+
+    /// Only paid Eidola turns continue automatically. A direct engine gets the
+    /// whole limit up front and can still offer manual continuation.
     fn continues_automatically(&self) -> bool {
         self.route.upstream.pricing().is_some() && self.format_allows_continuation()
     }
@@ -22401,8 +22408,8 @@ pub(crate) const FALLBACK_MAX_COMPLETION_TOKENS: u32 = 4096;
 /// prompt's real token count, where this side has only the pricing contract's
 /// estimate, which is deliberately an over-count and would cut answers short
 /// exactly when a conversation is long. Paid turns use [`ladder_ceiling`]
-/// where an answer can be continued and [`whole_limit_ceiling`] on formats
-/// known to reject a continuation.
+/// where an answer can be continued and [`whole_limit_ceiling`] where it might
+/// not be: on formats known to reject a continuation, and with tools offered.
 pub(crate) fn completion_ceiling(declared_max_output: Option<u64>, context_length: u64) -> u32 {
     let declared = declared_max_output.unwrap_or(u64::from(FALLBACK_MAX_COMPLETION_TOKENS));
     let ceiling = if context_length == 0 {
@@ -22432,11 +22439,11 @@ fn ceiling_rungs(limit: u64) -> Vec<u64> {
 }
 
 /// The completion ceiling a request of a turn that continues its answers
-/// automatically asks for: a rung of a short public ladder, chosen by a pure
-/// function of the request (`prompt`, the pricing it states, and `generated`,
-/// the output its answer has already produced) and the model's published
-/// numbers (`limit`, its declared output limit within its window, and
-/// `pricing`, its published prices).
+/// automatically, and offers no tool, asks for: a rung of a short public
+/// ladder, chosen by a pure function of the request (`prompt`, the pricing it
+/// states, and `generated`, the output its answer has already produced) and
+/// the model's published numbers (`limit`, its declared output limit within
+/// its window, and `pricing`, its published prices).
 ///
 /// - **Wanted**: the smallest rung that covers the price of reading the
 ///   prompt bound at the cached rate (prompt rate when none is sold), at the
@@ -22479,19 +22486,24 @@ pub(crate) fn ladder_ceiling(
     ceiling(rungs[at])
 }
 
-/// Known formats that cannot resume an answer start at the declared limit.
-/// If that would exceed one standard token, use the highest public rung
-/// that fits. As in [`ladder_ceiling`], leave an oversized minimum rung for
-/// the normal funding checks. Neither choice consults the wallet.
+/// A request whose answer might not be resumable asks for what is left of the
+/// declared limit once `generated` is produced: one in a format known not to
+/// resume an answer, and one that offers tools, since a call cut off partway is
+/// resumed in no format. If that would exceed one standard token, use the
+/// highest public rung that fits. As in [`ladder_ceiling`], leave an oversized
+/// minimum rung for the normal funding checks. Neither choice consults the
+/// wallet.
 pub(crate) fn whole_limit_ceiling(
     limit: u32,
     prompt: eidola_common::pricing::Prompt,
     pricing: &ChargePricing,
+    generated: u64,
 ) -> u32 {
-    if pricing.token_pricing().is_none() {
-        return limit.max(1);
-    }
-    let rungs = ceiling_rungs(u64::from(limit));
+    let remaining = u64::from(limit).saturating_sub(generated).max(1);
+    let rungs = match pricing.token_pricing() {
+        Some(_) => ceiling_rungs(remaining),
+        None => vec![remaining],
+    };
     let ceiling = |rung| u32::try_from(rung).expect("rungs never exceed the u32 limit");
     let at = fitted_rung(&rungs, rungs.len() - 1, |rung| {
         pricing.hold(prompt, ceiling(rung))
@@ -22898,9 +22910,15 @@ mod ceiling_and_continuation_tests {
         let mut qwen38 = ChargePricing::per_token(150_000, Some(37_500), 2_200_000);
         qwen38.context_length = 262_144;
         assert_eq!(ladder_ceiling(65_536, counted(100), &qwen38, 0), 8_192);
-        assert_eq!(whole_limit_ceiling(65_536, counted(100), &qwen38), 65_536);
+        assert_eq!(
+            whole_limit_ceiling(65_536, counted(100), &qwen38, 0),
+            65_536
+        );
         let whole_window = eidola_common::pricing::Prompt::counted(1_000_000, 262_144);
-        assert_eq!(whole_limit_ceiling(65_536, whole_window, &qwen38), 65_536);
+        assert_eq!(
+            whole_limit_ceiling(65_536, whole_window, &qwen38, 0),
+            65_536
+        );
         // 262,144 × 0.15 = 39,322; 65,536 × 2.2 = 144,180.
         assert_eq!(
             qwen38.hold(whole_window, 65_536),
@@ -22911,25 +22929,48 @@ mod ceiling_and_continuation_tests {
         // standard token (1,312,720), at 65,536 it does not (657,360).
         let mid = ChargePricing::per_token(10 * SF, None, 10 * SF);
         assert!(mid.hold(counted(100), 131_072) > DEFAULT_ALLOCATION_CREDITS as u128);
-        assert_eq!(whole_limit_ceiling(131_072, counted(100), &mid), 65_536);
+        assert_eq!(whole_limit_ceiling(131_072, counted(100), &mid, 0), 65_536);
         assert_eq!(ladder_ceiling(131_072, counted(100), &mid, 0), 8_192);
-        assert_eq!(whole_limit_ceiling(131_072, counted(50_000), &mid), 32_768);
+        assert_eq!(
+            whole_limit_ceiling(131_072, counted(50_000), &mid, 0),
+            32_768
+        );
         let dear = ChargePricing::per_token(100 * SF, None, 100 * SF);
-        assert_eq!(whole_limit_ceiling(131_072, counted(9_000), &dear), 8_192);
+        assert_eq!(
+            whole_limit_ceiling(131_072, counted(9_000), &dear, 0),
+            8_192
+        );
         // A limit at or under the first rung is its only rung.
-        assert_eq!(whole_limit_ceiling(4_096, counted(100), &mid), 4_096);
+        assert_eq!(whole_limit_ceiling(4_096, counted(100), &mid, 0), 4_096);
 
         let flat = ChargePricing {
             per_request: Some((5, 1)),
             ..ChargePricing::per_token(SF, None, SF)
         };
-        assert_eq!(whole_limit_ceiling(131_072, counted(10), &flat), 131_072);
+        assert_eq!(whole_limit_ceiling(131_072, counted(10), &flat, 0), 131_072);
         let unpriced = ChargePricing {
             rates: None,
             per_request: None,
             context_length: u64::MAX,
         };
-        assert_eq!(whole_limit_ceiling(32_768, counted(10), &unpriced), 32_768);
+        assert_eq!(
+            whole_limit_ceiling(32_768, counted(10), &unpriced, 0),
+            32_768
+        );
+
+        // What an answer has already produced comes off the limit.
+        assert_eq!(
+            whole_limit_ceiling(65_536, counted(100), &qwen38, 32_768),
+            32_768
+        );
+        assert_eq!(
+            whole_limit_ceiling(65_536, counted(100), &qwen38, 65_536),
+            1
+        );
+        assert_eq!(
+            whole_limit_ceiling(131_072, counted(10), &flat, 1_072),
+            130_000
+        );
     }
 
     #[test]
