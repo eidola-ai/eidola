@@ -9565,7 +9565,7 @@ impl Inner {
             ToolPolicy::Learned => !self.model_rejects_tools(&route.backend_id, &route.wire_model),
         };
 
-        let output_limit = completion_ceiling(route.max_output(), route.context_length());
+        let output_limit = route.output_limit();
 
         // The target (the post being replied to / the generation being revised)
         // must belong to this space — otherwise a caller could splice another
@@ -11487,7 +11487,7 @@ impl Inner {
             let mut outcomes = execute_tool_calls(&prep.context.tools, &tool_calls).await;
             note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round(&items, &tool_calls, &outcomes);
+            prep.append_tool_round(&items, &tool_calls, &outcomes, tokens);
 
             // Next round: re-estimate over the grown array, re-check the
             // budget, acquire a fresh hold. A failure here leaves every
@@ -15393,6 +15393,15 @@ impl AppCore {
         self.inner.local.register_for_test(slug, port, sha256)
     }
 
+    /// Test-only seam: give the engine registered for `slug`
+    /// ([`Self::test_register_loaded_local_model`]) a context window of
+    /// `tokens`; it is registered with the smallest.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_set_local_context(&self, slug: &str, tokens: u32) {
+        self.inner.local.set_context_for_test(slug, tokens);
+    }
+
     /// Test-only seam: add `slug` as a local model whose file is a small GGUF
     /// written under the data directory, as a single file — what a turn's
     /// gate requires before it leases an engine. Returns the file and its
@@ -15949,6 +15958,13 @@ impl AppCore {
     #[cfg(all(feature = "test-support", feature = "desktop"))]
     pub fn test_set_memory_budget(&self, budget: u64) {
         self.inner.local.set_memory_budget_for_test(budget);
+    }
+
+    /// Test-only seam: plan engines as on a machine with `bytes` of memory.
+    #[doc(hidden)]
+    #[cfg(all(feature = "test-support", feature = "desktop"))]
+    pub fn test_set_machine_memory(&self, bytes: u64) {
+        self.inner.local.set_machine_memory_for_test(bytes);
     }
 
     /// Test-only seam: pause between a backend configuration write and the
@@ -17782,7 +17798,7 @@ impl TurnToolOffer {
 struct TurnContext {
     /// The conversation, as items ([`turn_items`]). Built at preparation and
     /// **grown in place** by the tool loop: each round appends what the model
-    /// wrote, its reasoning only where the backend is Eidola's
+    /// wrote, its reasoning only where the backend reads it
     /// ([`turn_items::sent_on`]), then one output per call. Every round's charge
     /// estimate and wire request read this one list, so the hold always covers
     /// the bytes actually sent.
@@ -19738,16 +19754,27 @@ impl TurnPrep {
     /// invite the model to address it as one. A backend that is not Eidola's
     /// is given its calls back with the members it put on them; Eidola's
     /// refuse a member their request types do not name, and get none.
+    ///
+    /// **An on-device engine's window is kept for the conversation**: the
+    /// turn's reasoning goes back only as far as it fits with a quarter of the
+    /// window left for the answer ([`turn_items::fit_reasoning`]), judged from
+    /// `tokens`, what the engine counted for this round's request and answer.
+    /// What is left out here stays out for the rest of the turn. Eidola's
+    /// engines have room for a turn's reasoning and are sent all of it.
     fn append_tool_round(
         &mut self,
         round: &[Item],
         calls: &[ParsedToolCall],
         outcomes: &[ToolOutcome],
+        tokens: RoundTokens,
     ) {
         let context = &mut self.context;
         let own_members = self.route.upstream.listed().is_none();
         let mut raw = calls.iter().map(|call| &call.raw);
-        for item in turn_items::sent_on(&turn_items::written(round, false), self.route.wire) {
+        for item in turn_items::sent_on(
+            &turn_items::written(round, false),
+            self.route.reads_reasoning(),
+        ) {
             if matches!(item, Item::FunctionCall { .. })
                 && let Some(raw) = raw.next()
                 && own_members
@@ -19756,10 +19783,30 @@ impl TurnPrep {
             }
             context.items.push(item);
         }
+        let answered = context.items.len();
         for outcome in outcomes {
             context
                 .items
                 .push(turn_items::call_output(&outcome.call_id, &outcome.content));
+        }
+        if let route::Upstream::Local { context_tokens, .. } = &self.route.upstream {
+            let count = |tokens: Option<i64>| u64::try_from(tokens?).ok();
+            let (held, counted) = match (count(tokens.input), count(tokens.output)) {
+                (Some(prompt), Some(answer)) => (prompt + answer, answered),
+                // Nothing is known of how many tokens any of it is.
+                _ => {
+                    let tools = serde_json::to_string(&context.tool_schemas);
+                    (tools.map_or(0, |text| text.len() as u64), 0)
+                }
+            };
+            let window = u64::from(*context_tokens);
+            turn_items::fit_reasoning(
+                &mut context.items,
+                &mut context.extensions,
+                held,
+                counted,
+                window - window / 4,
+            );
         }
     }
 

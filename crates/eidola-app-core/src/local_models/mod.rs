@@ -55,7 +55,7 @@
 //! download-URL resolution, and the plain HTTP clients engines and external
 //! backends are reached through. Detection, hashing, the change gate and the
 //! engines themselves — the runtime, downloads, subprocess supervision — are
-//! `engine`, `detect` and `gguf`, behind the `desktop` feature. Without it,
+//! `engine`, `context`, `detect` and `gguf`, behind the `desktop` feature. Without it,
 //! `unavailable` stands in: no engine is ever registered, so the chat path's
 //! lease finds nothing and its load is refused with [`AppError::LocalModel`].
 //!
@@ -65,14 +65,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
-/// Context window requested from `llama-server` (`-c`). Deliberately
-/// bounded — KV-cache memory scales with it; a later change can make this
-/// per-model configuration.
+/// The context window an engine is given on any machine, in tokens, where its
+/// model was trained for as many. `context` says when one is given more.
 #[cfg(any(feature = "desktop", feature = "test-support"))]
-pub(crate) const LOCAL_CONTEXT_TOKENS: u32 = 8192;
+pub(crate) const SMALLEST_CONTEXT: u32 = 8192;
 
 pub(crate) mod rows;
 
+#[cfg(feature = "desktop")]
+mod context;
 #[cfg(feature = "desktop")]
 mod detect;
 #[cfg(feature = "desktop")]

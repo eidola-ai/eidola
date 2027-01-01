@@ -1,0 +1,558 @@
+//! How many tokens of context an engine is started with, and the memory it
+//! then takes.
+//!
+//! Both follow from what the model's header says it was built as and from how
+//! much memory the machine has, and from nothing that changes while the app
+//! runs: one model on one machine always gets the same context window, whatever
+//! else is loaded.
+//!
+//! ## The rule ([`EngineRoom::plan`])
+//!
+//! An engine is given [`SMALLEST_CONTEXT`], and then more for as long as
+//!
+//! - the model was trained for it,
+//! - what the window takes, with one conversation that fills it set aside, is
+//!   at most an eighth of the machine's memory beyond its first 8 GiB, which
+//!   are the system's and the reader's other apps', and
+//! - the whole engine is at most five eighths of the machine's memory, a
+//!   little less than the two thirds macOS lets the GPU of a small Mac hold.
+//!
+//! ## What `llama-server` holds
+//!
+//! An engine is started with [`SLOTS`] slots over one shared cache, so a
+//! single conversation can fill the window. Besides the weights it holds, for
+//! each token of the window, a key and a value of every attention layer
+//! (16-bit floats), and for each slot the state of every recurrent layer
+//! (32-bit). A layer with a sliding window keeps only the cells of that.
+//!
+//! What a cache cannot be rolled back to, it keeps copies of: a recurrent
+//! state and a sliding window are copied at points along a conversation
+//! ([`CHECKPOINTS`]), so that the next turn, which leaves out the last one's
+//! reasoning, starts from one. A conversation that gives way to another is set
+//! aside whole in memory, where there is room for it
+//! ([`EngineRoom::saved_bytes`]).
+
+use super::SMALLEST_CONTEXT;
+use super::gguf::GgufInfo;
+
+const GIB: u64 = 1 << 30;
+
+/// How many requests an engine answers at once (`--parallel`), sharing one
+/// window.
+pub(super) const SLOTS: u64 = 4;
+
+/// The most copies of its state kept for one conversation
+/// (`--ctx-checkpoints`). The next turn needs the latest, and an edit further
+/// back an earlier one; each can be hundreds of megabytes.
+pub(super) const CHECKPOINTS: u64 = 4;
+
+/// Tokens a request is read in at a time (`llama-server`'s own default).
+const BATCH: u64 = 512;
+
+/// The window grows by this many tokens at a time.
+const STEP: u32 = 4096;
+
+/// What an engine takes whatever its window: its compute buffers and the
+/// process itself. They come to 150 to 300 MiB on models of 4 to 27 billion
+/// parameters.
+const BASE_BYTES: u64 = GIB / 2;
+
+/// What the compute buffers grow by with each token of the window: a 16-bit
+/// mask cell for each token of a batch, on the processor and on the GPU.
+const COMPUTE_BYTES_PER_TOKEN: u64 = BATCH * 2 * 2;
+
+/// What an engine takes besides its weights where the header does not say how
+/// the model is built.
+const UNKNOWN_BYTES: u64 = GIB;
+
+/// The context an engine is started with and the memory to count for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EngineRoom {
+    /// The window (`-c`).
+    pub(super) tokens: u32,
+    /// The estimate of all it holds, weights and set-aside conversations
+    /// included: what the eviction planner counts.
+    pub(super) footprint: u64,
+    /// The most that conversations set aside may take (`--cache-ram`): one
+    /// that fills the window, or nothing where that does not fit. With
+    /// nothing, conversations stay in the shared cache until it is full.
+    pub(super) saved_bytes: u64,
+}
+
+impl EngineRoom {
+    /// The room of an engine for a model of `weights` bytes whose header is
+    /// `info`, on a machine with `machine` bytes of memory where that is
+    /// known.
+    pub(super) fn plan(info: Option<&GgufInfo>, weights: u64, machine: Option<u64>) -> Self {
+        let trained = info
+            .and_then(|info| info.number("context_length"))
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0);
+        let smallest = trained.map_or(SMALLEST_CONTEXT, |n| n.min(SMALLEST_CONTEXT));
+        let Some((shape, trained)) = info.and_then(Shape::of).zip(trained) else {
+            return Self {
+                tokens: smallest,
+                footprint: weights.saturating_add(UNKNOWN_BYTES),
+                saved_bytes: 0,
+            };
+        };
+        let base = weights.saturating_add(BASE_BYTES);
+        let machine = machine.unwrap_or(0);
+        let most = machine / 8 * 5;
+        let share = machine.saturating_sub(8 * GIB) / 8;
+        let fits = |tokens: u32| {
+            shape.window_share(tokens) <= share && base.saturating_add(shape.held(tokens)) <= most
+        };
+        let mut tokens = smallest;
+        while tokens < trained {
+            let next = tokens.saturating_add(STEP).min(trained);
+            if !fits(next) {
+                break;
+            }
+            tokens = next;
+        }
+        let footprint = base.saturating_add(shape.held(tokens));
+        let saved = shape.saved(tokens);
+        let saved_bytes = if footprint.saturating_add(saved) <= most {
+            saved
+        } else {
+            0
+        };
+        Self {
+            tokens,
+            footprint: footprint.saturating_add(saved_bytes),
+            saved_bytes,
+        }
+    }
+}
+
+/// What a model's layers keep, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shape {
+    /// For each token of the window.
+    per_token: u64,
+    /// For each token a sliding layer still sees.
+    per_sliding_token: u64,
+    /// How many tokens back a sliding layer sees.
+    sliding_window: u64,
+    /// For each slot, whatever its length.
+    recurrent: u64,
+}
+
+impl Shape {
+    /// Read from the header, or `None` where it does not say. Where it leaves
+    /// open whether a layer keeps less than all of the window, the layer is
+    /// counted as keeping all of it.
+    fn of(info: &GgufInfo) -> Option<Self> {
+        let all_layers = info.number("block_count").filter(|n| *n <= 4096)?;
+        // The layers that only draft keep nothing here.
+        let drafting = info.number("nextn_predict_layers").unwrap_or(0);
+        let layers = all_layers.saturating_sub(drafting);
+        // The last ones may read an earlier layer's.
+        let shared = info.number("attention.shared_kv_layers").unwrap_or(0);
+
+        let of_layer = |name: &str, layer: u64| match info.numbers(name)? {
+            [one] => Some(*one),
+            each => each.get(layer as usize).copied(),
+        };
+        let heads = |layer| of_layer("attention.head_count", layer).unwrap_or(0);
+        let kept_heads =
+            |layer| of_layer("attention.head_count_kv", layer).unwrap_or_else(|| heads(layer));
+        let width = info
+            .number("embedding_length")?
+            .checked_div(heads(0))
+            .unwrap_or(0);
+        let length = |name: &str| info.number(&format!("attention.{name}"));
+        let key = length("key_length").unwrap_or(width);
+        // Keys and values are kept as one where they are kept compressed.
+        let value = match length("key_length_mla") {
+            Some(_) => 0,
+            None => length("value_length").unwrap_or(width),
+        };
+        let sliding_key = length("key_length_swa").unwrap_or(key);
+        let sliding_value = length("value_length_swa").unwrap_or(value);
+
+        let sliding_window = length("sliding_window").unwrap_or(0);
+        let mut shape = Self {
+            sliding_window,
+            ..Self::default()
+        };
+        let mut recurrent = 0u64;
+        for layer in 0..layers {
+            if is_recurrent(info, layer, kept_heads(layer)) {
+                recurrent += 1;
+            } else if layer >= all_layers.saturating_sub(shared) {
+                continue;
+            } else if sliding_window > 0 && slides(info, layer) {
+                shape.per_sliding_token = kept_heads(layer)
+                    .saturating_mul(sliding_key.saturating_add(sliding_value))
+                    .saturating_mul(2)
+                    .saturating_add(shape.per_sliding_token);
+            } else {
+                shape.per_token = kept_heads(layer)
+                    .saturating_mul(key.saturating_add(value))
+                    .saturating_mul(2)
+                    .saturating_add(shape.per_token);
+            }
+        }
+        // A model may have both in every layer, which then reads as attention.
+        let with_state = if recurrent == 0 { layers } else { recurrent };
+        shape.recurrent = state_bytes(info).saturating_mul(with_state);
+        Some(shape)
+    }
+
+    /// What grows with the window, and as much again for a conversation that
+    /// fills it set aside.
+    fn window_share(&self, tokens: u32) -> u64 {
+        self.per_token
+            .saturating_mul(2)
+            .saturating_add(COMPUTE_BYTES_PER_TOKEN)
+            .saturating_mul(u64::from(tokens))
+    }
+
+    /// What one conversation's copy of its state takes.
+    fn checkpoint(&self, tokens: u32) -> u64 {
+        let seen = u64::from(tokens).min(self.sliding_window.saturating_add(BATCH));
+        self.per_sliding_token
+            .saturating_mul(seen)
+            .saturating_add(self.recurrent)
+    }
+
+    /// What the engine holds for a window of `tokens`, with one conversation
+    /// that fills it.
+    fn held(&self, tokens: u32) -> u64 {
+        let window = u64::from(tokens);
+        // Every slot's sliding window, in whole blocks of 256 cells.
+        let sliding = self
+            .sliding_window
+            .saturating_mul(SLOTS)
+            .saturating_add(BATCH)
+            .min(window)
+            .next_multiple_of(256);
+        self.per_token
+            .saturating_add(COMPUTE_BYTES_PER_TOKEN)
+            .saturating_mul(window)
+            .saturating_add(self.per_sliding_token.saturating_mul(sliding))
+            .saturating_add(self.recurrent.saturating_mul(SLOTS))
+            .saturating_add(self.checkpoint(tokens).saturating_mul(CHECKPOINTS))
+    }
+
+    /// What one conversation that fills the window takes set aside, its
+    /// copies with it.
+    fn saved(&self, tokens: u32) -> u64 {
+        self.per_token
+            .saturating_mul(u64::from(tokens))
+            .saturating_add(self.checkpoint(tokens).saturating_mul(CHECKPOINTS + 1))
+    }
+}
+
+/// Whether `layer`, which keeps `heads` heads of keys and values, is a
+/// recurrent one.
+fn is_recurrent(info: &GgufInfo, layer: u64, heads: u64) -> bool {
+    match info.numbers("attention.recurrent_layers") {
+        Some([all]) => return *all != 0,
+        Some(each) => return each.get(layer as usize).is_some_and(|flag| *flag != 0),
+        None => {}
+    }
+    let alternates = matches!(
+        info.architecture.as_deref(),
+        Some("qwen3next" | "qwen35" | "qwen35moe")
+    );
+    match info.number("full_attention_interval") {
+        Some(interval) if interval > 0 => !(layer + 1).is_multiple_of(interval),
+        None if alternates => !(layer + 1).is_multiple_of(4),
+        _ => heads == 0,
+    }
+}
+
+/// Whether `layer` of a model with a sliding window slides. Models whose
+/// header leaves out which do have it in `llama-server` by their architecture.
+fn slides(info: &GgufInfo, layer: u64) -> bool {
+    let every = match info.numbers("attention.sliding_window_pattern") {
+        Some([every]) => *every,
+        Some(each) => return each.get(layer as usize).is_some_and(|flag| *flag != 0),
+        None => match info.architecture.as_deref() {
+            Some("gemma2" | "gpt-oss") => 2,
+            Some("gemma3") => 6,
+            _ => return false,
+        },
+    };
+    every == 0 || layer % every < every - 1
+}
+
+/// The state one recurrent layer keeps for a conversation: its last inputs and
+/// what it has made of all before them, in 32-bit floats.
+fn state_bytes(info: &GgufInfo) -> u64 {
+    let of = |name: &str| info.number(&format!("ssm.{name}")).unwrap_or(0);
+    let (inner, state) = (of("inner_size"), of("state_size"));
+    let inputs = of("group_count")
+        .saturating_mul(state)
+        .saturating_mul(2)
+        .saturating_add(inner)
+        .saturating_mul(of("conv_kernel").saturating_sub(1));
+    state
+        .saturating_mul(inner)
+        .saturating_add(inputs)
+        .saturating_mul(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::gguf::{TestValue, header_for_test, read_info};
+    use super::*;
+    use TestValue::{Flags, Str, U32};
+
+    const MIB: u64 = 1 << 20;
+
+    fn info(entries: &[(&str, TestValue)]) -> GgufInfo {
+        read_info(&header_for_test(entries)[..]).unwrap()
+    }
+
+    /// Qwen3 4B: every layer attends to all of the window.
+    fn dense() -> GgufInfo {
+        info(&[
+            ("general.architecture", Str("qwen3")),
+            ("qwen3.block_count", U32(36)),
+            ("qwen3.context_length", U32(262_144)),
+            ("qwen3.embedding_length", U32(2560)),
+            ("qwen3.attention.head_count", U32(32)),
+            ("qwen3.attention.head_count_kv", U32(8)),
+            ("qwen3.attention.key_length", U32(128)),
+            ("qwen3.attention.value_length", U32(128)),
+        ])
+    }
+
+    /// The Qwen3.5 family: three recurrent layers to each that attends, and
+    /// `drafting` more.
+    fn hybrid(
+        layers: u32,
+        drafting: u32,
+        width: u32,
+        heads: (u32, u32),
+        inner: u32,
+        trained: u32,
+    ) -> GgufInfo {
+        info(&[
+            ("general.architecture", Str("qwen35")),
+            ("qwen35.block_count", U32(layers)),
+            ("qwen35.context_length", U32(trained)),
+            ("qwen35.embedding_length", U32(width)),
+            ("qwen35.attention.head_count", U32(heads.0)),
+            ("qwen35.attention.head_count_kv", U32(heads.1)),
+            ("qwen35.attention.key_length", U32(256)),
+            ("qwen35.attention.value_length", U32(256)),
+            ("qwen35.nextn_predict_layers", U32(drafting)),
+            ("qwen35.ssm.conv_kernel", U32(4)),
+            ("qwen35.ssm.state_size", U32(128)),
+            ("qwen35.ssm.group_count", U32(16)),
+            ("qwen35.ssm.inner_size", U32(inner)),
+            ("qwen35.full_attention_interval", U32(4)),
+        ])
+    }
+
+    fn hybrid_9b() -> GgufInfo {
+        hybrid(32, 0, 4096, (16, 4), 4096, 262_144)
+    }
+
+    fn hybrid_27b() -> GgufInfo {
+        hybrid(65, 1, 5120, (24, 4), 6144, 262_144)
+    }
+
+    fn hybrid_35b_a3b() -> GgufInfo {
+        hybrid(41, 1, 2048, (16, 2), 4096, 1_048_576)
+    }
+
+    /// Gemma 4 E2B: most layers slide, and the last twenty read earlier ones'.
+    fn sliding() -> GgufInfo {
+        const PATTERN: [bool; 35] = {
+            let mut pattern = [true; 35];
+            let mut layer = 4;
+            while layer < 35 {
+                pattern[layer] = false;
+                layer += 5;
+            }
+            pattern
+        };
+        info(&[
+            ("general.architecture", Str("gemma4")),
+            ("gemma4.block_count", U32(35)),
+            ("gemma4.context_length", U32(131_072)),
+            ("gemma4.embedding_length", U32(1536)),
+            ("gemma4.attention.head_count", U32(8)),
+            ("gemma4.attention.head_count_kv", U32(1)),
+            ("gemma4.attention.key_length", U32(512)),
+            ("gemma4.attention.value_length", U32(512)),
+            ("gemma4.attention.key_length_swa", U32(256)),
+            ("gemma4.attention.value_length_swa", U32(256)),
+            ("gemma4.attention.sliding_window", U32(512)),
+            ("gemma4.attention.shared_kv_layers", U32(20)),
+            ("gemma4.attention.sliding_window_pattern", Flags(&PATTERN)),
+        ])
+    }
+
+    /// The buffers `llama-server` b9960 reports for these models' files.
+    #[test]
+    fn a_models_caches_are_the_size_the_engine_reports() {
+        let of = |info: &GgufInfo| Shape::of(info).unwrap();
+        assert_eq!(of(&dense()).per_token * 65_536, 9_216 * MIB);
+        assert_eq!(of(&dense()).recurrent, 0);
+        let nine = of(&hybrid_9b());
+        assert_eq!(nine.per_token * 262_144, 8_192 * MIB);
+        assert_eq!(nine.recurrent * SLOTS, 201 * MIB);
+        let twenty_seven = of(&hybrid_27b());
+        assert_eq!(twenty_seven.per_token * 65_536, 4_096 * MIB);
+        assert_eq!(twenty_seven.recurrent * SLOTS, 598 * MIB + MIB / 2);
+        let gemma = of(&sliding());
+        assert_eq!(gemma.per_token * 131_072, 768 * MIB);
+        assert_eq!(gemma.per_sliding_token * 2_560, 30 * MIB);
+    }
+
+    /// Layers that only attend, whose headers say less: a period known by the
+    /// architecture, a head size from the width, heads listed by layer, and
+    /// keys kept compressed.
+    #[test]
+    fn a_header_that_says_less_is_read_by_its_architecture() {
+        let of = |arch: &'static str, more: Vec<(&str, TestValue)>| {
+            let mut entries = vec![("general.architecture", Str(arch))];
+            entries.extend(more);
+            Shape::of(&info(&entries)).unwrap()
+        };
+        let gemma3 = of(
+            "gemma3",
+            vec![
+                ("gemma3.block_count", U32(12)),
+                ("gemma3.embedding_length", U32(64)),
+                ("gemma3.attention.head_count", U32(4)),
+                ("gemma3.attention.sliding_window", U32(1024)),
+            ],
+        );
+        // Four heads of a 16-wide key and value, two bytes each.
+        let layer = 4 * (16 + 16) * 2;
+        assert_eq!(gemma3.per_token, 2 * layer);
+        assert_eq!(gemma3.per_sliding_token, 10 * layer);
+        // An unknown one is counted as keeping all of the window.
+        let unknown = of(
+            "other",
+            vec![
+                ("other.block_count", U32(12)),
+                ("other.embedding_length", U32(64)),
+                ("other.attention.head_count", U32(4)),
+                ("other.attention.sliding_window", U32(1024)),
+            ],
+        );
+        assert_eq!(unknown.per_token, 12 * layer);
+        let compressed = of(
+            "deepseek2",
+            vec![
+                ("deepseek2.block_count", U32(2)),
+                ("deepseek2.embedding_length", U32(64)),
+                ("deepseek2.attention.head_count", U32(4)),
+                ("deepseek2.attention.head_count_kv", U32(1)),
+                ("deepseek2.attention.key_length", U32(576)),
+                ("deepseek2.attention.value_length", U32(512)),
+                ("deepseek2.attention.key_length_mla", U32(192)),
+            ],
+        );
+        assert_eq!(compressed.per_token, 2 * 576 * 2);
+    }
+
+    fn plan(info: &GgufInfo, weights_mib: u64, machine_gib: u64) -> EngineRoom {
+        EngineRoom::plan(Some(info), weights_mib * MIB, Some(machine_gib * GIB))
+    }
+
+    /// Small machines keep the smallest window, and it grows with the
+    /// machine's memory and with how little a token of the model takes.
+    #[test]
+    fn the_window_fits_the_model_and_the_machine() {
+        let windows = |info: &GgufInfo, weights_mib: u64| {
+            [8, 16, 32, 128].map(|machine| plan(info, weights_mib, machine).tokens)
+        };
+        assert_eq!(
+            windows(&sliding(), 3_194),
+            [8_192, 73_728, 131_072, 131_072]
+        );
+        assert_eq!(windows(&dense(), 2_860), [8_192, 8_192, 8_192, 53_248]);
+        assert_eq!(
+            windows(&hybrid_9b(), 5_700),
+            [8_192, 12_288, 45_056, 237_568]
+        );
+        assert_eq!(
+            windows(&hybrid_27b(), 16_841),
+            [8_192, 8_192, 20_480, 118_784]
+        );
+        assert_eq!(
+            windows(&hybrid_35b_a3b(), 20_480),
+            [8_192, 8_192, 8_192, 372_736]
+        );
+    }
+
+    /// Whatever the machine, a window past the smallest leaves the engine
+    /// within its share, and the estimate counts all it may hold.
+    #[test]
+    fn a_grown_window_leaves_the_machine_room() {
+        for info in [
+            dense(),
+            hybrid_9b(),
+            hybrid_27b(),
+            hybrid_35b_a3b(),
+            sliding(),
+        ] {
+            let shape = Shape::of(&info).unwrap();
+            for machine in [8, 16, 24, 32, 48, 64, 96, 128, 192, 512] {
+                for weights in [512, 4_096, 8_192, 16_384, 65_536] {
+                    let room = plan(&info, weights, machine);
+                    assert_eq!(
+                        room.footprint,
+                        weights * MIB + BASE_BYTES + shape.held(room.tokens) + room.saved_bytes
+                    );
+                    if room.tokens > SMALLEST_CONTEXT || room.saved_bytes > 0 {
+                        assert!(room.footprint <= machine * GIB / 8 * 5, "{room:?}");
+                    }
+                    assert!([0, shape.saved(room.tokens)].contains(&room.saved_bytes));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_window_is_longer_than_the_model_was_trained_for() {
+        let trained = |tokens| hybrid(32, 0, 4096, (16, 4), 4096, tokens);
+        for tokens in [512, 2_048, 8_191, 8_192, 10_000, 40_960] {
+            assert_eq!(plan(&trained(tokens), 64, 512).tokens, tokens);
+            assert!(plan(&trained(tokens), 64, 8).tokens <= tokens);
+        }
+        // Even where nothing else is known of it.
+        let short = info(&[
+            ("general.architecture", Str("x")),
+            ("x.context_length", U32(2_048)),
+        ]);
+        assert_eq!(plan(&short, 64, 512).tokens, 2_048);
+    }
+
+    #[test]
+    fn a_header_or_a_machine_that_says_nothing_gets_the_smallest_window() {
+        let unknown = EngineRoom {
+            tokens: SMALLEST_CONTEXT,
+            footprint: 5 * GIB,
+            saved_bytes: 0,
+        };
+        let plan = |info| EngineRoom::plan(info, 4 * GIB, Some(128 * GIB));
+        assert_eq!(plan(None), unknown);
+        assert_eq!(plan(Some(&GgufInfo::default())), unknown);
+        let room = EngineRoom::plan(Some(&hybrid_9b()), 4 * GIB, None);
+        assert_eq!(room.tokens, SMALLEST_CONTEXT);
+        assert_eq!(room.saved_bytes, 0);
+    }
+
+    /// A header is a file's own claim: one that makes no sense overflows
+    /// nothing.
+    #[test]
+    fn a_senseless_header_is_planned_without_overflow() {
+        let most = u32::MAX;
+        let huge = hybrid(4_096, 0, most, (1, most), most, most);
+        let room = plan(&huge, 1, 128);
+        assert_eq!(room.tokens, SMALLEST_CONTEXT);
+        let none = hybrid(4, 9, 0, (0, 0), 0, 8_192);
+        assert_eq!(plan(&none, 1, 128).tokens, 8_192);
+    }
+}

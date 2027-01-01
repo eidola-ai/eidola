@@ -17,6 +17,17 @@ Adding a model reads the whole file once to record its SHA-256, the fingerprint 
 
 An added model appears in your model picker alongside any other enabled backends. When you send a message to a local model, Eidola loads it into memory automatically (the first reply takes a few extra seconds while the model loads). You can also load or unload models, forget them (the file stays where it is), or delete the ones Eidola downloaded, anytime from **Settings → Backends → Local**.
 
+### How long a conversation can be
+
+A model reads the whole conversation each time it answers, up to its **context window**. The longer the window, the more memory the model takes, so Eidola chooses one for each model when it loads it:
+
+- Every model gets a window of 8,192 tokens (about 6,000 English words), unless it was trained for less.
+- It gets a longer one, up to what it was trained for, as far as your computer's memory allows with room left for your other apps.
+
+The choice depends only on the model and on how much memory the computer has, so it is the same each time. On a Mac with 16 GB, most models stay near 8,192 tokens. With 32 GB or more, many get several times that. Models that are smaller, or built to keep less for each token, get the longest windows.
+
+An answer can take up to half of the window, and at most 32,768 tokens. While a model works with tools, it is given back what it has reasoned so far in that turn. If that no longer fits beside the conversation, the earliest reasoning is left out first.
+
 > [!TIP]  
 > **Picking the right size for your computer:** Larger models generally write better answers, but they also require more memory (RAM or unified GPU memory) and run slower. If your computer feels sluggish or responses crawl, try a smaller model.
 

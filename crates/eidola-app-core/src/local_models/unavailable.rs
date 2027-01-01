@@ -16,19 +16,20 @@ pub(crate) struct EngineLease;
 #[derive(Default)]
 pub(crate) struct LocalRuntime {
     /// Engines a test marked loaded (`AppCore::test_register_loaded_local_model`),
-    /// by slug, with their port and the weights hash they
-    /// serve: the shared engine route's own tests run in this build too,
-    /// against a mock upstream.
+    /// by slug, with their port, the weights hash they serve, their key and
+    /// their context window: the shared engine route's own tests run in this
+    /// build too, against a mock upstream.
     #[cfg(feature = "test-support")]
     #[allow(clippy::type_complexity)]
-    test_engines:
-        std::sync::Mutex<std::collections::HashMap<String, (u16, String, super::EngineSecret)>>,
+    test_engines: std::sync::Mutex<
+        std::collections::HashMap<String, (u16, String, super::EngineSecret, u32)>,
+    >,
 }
 
 impl LocalRuntime {
     pub(crate) fn lease_engine(&self, _slug: &str) -> Option<LeasedEngine> {
         #[cfg(feature = "test-support")]
-        if let Some((port, sha256, secret)) = self
+        if let Some((port, sha256, secret, context_tokens)) = self
             .test_engines
             .lock()
             .expect("test engines lock")
@@ -36,7 +37,7 @@ impl LocalRuntime {
         {
             return Some(LeasedEngine {
                 url: format!("http://127.0.0.1:{port}"),
-                context_tokens: super::LOCAL_CONTEXT_TOKENS,
+                context_tokens: *context_tokens,
                 sha256: sha256.clone(),
                 secret: secret.clone(),
                 lease: EngineLease,
@@ -49,11 +50,18 @@ impl LocalRuntime {
     pub(crate) fn register_for_test(&self, slug: &str, port: u16, sha256: &str) -> String {
         let secret = super::EngineSecret::generate();
         let key = secret.expose().to_string();
+        let engine = (port, sha256.to_string(), secret, super::SMALLEST_CONTEXT);
         self.test_engines
             .lock()
             .expect("test engines lock")
-            .insert(slug.to_string(), (port, sha256.to_string(), secret));
+            .insert(slug.to_string(), engine);
         key
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_context_for_test(&self, slug: &str, tokens: u32) {
+        let mut engines = self.test_engines.lock().expect("test engines lock");
+        engines.get_mut(slug).expect("registered").3 = tokens;
     }
 }
 

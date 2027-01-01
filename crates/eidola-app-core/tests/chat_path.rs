@@ -8714,6 +8714,151 @@ fn an_external_backends_answer_ends_where_its_stream_says() {
     });
 }
 
+/// What each request's assistant messages reason, in order.
+fn reasonings(bodies: &[serde_json::Value]) -> Vec<Vec<String>> {
+    bodies
+        .iter()
+        .map(|body| {
+            let messages = body["messages"].as_array().unwrap().iter();
+            messages
+                .filter(|m| m["role"] == "assistant")
+                .filter_map(|m| Some(m.get("reasoning_content")?.as_str()?.to_string()))
+                .collect()
+        })
+        .collect()
+}
+
+/// **An on-device model is given its own reasoning back for the rest of the
+/// turn**, each round's on the message that made its call, in order; the next
+/// turn is sent none of it, by this participant or any other.
+#[test]
+fn an_on_device_model_is_given_its_reasoning_back_within_the_turn() {
+    use chat_harness::round_reasoning;
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ReasonedToolRounds(&[500, 1_200]),
+            ..MockConfig::default()
+        });
+        with_echo_tool(&core);
+        chat_harness::local_engine(&core, "engine", mock.port());
+        let ask = |model: &str, space| {
+            core.runtime()
+                .block_on(core.chat("use the tool".into(), model.into(), space))
+                .expect("the turn")
+        };
+        let first = ask("engine@local", None);
+        chat_harness::local_engine(&core, "other", mock.port());
+        ask("engine@local", Some(first.space_id.clone()));
+        ask("other@local", Some(first.space_id));
+
+        let bodies = mock.chat_bodies();
+        let (one, two) = (round_reasoning(1), round_reasoning(2));
+        assert_eq!(
+            reasonings(&bodies),
+            [
+                vec![],
+                vec![one.clone()],
+                vec![one.clone(), two],
+                vec![],
+                vec![]
+            ]
+        );
+        assert!(!bodies[3].to_string().contains("thought"));
+        assert!(!bodies[4].to_string().contains("thought"));
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        let round = &messages[messages.len() - 2];
+        assert_eq!(round["reasoning_content"], one);
+        assert_eq!(round["tool_calls"][0]["id"], tool_call_id(1));
+    });
+}
+
+/// **Reasoning gives way to what has to fit**: where a turn on an on-device
+/// model comes near the end of its window, its earliest reasoning is left out,
+/// for the rest of the turn, and the turn goes on. All of it is still kept as
+/// the round's own.
+#[test]
+fn reasoning_that_does_not_fit_an_on_device_window_is_left_out_earliest_first() {
+    use chat_harness::round_reasoning;
+    run(|| {
+        let run_with = |window: u32| {
+            let (mock, core, _dir) = setup(MockConfig {
+                // A quarter of 8,192 is the answer's: 6,144 are left.
+                chat: ChatBehavior::ReasonedToolRounds(&[500, 5_700, 2_000]),
+                ..MockConfig::default()
+            });
+            with_echo_tool(&core);
+            chat_harness::local_engine(&core, "engine", mock.port());
+            core.test_set_local_context("engine", window);
+            let result = core
+                .runtime()
+                .block_on(core.chat("use the tool".into(), "engine@local".into(), None))
+                .expect("the turn goes on");
+            assert_eq!(result.content, TOOL_FINAL_CONTENT);
+            let kept = core
+                .runtime()
+                .block_on(core.test_space_actions(result.space_id))
+                .expect("raw actions")
+                .iter()
+                .flat_map(|a| &a.blocks)
+                .filter(|b| b.block_type == "thinking")
+                .count();
+            assert_eq!(kept, 3);
+            let bodies = mock.chat_bodies();
+            // Every call goes back with its own members wherever it has moved.
+            let last = bodies[3]["messages"].as_array().unwrap();
+            let calls: Vec<&serde_json::Value> = last
+                .iter()
+                .filter_map(|m| m.get("tool_calls"))
+                .map(|calls| &calls[0]["id"])
+                .collect();
+            assert_eq!(
+                calls,
+                [&tool_call_id(1), &tool_call_id(2), &tool_call_id(3)]
+            );
+            reasonings(&bodies)
+        };
+        let thought = round_reasoning;
+        assert_eq!(
+            run_with(16_384)[1..],
+            [
+                vec![thought(1)],
+                vec![thought(1), thought(2)],
+                vec![thought(1), thought(2), thought(3)],
+            ]
+        );
+        assert_eq!(
+            run_with(8_192)[1..],
+            [
+                vec![thought(1)],
+                vec![thought(2)],
+                vec![thought(2), thought(3)],
+            ]
+        );
+        assert_eq!(
+            run_with(1_024)[1..],
+            [vec![], vec![], vec![]] as [Vec<String>; 3]
+        );
+    });
+}
+
+/// An on-device answer may take half of its engine's window, and no more than
+/// 32,768 tokens.
+#[test]
+fn an_on_device_answers_ceiling_follows_its_window() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        chat_harness::local_engine(&core, "engine", mock.port());
+        for (window, ceiling) in [(8_192, 4_096), (2_048, 1_024), (262_144, 32_768)] {
+            core.test_set_local_context("engine", window);
+            core.runtime()
+                .block_on(core.chat("hi".into(), "engine@local".into(), None))
+                .expect("the turn");
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.last().unwrap()["max_completion_tokens"], ceiling);
+        }
+    });
+}
+
 /// A turn that ended on a trace (the round cap) leaves a `tool_result` as the
 /// literal newest action in the space. The next post must still continue the
 /// **thread**, not hang off that trace — `db::last_action_in_space` returns the
