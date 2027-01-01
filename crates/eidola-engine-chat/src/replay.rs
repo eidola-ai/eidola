@@ -316,6 +316,65 @@ pub fn last_turn<C: Codec>(codec: &C, prompt: &[u32]) -> Option<usize> {
     codec.marks().0.last_turn(ids)
 }
 
+/// The length of the prompt that asked for an answer `prompt` holds: of its assistant
+/// messages, the one at `answer`. That prompt ended where the answer's turn opens and the
+/// template's header for a new answer follows, and `prompt` begins with it.
+///
+/// The header is the one `prompt` itself ends with, or, where it `continues` an answer and
+/// so ends inside one, what opens a turn whose answer is begun: the turn's own tokens,
+/// through `<think>` in the format that always writes one there. Read from the ids, which no
+/// text can spell a turn's in. `None` if there is no such message, or it opens no turn of
+/// its own.
+pub fn asked_by<C: Codec>(
+    codec: &C,
+    prompt: &[u32],
+    answer: usize,
+    continues: bool,
+) -> Option<usize> {
+    let marks = &codec.marks().0;
+    let mut answers = 0;
+    let mut assistant = false;
+    for (at, &id) in prompt.iter().enumerate() {
+        let Some((_, true)) = codec.token(id) else {
+            continue;
+        };
+        let begun = match marks.get(id) {
+            Some(Mark::Open) => named_assistant(codec, &prompt[at + 1..]).map(|name| 1 + name),
+            Some(Mark::OpenAssistant) => Some(2),
+            Some(Mark::OpenOther) => None,
+            Some(mark @ (Mark::End | Mark::EndAssistant)) => {
+                answers += usize::from(assistant);
+                assistant &= mark == Mark::EndAssistant;
+                continue;
+            }
+            _ => continue,
+        };
+        assistant = begun.is_some();
+        if let Some(begun) = begun.filter(|_| answers == answer) {
+            let header = if continues {
+                begun
+            } else {
+                prompt.len() - last_turn(codec, prompt)?
+            };
+            return Some(at + header).filter(|&end| end <= prompt.len());
+        }
+    }
+    None
+}
+
+/// The ids that name an assistant as the author of the turn `ids` begin, if they do.
+fn named_assistant<C: Codec>(codec: &C, ids: &[u32]) -> Option<usize> {
+    let mut left = ASSISTANT.as_bytes();
+    for (n, &id) in ids.iter().enumerate() {
+        if left.is_empty() {
+            return Some(n);
+        }
+        let (bytes, added) = codec.token(id)?;
+        left = left.strip_prefix(bytes).filter(|_| !added)?;
+    }
+    left.is_empty().then_some(ids.len())
+}
+
 /// Whether the last turn of `rendered`, a conversation that ends with an answer sent
 /// back, begins with exactly `turn`: the ids of the turn as the answer was generated,
 /// from the one that opens it ([`last_turn`]) through the last one sampled, the first
