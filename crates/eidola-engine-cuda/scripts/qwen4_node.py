@@ -152,14 +152,13 @@ def wait_ready(base: str, pid: int | None, seconds: float) -> float:
 
 
 def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
-    """A node's event stream joined into one `chat.completion`: the deltas'
-    `reasoning_content` and `content` concatenated, the last finish reason and
-    the final usage (the chunk without choices the stream ends with). Padding
-    (comment events, trailing whitespace, blank lines after `[DONE]`)
-    dispatches nothing. Returns the completion, or the error body of an
-    `event: error`, or of a stream without `[DONE]`, a finish reason or its
-    final usage."""
-    reasoning, content, finish, usage, done = [], [], None, None, False
+    """A node's event stream joined into one answer: the text of its reasoning
+    and of its messages, how it ended and its usage. Padding (comment events,
+    trailing whitespace, blank lines after `[DONE]`) dispatches nothing.
+    Returns the answer, or the error body of an `event: error`, or of a stream
+    without `[DONE]` or its `response.done`."""
+    texts: dict = {"reasoning": [], "message": []}
+    item, ended, done = None, None, False
     kind, data = "message", []
     for line in raw.decode().split("\n") + [""]:
         line = line.rstrip("\r")
@@ -171,15 +170,13 @@ def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
                 if payload.strip() == "[DONE]":
                     done = True
                 else:
-                    chunk = json.loads(payload)
-                    choices = chunk.get("choices") or []
-                    for choice in choices:
-                        delta = choice.get("delta") or {}
-                        reasoning.append(delta.get("reasoning_content") or "")
-                        content.append(delta.get("content") or "")
-                        finish = choice.get("finish_reason") or finish
-                    if not choices:
-                        usage = chunk.get("usage") or usage
+                    event = json.loads(payload)
+                    if event["type"] == "item.started":
+                        item = event["item"]["type"]
+                    elif event["type"] == "item.delta" and item in texts:
+                        texts[item].append(event["delta"])
+                    elif event["type"] == "response.done":
+                        ended = event
             kind, data = "message", []
         elif line.startswith(":"):
             continue
@@ -190,11 +187,15 @@ def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
                 kind = value
             elif field == "data":
                 data.append(value)
-    for missing, what in ((not done, "[DONE]"), (finish is None, "a finish reason"), (usage is None, "its final usage")):
+    for missing, what in ((not done, "[DONE]"), (ended is None, "its response.done")):
         if missing:
             return None, {"error": {"message": f"the stream ended without {what}", "type": "client"}}
-    message = {"role": "assistant", "reasoning_content": "".join(reasoning), "content": "".join(content)}
-    return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}, None
+    return {
+        "reasoning": "".join(texts["reasoning"]),
+        "content": "".join(texts["message"]),
+        "finish": ended.get("reason") or ended["status"],
+        "usage": ended["usage"],
+    }, None
 
 
 class Node:
@@ -202,20 +203,17 @@ class Node:
         self.base, self.token, self.weights, self.model = base, token, weights, model
 
     def chat(self, text: str, max_tokens: int, temperature: float = 0.0) -> dict:
-        """One request, as the gateway sends it: a stream with its usage (the only
-        answer the node gives), read whole and joined."""
+        """One request, as the gateway sends it, its stream read whole and joined."""
         body = {
             "model": self.model,
-            "messages": [{"role": "user", "content": text}],
-            "max_completion_tokens": max_tokens,
+            "input": [{"type": "message", "role": "user", "content": text}],
+            "max_output_tokens": max_tokens,
             "temperature": temperature,
-            "stream": True,
-            "stream_options": {"include_usage": True},
         }
         began = time.time()
         status, raw = request(
             "POST",
-            f"{self.base}/v1/chat/completions",
+            f"{self.base}/v1/responses",
             self.token,
             body,
             {"X-Eidola-Weights-Sha256": self.weights},
@@ -228,18 +226,15 @@ class Node:
             except ValueError:
                 out["error"] = {"raw": raw[:2000].decode(errors="replace")}
             return out
-        v, error = read_stream(raw)
+        answer, error = read_stream(raw)
         if error is not None:
             out.update(status=None, error=error)
             return out
-        choice = v["choices"][0]
-        usage = v["usage"]
+        usage = answer.pop("usage")
         out.update(
-            reasoning=choice["message"]["reasoning_content"],
-            content=choice["message"]["content"],
-            finish=choice["finish_reason"],
-            prompt_tokens=usage["prompt_tokens"],
-            completion_tokens=usage["completion_tokens"],
+            answer,
+            prompt_tokens=usage["input_tokens"],
+            completion_tokens=usage["output_tokens"],
         )
         return out
 
@@ -318,7 +313,7 @@ def cmd_check(args) -> int:
         r = node.chat(text, args.max_tokens)
         r["prompt"] = text
         health.append(r)
-        ok = r["status"] == 200 and r.get("finish") == "stop" and holds(r.get("content", ""), answers)
+        ok = r["status"] == 200 and r.get("finish") == "completed" and holds(r.get("content", ""), answers)
         check(f"health: {text[:40]}", ok, repr(r.get("content", r.get("error")))[:200])
     result["health"] = health
 

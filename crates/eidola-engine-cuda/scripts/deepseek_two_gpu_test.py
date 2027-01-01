@@ -151,18 +151,21 @@ class Node(unittest.TestCase):
                 return 200, "text/plain", b"ok" + b" " * 100
             if path == "/v1/engine/info":
                 return 200, "application/json", json.dumps({"model": "m", "device": {"name": "B300"}}).encode() + b" " * 50
-            user = body["messages"][-1]["content"]
+            user = body["input"][-1]["content"]
             name = "tool" if "weather" in user else "plain"
             r, c, calls = answers[name]
-            events = [{"choices": [{"delta": {"role": "assistant"}}], "usage": {"completion_tokens": 0}}]
-            if r:
-                events.append({"choices": [{"delta": {"reasoning_content": r}}]})
-            if c:
-                events.append({"choices": [{"delta": {"content": c}}]})
-            for i, (n, a) in enumerate(calls):
-                events.append({"choices": [{"delta": {"tool_calls": [{"index": i, "id": "call_0", "type": "function", "function": {"name": n, "arguments": a}}]}}]})
-            events.append({"choices": [{"delta": {}, "finish_reason": "stop"}]})
-            events.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 7}})
+            items = [({"type": "reasoning"}, r)] if r else []
+            items += [({"type": "message"}, c)] if c else []
+            items += [({"type": "function_call", "call_id": "call_0", "name": n}, a) for n, a in calls]
+            events = [{"type": "response.created", "id": "r", "model": "m", "input_tokens": 10, "cached_tokens": 0}]
+            for i, (item, text) in enumerate(items):
+                events.append({"type": "item.started", "index": i, "item": item})
+                # In two parts, as a node may send a text.
+                events.append({"type": "item.delta", "index": i, "delta": text[:3], "output_tokens": 1})
+                events.append({"type": "item.delta", "index": i, "delta": text[3:], "output_tokens": 2})
+                events.append({"type": "item.done", "index": i})
+            usage = {"input_tokens": 10, "cached_tokens": 0, "output_tokens": 7, "reasoning_tokens": 0}
+            events.append({"type": "response.done", "status": "completed", "usage": usage})
             events.append("[DONE]")
             return 200, "text/event-stream", sse(events)
 
@@ -172,7 +175,7 @@ class Node(unittest.TestCase):
         cpu = {"plain": ("think", "Canberra.", []), "tool": ("", "", [("get_weather", '{"city":"Lyon"}')])}
         for n, (r, c, calls) in cpu.items():
             t.write_json(tmp / f"requests/{n}.w5.json", {"reasoning_content": r, "content": c, "tool_calls": [{"name": a, "arguments": b} for a, b in calls], "generated_tokens": 7, "prompt_tokens": 10, "max_tokens": 96})
-        prompts = [{"name": "plain", "messages": [{"role": "user", "content": "capital?"}]}, {"name": "tool", "messages": [{"role": "user", "content": "weather?"}], "tools": [{"type": "function"}]}]
+        prompts = [{"name": "plain", "messages": [{"role": "user", "content": "capital?"}]}, {"name": "tool", "messages": [{"role": "user", "content": "weather?"}], "tools": [{"type": "function", "function": {"name": "get_weather"}}]}]
         texts = {"system": "s", "hello_user": "hello", "story_user": "story"}
         try:
             t.wait_healthy(f"{s.base}/healthz", 10)
@@ -190,8 +193,9 @@ class Node(unittest.TestCase):
         method, path, body, headers = s.requests[-1]
         self.assertEqual(headers["Authorization"], "Bearer tok")
         self.assertEqual(headers["X-Eidola-Weights-Sha256"], "ab" * 32)
-        self.assertEqual(body["stream_options"], {"include_usage": True})
-        self.assertEqual(body["tools"], [{"type": "function"}])
+        self.assertEqual(path, "/v1/responses")
+        self.assertEqual(body["input"], [{"type": "message", "role": "user", "content": "weather?"}])
+        self.assertEqual(body["tools"], [{"type": "function", "name": "get_weather"}])
         w = t.compare_widths({"w0": r, "w3": r})
         self.assertTrue(w["equal"])
         other = json.loads(json.dumps(r))
@@ -345,16 +349,20 @@ class NodeFailures(unittest.TestCase):
         s = Server(lambda m, path, b: (200, "text/event-stream", chunks))
         try:
             with self.assertRaises(SystemExit):
-                t.node_chat(s.base, "tok", "ab" * 32, "m", {"messages": [{"role": "user", "content": "q"}]})
+                t.node_ask(s.base, "tok", "ab" * 32, "m", {"input": [{"type": "message", "role": "user", "content": "q"}]})
         finally:
             s.close()
 
     def test_an_error_event_fails_the_request(self):
-        start = sse([{"choices": [{"delta": {"role": "assistant"}}]}])
+        start = sse([{"type": "item.started", "index": 0, "item": {"type": "message"}}])
         self.run_stream(start + [b'event: error\ndata: {"error": {"message": "engine stopped"}}\n\n'])
 
-    def test_a_stream_without_a_finish_reason_and_usage_fails_the_request(self):
-        self.run_stream(sse([{"choices": [{"delta": {"content": "partial"}}]}, "[DONE]"]))
+    def test_a_stream_without_its_end_fails_the_request(self):
+        self.run_stream(sse([
+            {"type": "item.started", "index": 0, "item": {"type": "message"}},
+            {"type": "item.delta", "index": 0, "delta": "partial"},
+            "[DONE]",
+        ]))
 
 
 class YardstickFailures(unittest.TestCase):

@@ -18,7 +18,7 @@ Commands:
   parallel, against the recorded hashes; and the node's weights hash (the manifest of
   the covered files, `crates/eidola-server-engine/AGENTS.md` -> The weights hash) from
   the same digests.
-- `node --base URL ...`: the node's chat API, one request at a time: each request's
+- `node --base URL ...`: the node's API, one request at a time: each request's
   reasoning, content, tool calls, finish reason, token counts and time to the first
   delta, and the generation prompts against the CPU reference executor's results.
 - `quality --base URL ...`: an OpenAI-compatible completions server given our token
@@ -300,36 +300,47 @@ def wait_healthy(url: str, seconds: float, alive=None) -> float:
 # node
 
 
-def node_chat(base: str, token: str, weights: str, model: str, body: dict) -> dict:
-    """One streamed chat request to the node: its parsed answer and timings."""
-    body = {**body, "model": model, "stream": True, "stream_options": {"include_usage": True}}
+def items_of(messages: list) -> list:
+    """System and user messages as a request's items."""
+    return [{"type": "message", "role": m["role"], "content": m["content"]} for m in messages]
+
+
+def flat_tool(tool: dict) -> dict:
+    """A chat format's tool as a request's: its function's members beside its type."""
+    return {"type": tool["type"], **tool["function"]}
+
+
+def node_ask(base: str, token: str, weights: str, model: str, body: dict) -> dict:
+    """One request to the node: its answer, joined, and its timings."""
+    body = {**body, "model": model}
     headers = {"Authorization": f"Bearer {token}", "X-Eidola-Weights-Sha256": weights}
     began = time.time()
     out = {"reasoning_content": "", "content": "", "tool_calls": [], "finish_reason": None, "usage": None, "continuable": None}
-    first = None
-    with post(f"{base}/v1/chat/completions", body, headers) as resp:
+    first, item = None, None
+    with post(f"{base}/v1/responses", body, headers) as resp:
         for event, data, at in sse_events(resp):
             if event == "error":
                 raise SystemExit(f"the node answered with an error: {data}")
             if data.strip() == "[DONE]":
                 break
-            chunk = json.loads(data)
-            for choice in chunk.get("choices", []):
-                delta = choice.get("delta", {})
-                for key in ("reasoning_content", "content"):
-                    if delta.get(key):
-                        out[key] += delta[key]
-                        first = first or at
-                for call in delta.get("tool_calls") or []:
-                    out["tool_calls"].append({"name": call["function"]["name"], "arguments": call["function"]["arguments"]})
-                    first = first or at
-                if choice.get("finish_reason"):
-                    out["finish_reason"] = choice["finish_reason"]
-                    out["continuable"] = choice.get("continuable")
-            if chunk.get("usage") and not chunk.get("choices"):
-                out["usage"] = chunk["usage"]
-    if out["finish_reason"] is None or out["usage"] is None:
-        raise SystemExit("the node's stream ended without a finish reason and usage")
+            said = json.loads(data)
+            if said["type"] == "item.started":
+                item = said["item"]
+                if item["type"] == "function_call":
+                    out["tool_calls"].append({"name": item["name"], "arguments": ""})
+            elif said["type"] == "item.delta":
+                first = first or at
+                if item["type"] == "function_call":
+                    out["tool_calls"][-1]["arguments"] += said["delta"]
+                else:
+                    out["reasoning_content" if item["type"] == "reasoning" else "content"] += said["delta"]
+            elif said["type"] == "response.done":
+                out["finish_reason"] = said.get("reason") or said["status"]
+                out["continuable"] = said.get("continuable")
+                usage = said["usage"]
+                out["usage"] = {"prompt_tokens": usage["input_tokens"], "completion_tokens": usage["output_tokens"]}
+    if out["usage"] is None:
+        raise SystemExit("the node's stream ended without its response.done")
     end = time.time()
     out["seconds"] = end - began
     out["first_delta_seconds"] = None if first is None else first - began
@@ -354,15 +365,15 @@ def node_session(base: str, token: str, weights: str, model: str, prompts: list,
         "story": [{"role": "system", "content": texts_["system"]}, {"role": "user", "content": texts_["story_user"]}],
     }
     for name, messages in health.items():
-        r = node_chat(base, token, weights, model, {"messages": messages, "max_completion_tokens": health_new, "temperature": 0.0})
+        r = node_ask(base, token, weights, model, {"input": items_of(messages), "max_output_tokens": health_new, "temperature": 0.0})
         r["prompt"] = name
         log(f"node {name}: {r['usage']} first delta {r['first_delta_seconds']}")
         results.append(r)
     for p in prompts:
-        body = {"messages": p["messages"], "max_completion_tokens": max_new, "temperature": 0.0}
+        body = {"input": items_of(p["messages"]), "max_output_tokens": max_new, "temperature": 0.0}
         if "tools" in p:
-            body["tools"] = p["tools"]
-        r = node_chat(base, token, weights, model, body)
+            body["tools"] = [flat_tool(tool) for tool in p["tools"]]
+        r = node_ask(base, token, weights, model, body)
         r["prompt"] = p["name"]
         log(f"node {p['name']}: {r['usage']} first delta {r['first_delta_seconds']}")
         results.append(r)
