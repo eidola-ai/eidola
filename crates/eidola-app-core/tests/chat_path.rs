@@ -8574,8 +8574,8 @@ fn a_participants_trunk_is_append_only_across_turns() {
 /// text the model wrote beside a tool call — as persisted, so a mimicked
 /// header line is already gone — is the `content` of the round's `assistant`
 /// message in the follow-up request, and the same bytes come back when a later
-/// turn replays the round, so the trunk stays append-only. Its reasoning is
-/// persisted as `thinking` and is sent nowhere.
+/// turn replays the round. Its reasoning is persisted as `thinking`, goes back
+/// with the round for the rest of the turn, and in no later one.
 #[test]
 fn a_tool_rounds_narration_is_replayed_with_its_calls() {
     use chat_harness::{MIMICKED_HEADER, NARRATION, NARRATION_REASONING};
@@ -8641,20 +8641,76 @@ fn a_tool_rounds_narration_is_replayed_with_its_calls() {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys.len(), 3, "role, content and tool_calls only: {round}");
+        assert_eq!(round["reasoning_content"], NARRATION_REASONING);
+        assert_eq!(keys.len(), 4, "{round}");
 
-        // Replay: the same bytes, in place — every earlier request is a
-        // literal prefix of the next turn's.
+        // Replay: the same bytes, in place, but for the reasoning.
         let next = messages(2);
         assert!(next.len() > follow_up.len());
-        assert_eq!(&next[..follow_up.len()], follow_up.as_slice());
+        let mut replayed = follow_up.clone();
+        replayed[follow_up.len() - 2]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoning_content");
+        assert_eq!(&next[..follow_up.len()], replayed.as_slice());
+        assert!(!bodies[2].to_string().contains(NARRATION_REASONING));
 
-        // Reasoning and the mimicked header never leave the profile.
+        // The mimicked header never leaves the profile.
         for body in &bodies[1..] {
             let text = body.to_string();
-            assert!(!text.contains(NARRATION_REASONING), "{text}");
             assert!(!text.contains(MIMICKED_HEADER), "{text}");
         }
+    });
+}
+
+/// **No other backend is sent a round's reasoning**: one that does not know
+/// the member that would carry it may refuse the request.
+#[test]
+fn an_external_backend_is_never_sent_reasoning() {
+    use chat_harness::{NARRATION, NARRATION_REASONING};
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::NarratedToolRound,
+            ..MockConfig::default()
+        });
+        with_echo_tool(&core);
+        external_backend(&core, &mock.base_url);
+        core.runtime()
+            .block_on(core.chat("use the tool".into(), "qwen3-8b@ext".into(), None))
+            .expect("the tool turn");
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2, "the round and its follow-up");
+        let follow_up = bodies[1].to_string();
+        assert!(follow_up.contains(NARRATION), "{follow_up}");
+        assert!(!follow_up.contains(NARRATION_REASONING), "{follow_up}");
+        assert!(!follow_up.contains("reasoning"), "{follow_up}");
+    });
+}
+
+/// **Nothing after `[DONE]` is added to an external backend's answer**, though
+/// it came in the same read.
+#[test]
+fn an_external_backends_answer_ends_where_its_stream_says() {
+    use chat_harness::{STREAM_CONTENT, StreamEnd};
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::StreamingMetadataThen(StreamEnd::DoneThenEvent),
+            ..MockConfig::default()
+        });
+        external_backend(&core, &mock.base_url);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let answer = core
+            .runtime()
+            .block_on(core.chat_stream("hi".into(), EXTERNAL_MODEL.into(), None, tx))
+            .expect("a whole answer");
+        assert_eq!(answer.content, STREAM_CONTENT);
+        let mut shown = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ChatStreamEvent::ContentDelta(text) = event {
+                shown.push_str(&text);
+            }
+        }
+        assert_eq!(shown, STREAM_CONTENT);
     });
 }
 
@@ -10252,8 +10308,8 @@ fn a_continuation_that_stops_again_is_continued_again() {
 
 /// A continuation that calls a tool: the round that answered the continuation
 /// is a tool round whose narration is the continued reasoning, and the request
-/// after it is an **ordinary** one — the partial message replaced by the call,
-/// as any tool round replays it, and no continuation members — whose answer is
+/// after it is an **ordinary** one — the partial message replaced by the whole
+/// round, as any is sent on, and no continuation members — whose answer is
 /// the post's new generation.
 #[test]
 fn a_continuation_that_calls_a_tool_continues_as_a_tool_round() {
@@ -10292,9 +10348,10 @@ fn a_continuation_that_calls_a_tool_continues_as_a_tool_round() {
         assert_eq!(messages.len(), sent.len() + 2, "the call and its result");
         assert_eq!(messages[sent.len()]["role"], "assistant");
         assert!(messages[sent.len()].get("tool_calls").is_some());
-        assert!(
-            messages[sent.len()].get("reasoning_content").is_none(),
-            "the partial message is gone"
+        assert_eq!(
+            messages[sent.len()]["reasoning_content"],
+            TRUNCATED_REASONING,
+            "the reasoning it finished, as one"
         );
         assert_eq!(
             messages[sent.len()]["content"],

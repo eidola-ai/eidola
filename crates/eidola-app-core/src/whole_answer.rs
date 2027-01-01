@@ -151,8 +151,7 @@ impl WholeAnswer {
         // came to after, and one whose stream said it was over is whole,
         // whatever followed. Past its ceiling it is read to its end all the
         // same: the stream's refunds are there.
-        let broke = read.read_error.filter(|_| !read.finished);
-        let answer = if let Some(error) = items.failed().or(broke) {
+        let answer = if let Some(error) = items.failed().or(read.read_error) {
             Err(error)
         } else if items.past_ceiling() {
             Err(peer_read::answer_past_ceiling(backend_id))
@@ -246,7 +245,8 @@ pub(crate) fn stream_ended_unfinished() -> AppError {
 
 /// What reading a stream came to.
 pub(crate) struct EventsRead {
-    /// What stopped the read before the upstream's own end, if anything did.
+    /// What stopped the read before the upstream's own end, if anything did:
+    /// never beside [`Self::finished`].
     pub(crate) read_error: Option<AppError>,
     /// Whether `[DONE]` arrived.
     pub(crate) finished: bool,
@@ -260,7 +260,8 @@ pub(crate) struct EventsRead {
 const END_OF_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Read a server-sent event stream to its end, handing each event's JSON
-/// data to `on_event` (`[DONE]` is [`EventsRead::finished`]).
+/// data to `on_event` (`[DONE]` is [`EventsRead::finished`], and nothing after
+/// it is handed on or fails the read).
 ///
 /// **Two bounds, because a peer chooses every byte here.** What one event
 /// may accumulate before it is refused ([`peer_read::MAX_SSE_EVENT_BYTES`], the frame
@@ -369,7 +370,7 @@ pub(crate) async fn read_events(
                     Ok(None) => continue,
                     Ok(Some(NodeEvent::Done)) => {
                         finished = true;
-                        continue;
+                        break;
                     }
                     Ok(Some(NodeEvent::Json(json))) => {
                         if payload > ceiling {
@@ -406,7 +407,7 @@ pub(crate) async fn read_events(
             let payload = payload.trim_start();
             if payload == "[DONE]" {
                 finished = true;
-                continue;
+                break;
             }
             let Ok(json) = serde_json::from_str::<Value>(payload) else {
                 continue; // comments and heartbeats
@@ -419,18 +420,17 @@ pub(crate) async fn read_events(
             on_event(&json);
         }
 
+        // **Nothing after `[DONE]` is part of the stream**, not even what came
+        // in the same read: it is neither handed on nor held to a bound.
+        if stopped || finished {
+            break;
+        }
         // **What is left over is an event still being accumulated**, and a
         // backend that never terminates one grows it without end: the other
         // half of the frame ceiling, beside the complete event refused above.
-        if stopped {
-            break;
-        }
         if oversized || peer_read::event_past_ceiling(None, buf.len()) {
             read_error = Some(peer_read::oversized_event(backend_id));
             buf.clear();
-            break;
-        }
-        if finished {
             break;
         }
     }
@@ -441,7 +441,7 @@ pub(crate) async fn read_events(
     // could keep sending — no more than one event's worth, and for no longer
     // than [`END_OF_STREAM_WAIT`]; past either the connection is dropped, as
     // every finished stream's was before.
-    if finished && read_error.is_none() {
+    if finished {
         let _ = crate::rt::timeout(END_OF_STREAM_WAIT, async {
             let mut tail = 0usize;
             while let Some(Ok(bytes)) = byte_stream.next().await {

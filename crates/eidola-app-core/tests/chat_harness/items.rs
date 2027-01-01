@@ -272,11 +272,13 @@ pub async fn relay(
             framed.drain(..line + 2 + size + 2);
             ended = size == 0;
         }
+        // What came together goes on together.
+        let mut out = Vec::new();
         while let Some(len) = event_len(&events, ended) {
             let event: Vec<u8> = events.drain(..len).collect();
-            let out = answer.rewrite(&event);
-            write_chunk(to, &out).await?;
+            out.extend(answer.rewrite(&event));
         }
+        write_chunk(to, &out).await?;
         // Refunds held short of their event's blank line are passed on so too.
         if String::from_utf8_lossy(&events)
             .strip_prefix("data: ")

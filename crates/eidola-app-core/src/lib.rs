@@ -9654,6 +9654,7 @@ impl Inner {
             cache_scope: route.cache_scope(),
             cache_clock: self.cache_clock.clone(),
             claimed_key: Arc::new(Mutex::new(None)),
+            own_anchor: Mutex::new(None),
             budget,
             hold: Hold::unpaid(output_limit),
             total_credits: 0,
@@ -10117,9 +10118,8 @@ impl Inner {
         // The partial message is the model's own text, exactly: no header line,
         // nothing quoted. The answer is continued once there is any; before
         // there is, the reasoning is, and the prompt ends inside an open
-        // reasoning block. Reasoning is otherwise never sent upstream — this is
-        // the one message whose reasoning the model reads, because it is the
-        // model's own unfinished thought.
+        // reasoning block. Reasoning is otherwise sent upstream only within
+        // the turn that wrote it ([`turn_items::sent_on`]).
         let mut items = basis.prompt;
         let continuation = Continuation::push(&mut items, basis.answer);
         let mut action_ids = basis.context_action_ids;
@@ -10668,9 +10668,10 @@ impl Inner {
 
     /// Send a round again **without its declared cached prefix**, after the
     /// engine refused the declaration (`409 cached_prefix_missing` or
-    /// `prompt_budget_exceeded`): the lineage's resume point is forgotten,
-    /// the refused request's hold is settled (it was charged the request
-    /// fee), and a fresh hold is taken for the undeclared request.
+    /// `prompt_budget_exceeded`): the lineage's resume point and the turn's
+    /// own anchor are forgotten, the refused request's hold is settled (it
+    /// was charged the request fee), and a fresh hold is taken for the
+    /// undeclared request.
     ///
     /// **That hold never converts account credit** ([`Funding::HeldOnly`]):
     /// it is paid from what the wallet holds, or what a settlement in flight
@@ -10687,6 +10688,7 @@ impl Inner {
         {
             eprintln!("warning: a lineage's cache resume point could not be forgotten: {e}");
         }
+        *prep.own_anchor.lock().expect("own anchor lock poisoned") = None;
         self.fund_round(prep, Funding::HeldOnly, false).await
     }
 
@@ -11311,7 +11313,7 @@ impl Inner {
         // its stream came to after; one whose stream said it was over is whole,
         // whatever followed.
         let unread = items_reader.as_mut().and_then(items_answer::Reader::failed);
-        if let Some(e) = unread.or(read_error.filter(|_| !finished)) {
+        if let Some(e) = unread.or(read_error) {
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
@@ -17780,7 +17782,8 @@ impl TurnToolOffer {
 struct TurnContext {
     /// The conversation, as items ([`turn_items`]). Built at preparation and
     /// **grown in place** by the tool loop: each round appends what the model
-    /// wrote but its reasoning, then one output per call. Every round's charge
+    /// wrote, its reasoning only where the backend is Eidola's
+    /// ([`turn_items::sent_on`]), then one output per call. Every round's charge
     /// estimate and wire request read this one list, so the hold always covers
     /// the bytes actually sent.
     items: Vec<Item>,
@@ -18026,6 +18029,11 @@ struct TurnPrep {
     /// written against ([`TurnPrep::note_answered`]). `None` until a claim,
     /// and for a request that carried a one-use key.
     claimed_key: Arc<Mutex<Option<prefix_cache::KeyIdentity>>>,
+    /// What this turn's last answered request left in the engine, and under
+    /// which key, where its prompt held reasoning of this turn's own. No later
+    /// turn sends that, so the lineage's stored resume point stays the last
+    /// request a later turn can repeat ([`TurnPrep::note_answered`]).
+    own_anchor: Mutex<Option<(prefix_cache::KeyIdentity, prefix_cache::ResumePoint)>>,
     /// The per-turn spend ceiling, checked **per round** against that round's
     /// own estimate over the grown messages array.
     budget: Option<i64>,
@@ -18995,7 +19003,7 @@ impl TurnPrep {
         if !pricing.sells_cached_prompt() {
             return None;
         }
-        let (age, _, point) = match db::prefix_cache_resume(
+        let (age, of, stored) = match db::prefix_cache_resume(
             &self.db_conn,
             &self.space_id,
             &self.responder.participant_id,
@@ -19008,7 +19016,10 @@ impl TurnPrep {
                 return None;
             }
         };
-        let point = point?;
+        let own = self.own_anchor(of);
+        if own.is_none() && stored.is_none() {
+            return None;
+        }
         let model = self.route.key_model();
         // Judged at the client's send margin, as `client_pool::may_carry`
         // judges the key before the send: a key due to rotate before the
@@ -19030,14 +19041,18 @@ impl TurnPrep {
         let settings = prefix_cache::PromptSettings {
             reasoning_effort: effort.as_ref(),
         };
-        let prefix = prefix_cache::declaration(
-            &point,
-            settings,
-            &turn_items::tool_values(&self.context.tool_schemas).ok()?,
-            &self.context.items,
-            self.route.context_length(),
-            |follows| self.keeps_answer(follows),
-        )?;
+        let tools = turn_items::tool_values(&self.context.tool_schemas).ok()?;
+        // This turn's own, the longer, first.
+        let prefix = [own, stored].into_iter().flatten().find_map(|point| {
+            prefix_cache::declaration(
+                &point,
+                settings,
+                &tools,
+                &self.context.items,
+                self.route.context_length(),
+                |follows| self.keeps_answer(follows),
+            )
+        })?;
         let declared = pricing.hold(
             Prompt::Declared {
                 cached_tokens: u64::from(prefix.cached_tokens),
@@ -19050,6 +19065,14 @@ impl TurnPrep {
             self.hold.max_completion_tokens,
         );
         (declared != 0 && declared < counted).then_some(prefix)
+    }
+
+    /// This turn's own anchor, where it was left under the key `of`.
+    fn own_anchor(&self, of: prefix_cache::KeyIdentity) -> Option<prefix_cache::ResumePoint> {
+        let own = self.own_anchor.lock().expect("own anchor lock poisoned");
+        own.clone()
+            .filter(|(identity, _)| *identity == of)
+            .map(|(_, point)| point)
     }
 
     /// Record what an answered request (`request_body`, as sent) left in the
@@ -19067,6 +19090,11 @@ impl TurnPrep {
     /// the whole answer as items that render to what it generated; a request
     /// that continued the anchor's own answer extends it so, for what it
     /// continued is then the front of `returned`.
+    ///
+    /// **A prompt with this turn's own reasoning in it is this turn's anchor
+    /// alone** ([`Self::own_anchor`]): the next turn sends the same rounds
+    /// without it, so the stored resume point stays at the last request it
+    /// will repeat.
     async fn note_answered(
         &self,
         request_body: &serde_json::Value,
@@ -19125,7 +19153,10 @@ impl TurnPrep {
                 };
                 // Only the anchor this answer began from: the same key's, and
                 // the prompt this request repeats before the answer.
-                let Some((_, of, Some(mut point))) = stored else {
+                let Some((_, of, stored)) = stored else {
+                    return;
+                };
+                let Some(mut point) = self.own_anchor(of).or(stored) else {
                     return;
                 };
                 let Some(prompt) = sent.get(..continuation.from) else {
@@ -19144,6 +19175,18 @@ impl TurnPrep {
                 Some(point)
             }
         };
+        let prompt = match &self.context.continuation {
+            None => sent,
+            Some(continuation) => sent.get(..continuation.from).unwrap_or_default(),
+        };
+        let reasons = prompt.iter().any(|item| item["type"] == "reasoning");
+        *self.own_anchor.lock().expect("own anchor lock poisoned") = point
+            .clone()
+            .filter(|_| reasons)
+            .map(|point| (identity, point));
+        if reasons {
+            return;
+        }
         if let Err(e) = db::record_prefix_resume(
             &self.db_conn,
             &self.space_id,
@@ -19687,8 +19730,7 @@ impl TurnPrep {
     }
 
     /// Grow the context by one completed tool round: what the model wrote, in
-    /// its order and without its reasoning ([`turn_items::sent_back`]), then
-    /// one output per call.
+    /// its order ([`turn_items::sent_on`]), then one output per call.
     ///
     /// The outputs are deliberately **raw** — no `#<handle> · <label>`
     /// header. Headers identify *posts* by their author; a tool result is
@@ -19705,7 +19747,7 @@ impl TurnPrep {
         let context = &mut self.context;
         let own_members = self.route.upstream.listed().is_none();
         let mut raw = calls.iter().map(|call| &call.raw);
-        for item in turn_items::sent_back(&turn_items::written(round, false)) {
+        for item in turn_items::sent_on(&turn_items::written(round, false), self.route.wire) {
             if matches!(item, Item::FunctionCall { .. })
                 && let Some(raw) = raw.next()
                 && own_members
@@ -23202,8 +23244,9 @@ fn assemble_context_items(
 }
 
 /// Read one turn's persisted tool rounds back as the items the model wrote,
-/// in its order and without its reasoning, then one output per call — item for
-/// item what [`TurnPrep::append_tool_round`] sent live.
+/// in its order and without its reasoning ([`turn_items::sent_back`]), then one
+/// output per call — but for that reasoning, item for item what
+/// [`TurnPrep::append_tool_round`] sent live.
 ///
 /// **First-person traces.** A trace is the private record of how a
 /// conclusion was reached, so only the responding participant's own rounds are

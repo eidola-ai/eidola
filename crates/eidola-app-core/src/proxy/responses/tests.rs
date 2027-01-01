@@ -409,6 +409,15 @@ fn a_name_says_something() {
             "arguments": "{}", "namespace": namespace}]);
         assert_eq!(read(&input(call)).unwrap_err().param, "input[0].namespace");
     }
+    for (name, namespace) in [
+        (json!(""), json!(null)),
+        (json!(""), json!("n")),
+        (json!(1), json!(null)),
+    ] {
+        let call = json!([{"type": "function_call", "call_id": "c", "name": name,
+            "arguments": "{}", "namespace": namespace}]);
+        assert_eq!(read(&input(call)).unwrap_err().param, "input[0].name");
+    }
     let choice = json!({"type": "function", "name": "f", "namespace": null, "extra": true});
     let mut request = with("tool_choice", choice);
     request["tools"] = json!([tool("f")]);

@@ -10118,8 +10118,8 @@ fn space_action_row(row: &turso::Row) -> Result<SpaceActionRow, AppError> {
 ///
 /// **Only `text` blocks are joined.** An inference's persisted `thinking`
 /// block is the model's own reasoning; it is a render-side disclosure, never
-/// part of a conversation's readable text (and never something we replay to a
-/// model). The filter rides the `LEFT JOIN`'s `ON` clause so an action with no
+/// part of a conversation's readable text (and never something a later turn
+/// sends). The filter rides the `LEFT JOIN`'s `ON` clause so an action with no
 /// text block still yields its row.
 pub async fn get_space_actions_for_context(
     conn: &Connection,
@@ -10171,7 +10171,7 @@ pub async fn get_space_actions_for_context(
 ///
 /// Like `get_space_actions_for_context`, only `text` blocks are joined: a
 /// persisted `thinking` block is a render-side disclosure of one agent's own
-/// reasoning and is never replayed upstream.
+/// reasoning and no later turn sends it.
 pub async fn get_upstream_context(
     conn: &Connection,
     target_action_id: &str,

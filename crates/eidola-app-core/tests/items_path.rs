@@ -92,6 +92,20 @@ fn sent(item: &Value) -> Value {
     item
 }
 
+/// `input` as a later turn sends it: no reasoning, and no token lengths on a
+/// round that had any.
+fn without_reasoning(input: &[Value]) -> Vec<Value> {
+    let reasoned = input.iter().any(|i| i["type"] == "reasoning");
+    let mut kept = input.to_vec();
+    kept.retain(|i| i["type"] != "reasoning");
+    if reasoned {
+        for item in &mut kept {
+            item.as_object_mut().unwrap().remove("tokens");
+        }
+    }
+    kept
+}
+
 /// What a space's actions of `kind` hold.
 fn stored(core: &AppCore, space: &str, kind: ActionType) -> Vec<eidola_app_core::db::RawBlockRow> {
     let actions = core
@@ -106,7 +120,8 @@ fn stored(core: &AppCore, space: &str, kind: ActionType) -> Vec<eidola_app_core:
 
 /// **An interleaved turn is stored, read back and sent again item for item**:
 /// what follows it in the same turn, in a later one, and after a restart is
-/// the same items in the same order, each message its own, with its phase.
+/// the same items in the same order, each message its own, with its phase. Its
+/// reasoning is among them in the same turn alone.
 #[test]
 fn an_interleaved_turn_is_sent_back_item_for_item() {
     run(|| {
@@ -148,9 +163,8 @@ fn an_interleaved_turn_is_sent_back_item_for_item() {
         assert_eq!(first.content, "High at noon.");
         let space = first.space_id;
 
-        let kept: Vec<Value> = round
+        let whole: Vec<Value> = round
             .iter()
-            .filter(|i| i["type"] != "reasoning")
             .map(sent)
             .chain([
                 output("c1", "found \"almanac\""),
@@ -166,7 +180,9 @@ fn an_interleaved_turn_is_sent_back_item_for_item() {
         let live = bodies[1]["input"].as_array().unwrap();
         let prompt = bodies[0]["input"].as_array().unwrap();
         assert_eq!(live[..prompt.len()], prompt[..]);
-        assert_eq!(live[prompt.len()..], kept[..]);
+        assert_eq!(live[prompt.len()..], whole[..]);
+        let kept = without_reasoning(live);
+        assert_eq!(kept.len(), live.len() - 2);
 
         // Everything it said is kept, in order.
         let member = |item: &Value, name: &str| item.get(name)?.as_str().map(str::to_string);
@@ -193,7 +209,8 @@ fn an_interleaved_turn_is_sent_back_item_for_item() {
         assert_eq!(bodies.len(), 4);
         for body in &bodies[2..] {
             let input = body["input"].as_array().unwrap();
-            assert_eq!(input[..live.len()], live[..]);
+            assert_eq!(input[..kept.len()], kept[..]);
+            assert!(!body["input"].to_string().contains("reasoning"));
         }
         assert_eq!(mock.contract_refusals(), Vec::<String>::new());
         assert_eq!(mock.hold_mismatches(), 0);
@@ -313,6 +330,115 @@ fn narrated() -> [Value; 2] {
     ]
 }
 
+fn reasoned() -> Vec<Value> {
+    let thought = with(reasoning("Hm."), "tokens", "CB");
+    [&[thought][..], &narrated()].concat()
+}
+
+/// **Each round of a turn that reasons declares all of the round before it,
+/// and the next turn what it repeats**: no later turn sends the reasoning, so
+/// the lineage's resume point stays the turn's first request.
+#[test]
+fn rounds_that_reason_declare_each_other_and_leave_the_next_turn_its_own() {
+    run(|| {
+        let thought = "the moon pulls on the sea. ".repeat(200);
+        let round = |id: &str| Script {
+            items: vec![
+                with(reasoning(&thought), "tokens", "CB"),
+                with(call(id, "{\"q\":\"tide\"}"), "tokens", "CD"),
+            ],
+            output_tokens: 1_500,
+            cut: false,
+        };
+        let done = || Script {
+            items: vec![with(text("Done."), "tokens", "F")],
+            output_tokens: 3,
+            cut: false,
+        };
+        let scripts = [round("c1"), round("c2"), done(), done()];
+        let mut config = declaring(MIMO, true, &scripts);
+        config.context_length = Some(262_144);
+        let (mock, core, _dir) = setup(config);
+        let answer = turn(&core, &question(), None).unwrap();
+        turn(&core, "And low?", Some(&answer.space_id)).unwrap();
+
+        let declared = declared(&mock);
+        assert_eq!(declared.len(), 4);
+        assert_eq!(declared[0], None);
+        let (second, third) = (declared[1].unwrap(), declared[2].unwrap());
+        assert!(third >= second + 1_024, "{third} after {second}");
+        let next = declared[3].expect("the next turn declares the first request");
+        assert!(next < second, "{next} against {second}");
+
+        let reasonings = |body: &Value| {
+            let input = body["input"].as_array().unwrap();
+            input.iter().filter(|i| i["type"] == "reasoning").count()
+        };
+        let bodies = mock.items_bodies();
+        assert_eq!(
+            bodies.iter().map(reasonings).collect::<Vec<_>>(),
+            [0, 1, 2, 0]
+        );
+        assert_eq!(mock.declared_refusals(), 0);
+        assert_eq!(mock.declaration_mismatches(), 0);
+        assert_eq!(mock.hold_mismatches(), 0);
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+    });
+}
+
+/// **A refused declaration is not made again by the same turn**, where the
+/// prefix held the turn's own reasoning: the requests that go on with the
+/// answer declare nothing, so none is refused in its turn.
+#[test]
+fn a_refused_declaration_of_a_turns_own_reasoning_is_forgotten() {
+    run(|| {
+        let thought = with(
+            reasoning(&"the moon pulls on the sea. ".repeat(200)),
+            "tokens",
+            "CB",
+        );
+        let script = |items: Vec<Value>, output_tokens, cut| Script {
+            items,
+            output_tokens,
+            cut,
+        };
+        // A refused request takes its script with it.
+        let refused = || script(vec![text("Refused.")], 1, false);
+        let scripts = [
+            script(
+                vec![thought, with(call("c1", "{}"), "tokens", "CD")],
+                1_500,
+                false,
+            ),
+            refused(),
+            script(vec![with(text("The moon "), "tokens", "BH")], 1_300, true),
+            refused(),
+            script(vec![with(text("pulls"), "tokens", "BHF")], 1, true),
+            script(vec![with(text(" hard."), "tokens", "BHFG")], 1, false),
+        ];
+        let mut config = declaring(MIMO, true, &scripts);
+        config.declared_max_output = Some(131_072);
+        config.context_length = Some(262_144);
+        let refuse_next = config.refuse_next_declared.clone();
+        let (mock, core, _dir) = setup(config);
+        // The round after the tool meets an emptied cache, and its
+        // continuation, the first to declare the reasoning, the refusal.
+        let evict = mock.evictor();
+        core.register_tool(Arc::new(Lookup(Box::new(move || {
+            evict();
+            *refuse_next.lock().unwrap() = Some("prompt_budget_exceeded");
+        }))))
+        .unwrap();
+        let answer = turn(&core, &question(), None).unwrap();
+        assert_eq!(answer.content, "The moon pulls hard.");
+        let declared = declared(&mock);
+        let declares: Vec<bool> = declared.iter().map(Option::is_some).collect();
+        assert_eq!(declares, [false, true, false, true, false, false]);
+        assert!(declared[3] > declared[1], "the reasoning with it");
+        assert_eq!(mock.declaration_mismatches(), 0);
+    });
+}
+
 /// **A declared prefix passes an answer only where its tokens are known to
 /// be the prompt's**: the engine said so (`replay`), its items are sent as
 /// they were given, and the model's format renders them as they were
@@ -337,7 +463,8 @@ fn a_declared_prefix_passes_an_answer_on_three_conditions() {
             // Read from storage, the round is what it was live.
             turn(&core, "And low?", Some(&answer.space_id)).unwrap();
             let sent = |body: &Value| body["input"].as_array().unwrap().clone();
-            let (live, stored) = (sent(&bodies[1]), sent(&mock.items_bodies()[2]));
+            let live = without_reasoning(&sent(&bodies[1]));
+            let stored = sent(&mock.items_bodies()[2]);
             assert_eq!(stored[..live.len()], live[..]);
         });
         rx.recv().unwrap()
@@ -358,11 +485,12 @@ fn a_declared_prefix_passes_an_answer_on_three_conditions() {
     // Blank arguments are sent back as the empty object they ran as.
     let edited = [narrated()[0].clone(), with(call("c1", ""), "tokens", "B")];
     assert_eq!(declares(MIMO, true, &edited).0, before);
-    // A round that reasoned is sent back without its reasoning.
-    let reasoned = [&[reasoning("Hm.")][..], &narrated()].concat();
-    let (declared, bodies) = declares(MIMO, true, &reasoned);
-    assert_eq!(declared, before);
-    assert!(!bodies[1]["input"].to_string().contains("tokens"));
+    // A round that reasoned is sent back whole, and is declared whole.
+    let (declared, bodies) = declares(MIMO, true, &reasoned());
+    assert_eq!(declared, past);
+    let input = bodies[1]["input"].as_array().unwrap();
+    let round = &input[input.len() - 4..input.len() - 1];
+    assert_eq!(round, reasoned().iter().map(sent).collect::<Vec<_>>());
     // A format the client does not know might drop something.
     assert_eq!(declares(None, true, &narrated()).0, before);
 }
@@ -444,6 +572,7 @@ fn a_continuation_declares_the_answer_it_goes_on_from() {
 fn an_answer_stays_whole_whatever_follows_its_end() {
     for (end, recovered) in [
         (StreamEnd::DoneThenAbort, 0),
+        (StreamEnd::DoneThenEvent, 0),
         (StreamEnd::DoneThenFlood, 0),
         (StreamEnd::DoneThenFloodUnrefunded, 1),
     ] {

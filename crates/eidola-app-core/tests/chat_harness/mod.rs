@@ -88,6 +88,9 @@ pub enum StreamEnd {
     Abort,
     /// `[DONE]`, then the connection dropped inside the padding after it.
     DoneThenAbort,
+    /// `[DONE]` and, in the same chunk, an event that would add to the answer
+    /// where chat chunks are read and fail it where items are.
+    DoneThenEvent,
     /// `[DONE]`, then an event past what any is read to.
     DoneThenFlood,
     /// [`Self::DoneThenFlood`], and no refund before it.
@@ -3803,6 +3806,15 @@ async fn handle_chat(
                     })
                     .end(),
                 StreamEnd::DoneThenAbort => sse.event("[DONE]").raw(b"40\r\n:    "),
+                StreamEnd::DoneThenEvent => {
+                    let late = serde_json::json!({
+                        "error": { "message": "late" },
+                        "type": "item.done",
+                        "index": 9,
+                        "choices": [{ "delta": { "content": "More." } }],
+                    });
+                    sse.chunk(format!("data: [DONE]\n\ndata: {late}\n\n")).end()
+                }
             }
             .play(stream)
             .await
@@ -5324,9 +5336,10 @@ fn engine_declarations(
     out
 }
 
-/// Why the caching engine refuses a declared request, if it does: the
-/// test's one-shot refusal, a declaration it cannot derive from anything it
-/// served under the key (counted as a mismatch), or a prompt past the budget.
+/// Why the caching engine refuses a declared request, if it does: nothing
+/// served under the key, the test's one-shot refusal, a declaration it cannot
+/// derive from what it served (counted as a mismatch), or a prompt past the
+/// budget.
 fn engine_refusal(
     issuer: &Issuer,
     config: &MockConfig,
@@ -5335,9 +5348,6 @@ fn engine_refusal(
     declared: &serde_json::Value,
     request: &serde_json::Value,
 ) -> Option<&'static str> {
-    if let Some(kind) = config.refuse_next_declared.lock().unwrap().take() {
-        return Some(kind);
-    }
     let pair = (|| {
         Some((
             declared.get("cached_tokens")?.as_u64()?,
@@ -5354,6 +5364,9 @@ fn engine_refusal(
     // entry the declaration does not derive from is the client's mistake.
     if !served_under_key {
         return Some("cached_prefix_missing");
+    }
+    if let Some(kind) = config.refuse_next_declared.lock().unwrap().take() {
+        return Some(kind);
     }
     let Some((cached, new)) =
         pair.filter(|p| engine_declarations(issuer, config, key, request).contains(p))
