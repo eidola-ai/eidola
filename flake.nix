@@ -759,10 +759,10 @@
         # together. The nixpkgs recipe uses version for LLAMA_BUILD_NUMBER.
         # Fetch by full commit and derive the short ID without keeping .git.
         llamaServerPin = {
-          tag = "b9960";
-          build = "9960";
-          rev = "a935fbffe1a3d31509c325c116454ab5d56b2eb8";
-          hash = "sha256-FheVvdqpF3pqxmovFXBh65iNAH+lSM+jqGrM8CpLHF8=";
+          tag = "v1.3.0";
+          build = "13865";
+          rev = "f1abd29bce8675f9c57a8d970e8a520b37f87b2a";
+          hash = "sha256-h7o+Qi2pXOkMe6YQvmqg9EGJySmdNjEYKx1j+r6+dcA=";
         };
         llamaServerBase =
           if pkgs.stdenv.hostPlatform.isDarwin then
