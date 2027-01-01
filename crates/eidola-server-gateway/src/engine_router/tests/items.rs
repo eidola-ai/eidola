@@ -46,7 +46,7 @@ fn done_with_replay(tokens: Value) -> Value {
     end
 }
 
-/// How an engine without the route for items refuses a request for them.
+/// How what stands in front of a node refuses a request.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Refusal {
     Whole,
@@ -552,130 +552,16 @@ fn a_refused_request_for_items_is_charged_the_fee() {
     });
 }
 
-/// **An engine with no route for items is passed over, and stays healthy.**
-/// The refusal comes from in front of the node's handlers, in no shape of the
-/// node's: the next engine is tried, the one that refused stays routable
-/// however often it did, and with no engine that serves items the
-/// request is refused and charged the fee.
-#[test]
-fn an_engine_without_the_route_is_passed_over() {
-    on_a_big_stack(|| async {
-        for status in [
-            StatusCode::NOT_FOUND,
-            StatusCode::FORBIDDEN,
-            StatusCode::METHOD_NOT_ALLOWED,
-        ] {
-            let engines = [
-                engine(Identity::of(MODEL_A)).await,
-                engine(Identity::of(MODEL_A)).await,
-            ];
-            let refs: Vec<&Engine> = engines.iter().collect();
-            let router = router_for(&refs, models());
-            let rows: Vec<EnginePlacementRow> = engines
-                .iter()
-                .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
-                .collect();
-            router.apply_placement(&rows).await;
-            router.probe_due().await;
-            let (old, new) = (&engines[0], &engines[1]);
-            *old.state.unrouted.lock().unwrap() = Some((status, Refusal::Whole));
-            new.says(&whole(), true);
-            let key = key_text(key_ranking_first(
-                &router,
-                MODEL_A,
-                &old.base_url,
-                &[&new.base_url],
-            ));
-            let keyed = format!(r#","cache_key":"{key}""#);
-            let hold = hold_of(&items_request(&keyed));
-            // More refusals than the breaker's threshold.
-            for _ in 0..3 {
-                let (answered, finished, credits, _) =
-                    paid_request_for(&router, items_request(&keyed), hold, MAX_REQUEST_DURATION)
-                        .await;
-                assert_eq!((answered, finished), (200, true), "{status}");
-                assert_eq!(credits, CREDITS - cost(3), "{status}");
-            }
-            assert_eq!(new.asked().len(), 3);
-            assert!(upstream(&router, MODEL_A, &old.base_url).routable());
-
-            *new.state.unrouted.lock().unwrap() = Some((status, Refusal::Whole));
-            let (answered, _, credits, _) =
-                paid_request_for(&router, items_request(&keyed), hold, MAX_REQUEST_DURATION).await;
-            assert_eq!(answered, 503, "{status}");
-            assert_eq!(credits, CREDITS - fee(), "{status}");
-        }
-    });
-}
-
-/// **Engines without the route use up none of a request's attempts**: one that
-/// has it, ranked behind more of them than a request is tried on, answers.
-/// An engine that fails is an attempt still.
+/// **A refusal in no shape of a node's is a broken answer**, whole or not and
+/// whatever its status: it is returned, and counted against the engine.
 #[tokio::test]
-async fn engines_without_the_route_are_no_attempts() {
-    let engines = [
-        engine(Identity::of(MODEL_A)).await,
-        engine(Identity::of(MODEL_A)).await,
-        engine(Identity::of(MODEL_A)).await,
-        engine(Identity::of(MODEL_A)).await,
-    ];
-    let refs: Vec<&Engine> = engines.iter().collect();
-    let config = RouterConfig {
-        request_attempts: 2,
-        ..fast_config()
-    };
-    let router = router_with(&refs, models(), config);
-    let rows: Vec<EnginePlacementRow> = engines
-        .iter()
-        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
-        .collect();
-    router.apply_placement(&rows).await;
-    router.probe_due().await;
-    let order: Vec<&str> = engines.iter().map(|e| e.base_url.as_str()).collect();
-    let key = key_text(key_ranking(&router, MODEL_A, &order));
-    let keyed = items_request(&format!(r#","cache_key":"{key}""#));
-    let [olds @ .., new] = &engines;
-    for old in olds {
-        *old.state.unrouted.lock().unwrap() = Some((StatusCode::NOT_FOUND, Refusal::Whole));
-    }
-    new.says(&whole(), true);
-    let mut events = router
-        .send_stream(&keyed)
-        .await
-        .expect("the newest serves it");
-    while let Some(event) = events.recv().await {
-        event.unwrap();
-    }
-    assert_eq!(new.asked().len(), 1);
-    for old in olds {
-        assert_eq!(
-            *old.state.refused.lock().unwrap(),
-            1,
-            "asked once, in order"
-        );
-        assert!(upstream(&router, MODEL_A, &old.base_url).routable());
-    }
-
-    // Two that are at capacity are the two it is tried on.
-    *olds[2].state.unrouted.lock().unwrap() = None;
-    *olds[1].state.unrouted.lock().unwrap() = None;
-    olds[1].set_mode(Mode::Overloaded);
-    olds[2].set_mode(Mode::Overloaded);
-    assert!(router.send_stream(&keyed).await.is_err());
-    assert_eq!(new.asked().len(), 1, "past the attempts a request has");
-}
-
-/// **A refusal that does not come whole says nothing of the route**: one whose
-/// body stalls or breaks off is a broken answer, returned and counted against
-/// the engine, whatever its status.
-#[tokio::test]
-async fn a_refusal_that_does_not_come_whole_is_a_failure() {
+async fn a_refusal_that_is_not_a_nodes_is_a_failure() {
     for status in [
         StatusCode::FORBIDDEN,
         StatusCode::NOT_FOUND,
         StatusCode::METHOD_NOT_ALLOWED,
     ] {
-        for refusal in [Refusal::Stalled, Refusal::Dropped] {
+        for refusal in [Refusal::Whole, Refusal::Stalled, Refusal::Dropped] {
             let case = format!("{status} {refusal:?}");
             let engines = [
                 engine(Identity::of(MODEL_A)).await,

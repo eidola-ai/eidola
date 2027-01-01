@@ -338,7 +338,7 @@ pub mod metrics {
             .build()
     });
 
-    /// Attempts to hand a chat request to an engine, by `model` and
+    /// Attempts to hand a request to an engine, by `model` and
     /// `outcome`: `response` (the engine answered with a stream),
     /// `no_headers` (no response headers in time), `opened_while_waiting`
     /// (a request that declares a cached prefix gave up on an engine whose
@@ -347,15 +347,14 @@ pub mod metrics {
     /// `misconfigured` (the engine refused the gateway's token, weights or
     /// model; its breaker opens), `overloaded` (at capacity; the next engine
     /// is tried), `draining` (shutting down; withdrawn from placement, and
-    /// the next engine is tried), `not_served` (the engine has no such route;
-    /// the next is tried), `refused` (any other answer, returned to
+    /// the next engine is tried), `refused` (any other answer, returned to
     /// the client), and
     /// `none_available` (no engine was left to try, counted once per
     /// request).
     pub static ENGINE_DISPATCH_ATTEMPTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("engine.dispatch.attempts")
-            .with_description("Attempts to dispatch a chat request to an engine, by outcome")
+            .with_description("Attempts to dispatch a request to an engine, by outcome")
             .build()
     });
 

@@ -208,10 +208,8 @@ struct EngineState {
     asked: Mutex<Vec<Received>>,
     /// The stream that answers them.
     answer: Mutex<Vec<Written>>,
-    /// The refusal of an engine that has no route for them.
+    /// A refusal in no shape of a node's, given to every one.
     unrouted: Mutex<Option<(StatusCode, items::Refusal)>>,
-    /// How many requests it refused so.
-    refused: Mutex<usize>,
     health_checks: AtomicUsize,
     release: tokio::sync::Notify,
     /// Held streams whose connection went away before they were released,
@@ -293,7 +291,6 @@ async fn engine(identity: Identity) -> Engine {
         asked: Mutex::new(Vec::new()),
         answer: Mutex::new(hello()),
         unrouted: Mutex::new(None),
-        refused: Mutex::new(0),
         health_checks: AtomicUsize::new(0),
         release: tokio::sync::Notify::new(),
         abandoned: AtomicUsize::new(0),
@@ -428,7 +425,6 @@ async fn responses(
     body: axum::body::Bytes,
 ) -> Response {
     if let Some((status, refusal)) = *state.unrouted.lock().unwrap() {
-        *state.refused.lock().unwrap() += 1;
         return refusal.answer(status);
     }
     if !authorized(&state, &headers) {

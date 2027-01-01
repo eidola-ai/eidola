@@ -71,7 +71,6 @@ use crate::engine_trust::protocol::{
 use crate::engine_trust::{self, PinnedModel};
 use crate::error::ServerError;
 use crate::types::ErrorResponse;
-use eidola_common::engine_deployment::NODE_ROUTES;
 use eidola_common::engine_protocol::{
     DeclaredPrefixRefusal, HEALTH_DRAINING, INFO_DRAINING, PreAdmission, declared_prefix_refusal,
     refused_before_admission,
@@ -549,11 +548,6 @@ enum Attempt {
     /// The engine did not run the request; try the next. The label is the
     /// attempt's `engine.dispatch.attempts` outcome.
     Next(&'static str),
-    /// The engine has no route for the request; try the next. It is not one
-    /// of the engines the request is tried on: engines that have the route
-    /// may be ranked behind any number that do not. The model's engines and
-    /// the request's deadline bound how many are asked.
-    NotServed,
     /// The request failed in a way another engine would not change.
     Fail(ServerError),
 }
@@ -564,7 +558,6 @@ impl Attempt {
         match self {
             Attempt::Response(_) => "response",
             Attempt::Next(outcome) => outcome,
-            Attempt::NotServed => "not_served",
             Attempt::Fail(_) => "refused",
         }
     }
@@ -1044,16 +1037,6 @@ impl EngineRouter {
             .as_deref()
             .and_then(|body| serde_json::from_slice::<ErrorResponse>(body).ok());
         let Some(e) = refusal else {
-            // A route no pinned engine has to serve (`NODE_ROUTES`), refused
-            // by what stands in front of the node's handlers, in a body that
-            // came whole: this engine has no such path. Nothing read the
-            // request, and it is as healthy as it was.
-            if body.is_some()
-                && !NODE_ROUTES.contains(&ROUTE)
-                && matches!(status.as_u16(), 403..=405)
-            {
-                return Attempt::NotServed;
-            }
             in_flight.failed(config);
             return Attempt::Fail(ServerError::Backend {
                 status: status.as_u16(),
@@ -1167,10 +1150,10 @@ impl EngineRouter {
                 .attempt(model_id, &upstream, &in_flight, &headers, &body, declared)
                 .await;
             count_dispatch(model_id, attempt.outcome());
-            attempts += usize::from(!matches!(attempt, Attempt::NotServed));
+            attempts += 1;
             let response = match attempt {
                 Attempt::Response(response) => response,
-                Attempt::Next(_) | Attempt::NotServed => continue,
+                Attempt::Next(_) => continue,
                 Attempt::Fail(e) => return Err(e),
             };
             let (tx, rx) = mpsc::channel(32);
