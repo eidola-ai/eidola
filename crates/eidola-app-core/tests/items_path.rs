@@ -7,7 +7,7 @@ mod chat_harness;
 use std::sync::{Arc, Mutex};
 
 use chat_harness::items::Script;
-use chat_harness::{ChatBehavior, MODEL, MockConfig, MockServer, with_account};
+use chat_harness::{ChatBehavior, MODEL, MockConfig, MockServer, StreamEnd, with_account};
 use eidola_app_core::error::AppError;
 use eidola_app_core::{ActionType, AppCore, ChatResult, ChatStreamEvent};
 use serde_json::{Value, json};
@@ -378,23 +378,26 @@ fn a_continuation_declares_the_answer_it_goes_on_from() {
 }
 
 /// **An answer from other weights than were asked is refused**, its text
-/// kept from the conversation and its charge settled.
+/// kept from the conversation and its charge settled, and that is the reason
+/// given however its stream then ends.
 #[test]
 fn an_answer_from_other_weights_is_refused() {
-    run(|| {
-        let (mock, core, _dir) = setup(MockConfig {
-            chat: ChatBehavior::StreamingWithMetadataRefund,
-            answers_as: Some(
-                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-            ),
-            ..MockConfig::default()
+    for end in [StreamEnd::Done, StreamEnd::Eof, StreamEnd::Abort] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::StreamingMetadataThen(end),
+                answers_as: Some(
+                    "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                ),
+                ..MockConfig::default()
+            });
+            let err = turn(&core, "Hello", None).unwrap_err();
+            assert!(err.to_string().contains("another model"), "{end:?}: {err}");
+            assert_eq!(mock.items_bodies().len(), 1, "and is not asked again");
+            let spaces = core.runtime().block_on(core.list_spaces(false)).unwrap();
+            assert!(stored(&core, &spaces[0].id, ActionType::Inference).is_empty());
+            let wallet = core.runtime().block_on(core.wallet_lifecycle("eidola"));
+            assert!(wallet.unwrap().iter().all(|c| c.state != "spending"));
         });
-        let err = turn(&core, "Hello", None).unwrap_err();
-        assert!(err.to_string().contains("another model"), "{err}");
-        assert_eq!(mock.items_bodies().len(), 1, "and is not asked again");
-        let spaces = core.runtime().block_on(core.list_spaces(false)).unwrap();
-        assert!(stored(&core, &spaces[0].id, ActionType::Inference).is_empty());
-        let wallet = core.runtime().block_on(core.wallet_lifecycle("eidola"));
-        assert!(wallet.unwrap().iter().all(|c| c.state != "spending"));
-    });
+    }
 }

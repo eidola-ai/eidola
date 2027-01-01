@@ -356,6 +356,38 @@ async fn a_stream_that_breaks_is_a_failure() {
     assert_eq!(failure.refund, None);
 }
 
+/// **An answer of items that could not be read says so**, whether its stream
+/// then ends, ends unfinished or breaks.
+#[tokio::test]
+async fn an_unread_answer_says_why_however_its_stream_ends() {
+    let weights = |byte: &str| format!("sha256:{}", byte.repeat(32));
+    let created = serde_json::json!({"type": "response.created", "id": "r",
+        "model": weights("ff"), "input_tokens": 1, "cached_tokens": 0})
+    .to_string();
+    let done = [created.clone(), "[DONE]".to_string()];
+    for (events, cut) in [(&done[..], false), (&done[..1], false), (&done[..1], true)] {
+        let response = serving_once(200, "text/event-stream", framed(events), cut).await;
+        let reader = crate::items_answer::Reader::new(&[], &weights("00"), 1_000);
+        let Err(failure) = WholeAnswer::Assembled
+            .read_by(
+                response,
+                peer_read::MAX_RESPONSE_BYTES,
+                "eidola",
+                Some(reader),
+            )
+            .await
+        else {
+            panic!("an answer from other weights is not one");
+        };
+        let said = failure.error.to_string();
+        assert!(
+            said.contains("another model"),
+            "{} {cut}: {said}",
+            events.len()
+        );
+    }
+}
+
 /// **The read cap bounds the assembled answer**: a stream whose data passes
 /// the caller's ceiling is refused, padding uncounted.
 #[tokio::test]

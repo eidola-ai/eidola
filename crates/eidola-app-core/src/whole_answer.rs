@@ -167,7 +167,10 @@ impl WholeAnswer {
                 },
             )
             .await;
-        if let Some(error) = read.read_error {
+        // An answer that could not be read failed there, whatever its stream
+        // came to after.
+        let unread = items.as_mut().and_then(crate::items_answer::Reader::failed);
+        if let Some(error) = unread.or(read.read_error) {
             return Err(Box::new(AnswerFailure {
                 error,
                 refund: read.refund,

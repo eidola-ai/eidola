@@ -481,7 +481,13 @@ pub(crate) fn tool_values(schemas: &[Value]) -> Result<Vec<Value>, AppError> {
 /// of them grown since, are what the request ended with. `None` where they are
 /// not.
 pub(crate) fn before_answer(mut input: Vec<Item>, answer: &[Item]) -> Option<Vec<Item>> {
-    let text = |item: &Item| said(item).map(|text| (is_message(item), text.to_string()));
+    // Only what a model wrote is an answer's: a prompt may end with the same
+    // words said by someone else.
+    let text = |item: &Item| {
+        let wrote = !matches!(item, Item::Message { role, .. } if *role != Role::Assistant);
+        let text = said(item).filter(|_| wrote)?;
+        Some((is_message(item), text.to_string()))
+    };
     let begun = (1..=answer.len().min(input.len())).rev().find(|n| {
         let sent = &input[input.len() - n..];
         let (last, before) = (n - 1, sent.iter().zip(answer).take(n - 1));
@@ -681,5 +687,15 @@ mod tests {
         for begun in [vec![reasoning("Another")], vec![said_as("The moon", None)]] {
             assert!(before_answer(sent(&begun), &answer).is_none());
         }
+        // A question the answer happens to begin with is still the prompt's.
+        let asked = message(Role::User, "x");
+        let sent = [
+            message(Role::System, "s"),
+            asked.clone(),
+            said_as("x", None),
+        ];
+        let answer = [said_as("x", None), said_as("xy", None)];
+        let found = before_answer(sent.to_vec(), &answer).unwrap();
+        assert_eq!(values(&found), values(&sent[..2]));
     }
 }

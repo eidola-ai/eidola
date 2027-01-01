@@ -117,6 +117,12 @@ impl Reader {
         }
     }
 
+    /// Why the answer could not be read, where it could not. It comes before
+    /// whatever then stopped its stream.
+    pub(crate) fn failed(&mut self) -> Option<AppError> {
+        self.failure.take()
+    }
+
     /// Whether the answer's text passed the ceiling.
     pub(crate) fn past_ceiling(&self) -> bool {
         self.hold.past_ceiling()
@@ -162,13 +168,14 @@ impl Reader {
                 {
                     return Ok(None);
                 }
+                let next = self.next.checked_add(1).ok_or_else(order)?;
                 self.start(item, index)?;
-                self.next += 1;
+                self.next = next;
                 self.stage = Stage::Within;
                 Ok(None)
             }
             Event::ItemDelta { index, delta, .. } => {
-                if self.stage != Stage::Within || index + 1 != self.next {
+                if self.stage != Stage::Within || !self.is_last(index) {
                     return Err(order());
                 }
                 if let Some(text) = json.get("delta")
@@ -197,7 +204,7 @@ impl Reader {
                 .filter(|(Shown::Content(text) | Shown::Reasoning(text))| !text.is_empty()))
             }
             Event::ItemDone { index, phase: gave } => {
-                if self.stage != Stage::Within || index + 1 != self.next {
+                if self.stage != Stage::Within || !self.is_last(index) {
                     return Err(order());
                 }
                 self.stage = Stage::Between;
@@ -233,14 +240,16 @@ impl Reader {
                     _ => return Err(unusable("it does not say how it ended")),
                 };
                 self.stage = Stage::Done;
-                let replays = replay.is_some();
-                if self.next > 0 {
+                let given = self.next as usize;
+                if replay.as_ref().is_some_and(|r| r.tokens.len() != given) {
+                    return Err(unusable("its token lengths are not its items'"));
+                }
+                // Lengths of nothing say nothing of what a request went on from.
+                let replays = replay.is_some() && given > 0;
+                if given > 0 {
                     let output = &mut self.items[self.base..];
                     match replay {
                         Some(replay) => {
-                            if replay.tokens.len() != output.len() {
-                                return Err(unusable("its token lengths are not its items'"));
-                            }
                             for (item, tokens) in output.iter_mut().zip(replay.tokens) {
                                 set_tokens(item, tokens);
                             }
@@ -265,6 +274,11 @@ impl Reader {
             }
             Event::Refund { .. } => Ok(None),
         }
+    }
+
+    /// Whether `index` is the last item that started.
+    fn is_last(&self, index: u32) -> bool {
+        index.checked_add(1) == Some(self.next)
     }
 
     fn start(&mut self, started: StartedItem, index: u32) -> Result<(), AppError> {
@@ -541,6 +555,45 @@ mod tests {
 
         let other = [created("m"), started(0, json!({"type": "reasoning"}))];
         assert!(read(&begun, &other).unwrap_err().contains("go on"));
+    }
+
+    /// A `replay` gives a length for each item of the answer, so one of
+    /// another number is refused, where the answer has none too; and one of
+    /// nothing says nothing of the item a continuation was sent with.
+    #[test]
+    fn a_replay_is_of_the_items_that_came() {
+        let begun = [incomplete(turn_items::message(
+            Role::Assistant,
+            "The moon ",
+        ))];
+        let replay = |tokens: Value| done(json!({"replay": {"tokens": tokens}}));
+        for begun in [&[][..], &begun] {
+            let none = read(begun, &[created("m"), replay(json!([]))]).unwrap();
+            assert!(!none.ending.replays);
+            assert_eq!(none.items.len(), begun.len());
+            let of_one = read(begun, &[created("m"), replay(json!(["B"]))]);
+            assert!(of_one.unwrap_err().contains("token lengths"));
+        }
+    }
+
+    /// An index is the sender's number, and may be any.
+    #[test]
+    fn an_index_past_counting_is_out_of_order() {
+        for event in [delta(u32::MAX, "a"), closed(u32::MAX)] {
+            let events = [created("m"), started(0, message()), event];
+            assert!(read(&[], &events).unwrap_err().contains("out of order"));
+        }
+        let mut reader = Reader::new(&[], "m", 1_000);
+        reader.read(&created("m"));
+        reader.next = u32::MAX;
+        reader.read(&started(u32::MAX, message()));
+        assert!(
+            reader
+                .failed()
+                .unwrap()
+                .to_string()
+                .contains("out of order")
+        );
     }
 
     fn said(item: &Item) -> &str {
