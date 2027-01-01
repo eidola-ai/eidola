@@ -9150,6 +9150,7 @@ fn qwen35_renders(body: &serde_json::Value) -> Result<(), String> {
             messages,
             tools: None,
             continuation: None,
+            unfinished: false,
         },
     )
     .map_err(|r| format!("{}: {}", r.param, r.reason))

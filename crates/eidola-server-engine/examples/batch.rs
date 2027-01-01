@@ -155,7 +155,7 @@ fn answer(events: Vec<Event>) -> Value {
                 answer["continuable"] = json!(continuable);
                 answer["usage"] = json!(usage);
             }
-            Event::Usage { .. } | Event::Refund { .. } => {}
+            Event::NotContinuable | Event::Usage { .. } | Event::Refund { .. } => {}
         }
     }
     let items = output.into_iter().map(|(mut item, member, text)| {
@@ -169,7 +169,7 @@ fn answer(events: Vec<Event>) -> Value {
 /// The member an item's text is.
 fn text_member(item: &StartedItem) -> &'static str {
     match item {
-        StartedItem::Message | StartedItem::Reasoning => "content",
+        StartedItem::Message | StartedItem::Reasoning | StartedItem::Unfinished => "content",
         StartedItem::FunctionCall { .. } => "arguments",
     }
 }

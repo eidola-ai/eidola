@@ -71,6 +71,8 @@ pub struct ValidRequest {
     /// The final message's field the prompt continues, or `None` for a new assistant
     /// turn.
     pub continuation: Option<ContinueField>,
+    /// The request ends with an unfinished item, which is in none of `messages`.
+    pub unfinished: bool,
     /// The declared cached prefix, checked against the tokenized prompt and then by the
     /// engine at admission.
     pub cached_prefix: Option<CachedPrefix>,
@@ -144,13 +146,16 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         let turns = turn_lengths(&messages, &req.input);
         (Json::Array(messages.iter().map(message).collect()), turns)
     };
+    let unfinished = matches!(req.input.last(), Some(Item::Unfinished { .. }));
     let continued = subset.continuation.and_then(|_| {
         let mut item = req.input.pop()?;
         match &mut item {
             Item::Message { status, tokens, .. } | Item::Reasoning { status, tokens, .. } => {
                 (*status, *tokens) = (None, None);
             }
-            Item::FunctionCall { .. } | Item::FunctionCallOutput { .. } => {}
+            Item::FunctionCall { .. }
+            | Item::FunctionCallOutput { .. }
+            | Item::Unfinished { .. } => {}
         }
         Some(item)
     });
@@ -167,6 +172,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         stop,
         cache_key,
         continuation: subset.continuation,
+        unfinished,
         cached_prefix,
         reasoning_effort: req.reasoning_effort,
         turns,
@@ -366,6 +372,7 @@ impl Answer {
                 name: name.clone(),
                 namespace: namespace.clone(),
             },
+            Item::Unfinished { .. } => StartedItem::Unfinished,
             Item::FunctionCallOutput { .. } => return,
         };
         events.push(Event::ItemStarted {
@@ -485,18 +492,20 @@ impl Answer {
     }
 }
 
-/// Which of their one assistant message's texts each of `items` is.
-pub(crate) fn slots(items: &[Item]) -> Vec<Slot> {
+/// Which of their one assistant message's texts each of `items` is. `None` where one is
+/// unfinished, whose text is in no message.
+pub(crate) fn slots(items: &[Item]) -> Option<Vec<Slot>> {
     let mut calls = 0;
     items
         .iter()
         .map(|item| match item {
-            Item::Reasoning { .. } => Slot::Reasoning,
-            Item::Message { .. } | Item::FunctionCallOutput { .. } => Slot::Content,
+            Item::Reasoning { .. } => Some(Slot::Reasoning),
+            Item::Message { .. } | Item::FunctionCallOutput { .. } => Some(Slot::Content),
             Item::FunctionCall { .. } => {
                 calls += 1;
-                Slot::Call(calls - 1)
+                Some(Slot::Call(calls - 1))
             }
+            Item::Unfinished { .. } => None,
         })
         .collect()
 }

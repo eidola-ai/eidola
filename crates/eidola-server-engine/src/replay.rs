@@ -102,7 +102,7 @@ impl Checked {
         }
         // A continued message's reasoning is not among them: it is the prompt's, which is
         // not compared.
-        let slots = slots(&items);
+        let slots = slots(&items)?;
         let mut messages = chat_messages(&items);
         drop(items);
         // More than one message is an order no prompt format writes as one turn.
@@ -146,7 +146,7 @@ fn text_bytes(item: &Item) -> usize {
             Content::Text(text) => text.len(),
             Content::Parts(parts) => parts.iter().map(|part| part.text.len()).sum(),
         },
-        Item::Reasoning { content, .. } => content.len(),
+        Item::Reasoning { content, .. } | Item::Unfinished { content, .. } => content.len(),
         Item::FunctionCall {
             name, arguments, ..
         } => name.len() + arguments.len(),

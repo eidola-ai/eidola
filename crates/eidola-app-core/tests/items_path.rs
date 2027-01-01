@@ -617,3 +617,57 @@ fn an_answer_from_other_weights_is_refused() {
         });
     }
 }
+
+/// **What a length left of a call is no part of an answer**: a turn whose answer
+/// ends in an unfinished item shows, stores and sends on only what was finished,
+/// runs a call that was, and is cut off without offering to be continued.
+#[test]
+fn an_unfinished_item_is_neither_stored_nor_sent() {
+    const RAW: &str = "<tool_call>\n<function=lookup>";
+    let unfinished = || json!({"type": "unfinished", "content": RAW});
+    run(move || {
+        let scripts = [
+            Script {
+                items: vec![
+                    text("Looking it up."),
+                    call("c1", "{\"q\":\"tide\"}"),
+                    unfinished(),
+                ],
+                output_tokens: 30,
+                cut: true,
+            },
+            Script {
+                items: vec![text("High at noon."), unfinished()],
+                output_tokens: 20,
+                cut: true,
+            },
+            Script {
+                items: vec![text("Low at six.")],
+                output_tokens: 5,
+                cut: false,
+            },
+        ];
+        let (mock, core, _dir) = setup(declaring(MIMO, false, &scripts));
+        let answer = turn(&core, "When is high tide?", None).unwrap();
+        assert_eq!(answer.content, "High at noon.");
+        assert!(answer.truncated && !answer.continuable);
+        turn(&core, "And low?", Some(&answer.space_id)).unwrap();
+
+        let bodies = mock.items_bodies();
+        assert_eq!(bodies.len(), 3);
+        for body in &bodies {
+            assert!(!body["input"].to_string().contains("tool_call>"), "{body}");
+            assert!(!body["input"].to_string().contains("unfinished"), "{body}");
+        }
+        let input = bodies[1]["input"].as_array().unwrap();
+        assert_eq!(input.last(), Some(&output("c1", "found \"tide\"")));
+        for kind in [ActionType::ToolCall, ActionType::Inference] {
+            for block in stored(&core, &answer.space_id, kind) {
+                let held = [block.text_content, block.data, block.tool_name];
+                assert!(!held.iter().flatten().any(|text| text.contains("<")));
+            }
+        }
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}

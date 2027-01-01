@@ -128,7 +128,8 @@ pub(crate) fn set_tokens(item: &mut Item, lengths: Option<TokenLengths>) {
     match item {
         Item::Message { tokens, .. }
         | Item::Reasoning { tokens, .. }
-        | Item::FunctionCall { tokens, .. } => *tokens = lengths,
+        | Item::FunctionCall { tokens, .. }
+        | Item::Unfinished { tokens, .. } => *tokens = lengths,
         Item::FunctionCallOutput { .. } => {}
     }
 }
@@ -236,10 +237,11 @@ pub(crate) fn canonical_call(mut item: Item) -> Item {
 // ---------------------------------------------------------------------------
 
 /// The content block `item` is stored as. Its `status` is not: the action says
-/// whether the answer was cut off, and only the last item can have been.
-pub(crate) fn to_block(item: &Item) -> ItemBlock {
+/// whether the answer was cut off, and only the last item can have been. An
+/// unfinished item is stored as none: its text is no answer's.
+pub(crate) fn to_block(item: &Item) -> Option<ItemBlock> {
     let lengths = item.tokens().map(|t| t.as_str().to_string());
-    match item {
+    Some(match item {
         Item::Message { content, phase, .. } => ItemBlock {
             block_type: "text".into(),
             text_content: Some(content.texts().collect()),
@@ -274,7 +276,8 @@ pub(crate) fn to_block(item: &Item) -> ItemBlock {
             tool_call_id: Some(call_id.clone()),
             ..ItemBlock::default()
         },
-    }
+        Item::Unfinished { .. } => return None,
+    })
 }
 
 /// The items `blocks` hold, in order. A block of no item's type, or a message
@@ -572,14 +575,20 @@ mod tests {
     fn stored_items_are_read_back_as_they_were() {
         let mut items = interleaved();
         items.push(call_output("c1", "high"));
-        let blocks: Vec<ItemBlock> = items.iter().map(to_block).collect();
+        let blocks: Vec<ItemBlock> = items.iter().filter_map(to_block).collect();
         assert_eq!(values(&from_blocks(&blocks)), values(&items));
-        let mut broken = to_block(&items[1]);
+        let mut broken = to_block(&items[1]).unwrap();
         broken.token_lengths = Some("not lengths".into());
         broken.phase = Some("aside".into());
         let read = from_blocks(&[broken]);
         assert_eq!(said(&read[0]), Some("First."));
         assert!(read[0].tokens().is_none());
+        // The raw text a length left is no answer's, and is not written down.
+        let unfinished = Item::Unfinished {
+            content: "<tool_call>".into(),
+            tokens: None,
+        };
+        assert!(to_block(&unfinished).is_none());
     }
 
     #[test]
