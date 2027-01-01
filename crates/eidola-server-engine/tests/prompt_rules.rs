@@ -87,14 +87,14 @@ fn verdicts(
     // A window no generated prompt fills: the length of a prompt is not its format's
     // to refuse.
     let rendered = match pipeline::prepare_checked(model, salts, 1 << 24, 1, req) {
-        // What a renderer can do at all: only MiMo's template and DeepSeek's encoder
-        // take a continuation (their options name the field). A prompt rendered without
+        // What a renderer can do at all: only MiMo's template and DeepSeek's and Qwen4's
+        // encoders take a continuation (their options name the field). A prompt rendered without
         // what the request asks for is not the request's. Every decoding ends at a stop
         // sequence: the prepared request carries the request's, for the decoder.
         Ok(prepared) => {
             let continued = matches!(
                 model.served(),
-                Served::Mimo { .. } | Served::DeepSeek { .. }
+                Served::Mimo { .. } | Served::DeepSeek { .. } | Served::Qwen4 { .. }
             );
             if continues && !continued {
                 Err(ApiError::invalid("the renderer cannot do what is asked"))

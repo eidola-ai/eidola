@@ -835,7 +835,7 @@ fn a_refusal_names_the_item() {
         assert_eq!(refusal.unwrap_err().param, param);
     }
     let last = check_prompt(
-        PromptFormat::Qwen4,
+        PromptFormat::Qwen38,
         &items(json!([user("q"), assistant("a")])),
         None,
         Some(ContinueField::Content),

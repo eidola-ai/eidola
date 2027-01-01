@@ -16,6 +16,7 @@ use eidola_engine::engine::{FinishReason as Finish, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::secret::SaltDeriver;
+use eidola_engine::span::MethodMap;
 use eidola_engine::spec::ModelSpec;
 use eidola_engine_chat::replay::Codec as _;
 use eidola_server_engine::auth::CallerTokens;
@@ -616,9 +617,8 @@ async fn an_answer_cut_off_says_why() {
 /// as output item 0, whose `replay` covers the whole of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continued_item_is_the_first_output_item() {
-    for dev in [&MIMO, &DEEPSEEK] {
+    for dev in continuing_models() {
         let model = dev.loaded();
-        assert!(model.codec().format().continues_messages());
         let node = scripted(dev, Duration::ZERO, 1).await;
         let mut asked = request(dev, vec![message("user", "What of the weather?")]);
         let canonical = said(&model, &asked, &answer_items(true));
@@ -675,6 +675,226 @@ async fn a_continued_item_is_the_first_output_item() {
             );
         }
     }
+}
+
+/// The models whose format continues a message.
+fn continuing_models() -> impl Iterator<Item = &'static DevModel> {
+    let continues = |dev: &&DevModel| dev.loaded().codec().format().continues_messages();
+    MODELS.into_iter().filter(continues)
+}
+
+/// An answer as a client keeps it while it goes on: its items, each with its `tokens`.
+#[derive(Clone, Default)]
+struct Kept(Vec<Value>);
+
+impl Kept {
+    /// Joins what `answer` gave of it, whose first item goes on from the last one kept.
+    fn join(&mut self, answer: &Answer) {
+        let mut given = answer.sent_back();
+        if let Some(begun) = self.0.pop() {
+            assert_eq!(begun["type"], given[0]["type"]);
+            let text = |item: &Value| item["content"].as_str().unwrap().to_string();
+            given[0]["content"] = (text(&begun) + &text(&given[0])).into();
+        }
+        self.0.extend(given);
+    }
+
+    /// The request `asked` was, going on with the answer for `max` tokens more.
+    fn going_on(&self, asked: &Value, max: usize) -> Value {
+        let mut next = asked.clone();
+        let mut items = self.0.clone();
+        items.last_mut().expect("something to continue")["status"] = "incomplete".into();
+        next["input"].as_array_mut().unwrap().extend(items);
+        next["max_output_tokens"] = max.into();
+        next
+    }
+
+    /// The text of its items of `kind`.
+    fn text(&self, kind: &str) -> String {
+        let of_kind = self.0.iter().filter(|item| item["type"] == kind);
+        of_kind.map(|i| i["content"].as_str().unwrap()).collect()
+    }
+}
+
+/// The request's ids, and the spans of them it reports as generated.
+fn prepared(model: &LoadedModel, body: &Value) -> (Vec<u32>, Vec<std::ops::Range<u32>>) {
+    let body_bytes = body.to_string();
+    let (request, _) = items::parse_request(body_bytes.as_bytes(), &body_model(body)).unwrap();
+    let prepared = pipeline::prepare(model, &SaltDeriver::new(), 1 << 20, 1, request).unwrap();
+    (prepared.request.prompt, prepared.request.generated_spans)
+}
+
+/// **A cut answer goes on from exactly the ids it had, or says that it cannot**, in every
+/// format that continues one: an answer of outer and repeated whitespace, characters of
+/// many bytes and tags cut across ids, cut after each id of its reasoning and its text,
+/// sampled canonically and not, and cut again once it has gone on. Put together it is the
+/// answer that was not cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_answer_goes_on_from_the_ids_it_had() {
+    const REASONING: &str = "\n  First:\n\n    x = [\n  ";
+    const TEXT: &str = "\n\n```\nx = [\n\n\n  ]\n```\n</thin über 東京 🚀  \n";
+    futures_util::future::join_all(continuing_models().map(|dev| async move {
+        let model = dev.loaded();
+        let node = scripted(dev, Duration::ZERO, 1).await;
+        let encode = |text: &str| match model.codec() {
+            Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+            Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
+        };
+        let (mut cuts, mut went_on) = (0, 0);
+        for effort in ["high", "none"] {
+            let mut asked = request(dev, vec![message("user", "What of the weather?")]);
+            asked["reasoning_effort"] = effort.into();
+            let (start, _) = prepared(&model, &asked);
+            // MiMo's prompt leaves its model to open the reasoning.
+            let opens = match model.codec().format() {
+                PromptFormat::MimoV26 => "<think>",
+                _ => "",
+            };
+            let mut canonical = match effort {
+                "none" => encode(TEXT),
+                _ => encode(&format!("{opens}{REASONING}</think>{TEXT}")),
+            };
+            canonical.push(eos_of(&model)[0]);
+            for every in [usize::MAX, 3] {
+                let ids = in_bytes(&model, &canonical, |at| at % every == 1);
+                let mut uncut = Kept::default();
+                uncut.join(&node.says(&ids, &asked).await);
+                for cut in 1..ids.len() {
+                    let case = format!("{} {effort} {every} cut {cut}", dev.id);
+                    cuts += 1;
+                    let (mut kept, mut at, mut next) = (Kept::default(), 0, asked.clone());
+                    next["max_output_tokens"] = cut.into();
+                    // Once, or twice.
+                    for more in [cut, 4].into_iter().take(1 + usize::from(cut % 3 == 0)) {
+                        if at + more >= ids.len() {
+                            break;
+                        }
+                        next["max_output_tokens"] = more.into();
+                        let part = node.says(&ids[at..], &next).await;
+                        if part.continuable != Some(true) {
+                            break;
+                        }
+                        assert!(part.replay.is_some(), "{case}: {part:?}");
+                        kept.join(&part);
+                        at += more;
+                        next = kept.going_on(&asked, 2000);
+                        let held = [&start[..], &ids[..at]].concat();
+                        let (sent, spans) = prepared(&model, &next);
+                        assert_eq!(sent, held, "{case}");
+                        // Where an engine is told which ids a model sampled, it is told
+                        // of these, and computes each position as it did.
+                        if matches!(model.codec(), Codec::Qwen4(_)) {
+                            let asked_for = start.len() as u32;
+                            assert_eq!(spans.len(), 1, "{case}");
+                            assert_eq!(spans[0], asked_for..held.len() as u32, "{case}");
+                            assert_eq!(
+                                MethodMap::new(64, 16, held.len() as u32, &spans),
+                                MethodMap::new(64, 16, asked_for, &[]),
+                                "{case}"
+                            );
+                        }
+                    }
+                    if at == 0 {
+                        continue;
+                    }
+                    went_on += 1;
+                    next["max_output_tokens"] = 2000.into();
+                    let rest = node.says(&ids[at..], &next).await;
+                    assert_eq!(rest.status, Status::Completed, "{case}");
+                    kept.join(&rest);
+                    for kind in ["reasoning", "message"] {
+                        assert_eq!(kept.text(kind), uncut.text(kind), "{case}");
+                    }
+                }
+            }
+        }
+        eprintln!("{}: {went_on} of {cuts} cuts went on", dev.id);
+        assert!(2 * went_on > cuts, "{}: {went_on} of {cuts}", dev.id);
+    }))
+    .await;
+}
+
+/// **Over the model's own executor a cut answer goes on as if it had not been cut**, under
+/// the request's seed: in the reasoning and in the text, its prompt and what it gave so
+/// far declared cached, which the node then holds.
+async fn a_cut_answer_ends_as_the_uncut_one(temperature: f64, keys: u8) {
+    const MAX: usize = 20;
+    // A declaration covers whole quanta: the second ends just inside the answer.
+    const QUANTUM: usize = eidola_common::engine_protocol::CACHED_PREFIX_QUANTUM as usize;
+    let mut key = keys;
+    for dev in continuing_models() {
+        let model = dev.loaded();
+        let node = dev.start(&[]).await;
+        let mut went_on = 0;
+        for effort in ["high", "none"] {
+            let mut asked = json!({
+                "model": dev.id,
+                "reasoning_effort": effort,
+                "temperature": temperature,
+                "seed": 7,
+                "max_output_tokens": MAX,
+            });
+            let mut text = "Tell me of the tides.".to_string();
+            loop {
+                asked["input"] = json!([message("user", &text)]);
+                if prompt(&model, &asked).len() + 4 == 2 * QUANTUM {
+                    break;
+                }
+                assert!(text.len() < 8 * QUANTUM, "a word is a token: {}", dev.id);
+                text.push_str(" a");
+            }
+            let mut whole = Kept::default();
+            let uncut = Answer::read(node.answer(&asked).await);
+            whole.join(&uncut);
+            for cut in [2, 9, 16] {
+                if cut >= uncut.usage.output_tokens as usize {
+                    continue;
+                }
+                let case = format!("{} {effort} {temperature} cut {cut}", dev.id);
+                key += 1;
+                asked["cache_key"] = common::api_suite::key(key).into();
+                asked["max_output_tokens"] = cut.into();
+                let first = Answer::read(node.answer(&asked).await);
+                if first.continuable != Some(true) {
+                    continue;
+                }
+                assert!(first.replay.is_some(), "{case}: {first:?}");
+                let mut kept = Kept::default();
+                kept.join(&first);
+                let mut next = kept.going_on(&asked, MAX - cut);
+                let held = first.usage.input_tokens + first.usage.output_tokens;
+                let declared = eidola_common::items::declared_prompt(
+                    held.into(),
+                    &[],
+                    common::api_suite::WINDOW,
+                )
+                .expect("a whole quantum");
+                let into_the_answer = declared.cached_tokens > first.usage.input_tokens;
+                assert_eq!(into_the_answer, cut > 4, "{case}");
+                declared.insert_into(&mut next);
+                let rest = Answer::read(node.answer(&next).await);
+                assert_eq!(rest.usage.input_tokens, held, "{case}");
+                assert!(rest.usage.cached_tokens >= declared.cached_tokens, "{case}");
+                kept.join(&rest);
+                for kind in ["reasoning", "message"] {
+                    assert_eq!(kept.text(kind), whole.text(kind), "{case}");
+                }
+                went_on += 1;
+            }
+        }
+        eprintln!("{} {temperature}: {went_on} cuts went on", dev.id);
+        assert!(went_on > 0, "{}", dev.id);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_greedy_answer_ends_as_the_uncut_one() {
+    a_cut_answer_ends_as_the_uncut_one(0.0, 10).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_seeded_answer_ends_as_the_uncut_one() {
+    a_cut_answer_ends_as_the_uncut_one(1.0, 100).await;
 }
 
 /// The request that continues `answer`, sent back as its text alone.

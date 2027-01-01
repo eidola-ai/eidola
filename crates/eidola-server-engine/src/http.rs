@@ -89,7 +89,7 @@ use crate::error::ApiError;
 use crate::items::{self, Answer, ValidRequest};
 use crate::model::LoadedModel;
 use crate::pipeline::{self, Decoder, Prepared};
-use crate::replay::{Check, Checked};
+use crate::replay::{Check, Checked, SentBack};
 use crate::worker::{Admission, EngineHandle, Output, Refused, RequestGuard};
 
 /// The request header carrying the weights hash the gateway expects.
@@ -916,6 +916,12 @@ impl ItemEvents {
         let whole = !step.stopped_by_sequence
             && (status == Status::Completed || step.resumes || !continues);
         let items = std::mem::take(&mut self.answer).into_items();
+        // One that can be continued is sent back to be.
+        let sent_back = if step.continuable == Some(true) {
+            SentBack::ToContinue
+        } else {
+            SentBack::Ended
+        };
         let draining = self.run.state.drain.draining();
         let check = self
             .checked
@@ -925,7 +931,7 @@ impl ItemEvents {
                 let state = self.run.state.clone();
                 let permit = self.run.guard.permit();
                 Check::start(state.checks.clone(), permit, move |cancelled| {
-                    checked.replay(&state.model, items, cancelled)
+                    checked.replay(&state.model, items, sent_back, cancelled)
                 })
             });
         self.ending = Some(Ending {

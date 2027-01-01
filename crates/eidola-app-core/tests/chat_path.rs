@@ -11784,19 +11784,27 @@ fn a_turn_on_another_backend_is_neither_laddered_nor_continued() {
 }
 
 // ---------------------------------------------------------------------------
-// A model whose prompt format cannot continue a message
+// A model whose prompt format asks for its whole output limit
 //
-// Only MiMo-V2.6's and DeepSeek-V4.1's formats continue a message
-// (`eidola_common::prompt_rules::PromptFormat::continues_messages`): every
-// other format's node refuses a continuation and never reports an answer
-// continuable. A turn on such a model asks for the whole declared limit at
-// once, fitted under one denomination by the ladder's own rule, and is never
-// continued by itself; a row naming MiMo's or DeepSeek's format, or none this
-// build knows, keeps the ladder for a turn that offers no tool.
+// A turn on a model whose format does not start below its limit
+// (`eidola_common::prompt_rules::PromptFormat::starts_below_output_limit`)
+// asks for the whole declared limit at once, fitted under one denomination by
+// the ladder's own rule. Qwen3.8's format also cannot continue a message
+// (`continues_messages`): its node refuses a continuation and never reports an
+// answer continuable, so the turn is never continued by itself. Qwen4's can,
+// and a turn that had to ask for less than the limit is. A row naming MiMo's or
+// DeepSeek's format, or none this build knows, keeps the ladder for a turn that
+// offers no tool.
 // ---------------------------------------------------------------------------
 
-const QWEN_MODELS: [&str; 2] = ["qwen3.8-27b", "qwen4-35b-a3b"];
+/// Served models asked for their whole limit: one whose answers no request
+/// continues, and one whose answers can be.
+const CANNOT_CONTINUE: &str = "qwen3.8-27b";
+const CAN_CONTINUE: &str = "qwen4-35b-a3b";
 const SHIPPED_OUTPUT_LIMIT: u64 = 65_536;
+/// A completion price, in millionths of a credit, at which
+/// [`SHIPPED_OUTPUT_LIMIT`] does not fit one denomination and half of it does.
+const DEAR_COMPLETION: u64 = 20_000_000;
 
 /// Serve the gateway's actual architecture, limits and complete pricing
 /// schedule under the harness model ID. Keep the mock's independent hold
@@ -11861,67 +11869,65 @@ fn base_rate_hold(config: &MockConfig, body: &serde_json::Value) -> u128 {
 
 /// **A model whose format cannot continue a message is asked for
 /// its whole declared limit, and an answer that reaches it is never
-/// continued**, on both shipped formats. The engine's
-/// own verdict is `continuable: false` ([`Cut::Dropped`]); an ending that
+/// continued**. The engine's own verdict is `continuable: false` ([`Cut::Dropped`]); an ending that
 /// says otherwise ([`ChatBehavior::LongAnswer`]) is not continued either,
 /// since its node would refuse the continuation. One request at 65,536, held
 /// at exactly the row's price for it, and one generation, truncated.
 #[test]
 fn a_format_that_cannot_continue_asks_for_its_whole_limit_and_is_never_continued() {
-    for tag in QWEN_MODELS {
-        for chat in [
-            ChatBehavior::ContinueAfterLength {
-                cut: Cut::Dropped,
-                again: false,
-            },
-            ChatBehavior::LongAnswer {
-                requests: 2,
-                fail_at: None,
-            },
-        ] {
-            run(move || {
-                let case = format!("{tag} {chat:?}");
-                let config = shipped_config(tag, chat);
-                let (mock, core, _dir) = setup(config.clone());
-                with_account(&core);
-                let (result, content, _) = ladder_turn(&core, "Tell me everything.");
-                let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
-                let answer = match chat {
-                    ChatBehavior::LongAnswer { .. } => long_answer(1),
-                    _ => STREAM_CONTENT.to_string(),
-                };
-                assert_eq!(result.content, answer, "{case}");
-                assert!(result.truncated, "{case}: the answer reached its ceiling");
-                assert!(!result.continuable, "{case}: no manual continuation");
-                assert_eq!(content, answer, "{case}");
+    let tag = CANNOT_CONTINUE;
+    for chat in [
+        ChatBehavior::ContinueAfterLength {
+            cut: Cut::Dropped,
+            again: false,
+        },
+        ChatBehavior::LongAnswer {
+            requests: 2,
+            fail_at: None,
+        },
+    ] {
+        run(move || {
+            let case = format!("{tag} {chat:?}");
+            let config = shipped_config(tag, chat);
+            let (mock, core, _dir) = setup(config.clone());
+            with_account(&core);
+            let (result, content, _) = ladder_turn(&core, "Tell me everything.");
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let answer = match chat {
+                ChatBehavior::LongAnswer { .. } => long_answer(1),
+                _ => STREAM_CONTENT.to_string(),
+            };
+            assert_eq!(result.content, answer, "{case}");
+            assert!(result.truncated, "{case}: the answer reached its ceiling");
+            assert!(!result.continuable, "{case}: no manual continuation");
+            assert_eq!(content, answer, "{case}");
 
-                let bodies = mock.chat_bodies();
-                assert_eq!(
-                    ceilings(&bodies),
-                    [SHIPPED_OUTPUT_LIMIT],
-                    "{case}: one request for the whole declared limit"
-                );
-                assert!(bodies[0].get("continue_final_message").is_none(), "{case}");
-                assert_eq!(
-                    mock.chat_charges(),
-                    vec![Some(base_rate_hold(&config, &bodies[0]))],
-                    "{case}: held at the row's price for the whole limit"
-                );
-                assert_eq!(mock.hold_mismatches(), 0, "{case}");
-                assert_eq!(
-                    mock.issued_amounts(),
-                    vec![DEFAULT_ALLOCATION_CREDITS],
-                    "{case}: one denomination pays it"
-                );
-                let written = inferences(&core, &result.space_id);
-                assert_eq!(written.len(), 1, "{case}: one generation");
-                assert!(written[0].truncated, "{case}");
-                assert!(!written[0].continuable, "{case}: no persisted offer");
-                assert_eq!(block_text(&written[0]), answer, "{case}");
-                assert_eq!(completion_rows(&core).len(), 1, "{case}");
-                assert!(spending_credentials(&core).is_empty(), "{case}");
-            });
-        }
+            let bodies = mock.chat_bodies();
+            assert_eq!(
+                ceilings(&bodies),
+                [SHIPPED_OUTPUT_LIMIT],
+                "{case}: one request for the whole declared limit"
+            );
+            assert!(bodies[0].get("continue_final_message").is_none(), "{case}");
+            assert_eq!(
+                mock.chat_charges(),
+                vec![Some(base_rate_hold(&config, &bodies[0]))],
+                "{case}: held at the row's price for the whole limit"
+            );
+            assert_eq!(mock.hold_mismatches(), 0, "{case}");
+            assert_eq!(
+                mock.issued_amounts(),
+                vec![DEFAULT_ALLOCATION_CREDITS],
+                "{case}: one denomination pays it"
+            );
+            let written = inferences(&core, &result.space_id);
+            assert_eq!(written.len(), 1, "{case}: one generation");
+            assert!(written[0].truncated, "{case}");
+            assert!(!written[0].continuable, "{case}: no persisted offer");
+            assert_eq!(block_text(&written[0]), answer, "{case}");
+            assert_eq!(completion_rows(&core).len(), 1, "{case}");
+            assert!(spending_credentials(&core).is_empty(), "{case}");
+        });
     }
 }
 
@@ -11935,7 +11941,7 @@ fn a_format_that_can_continue_or_is_unknown_keeps_the_ladder() {
             let (mock, core, _dir) = setup(MockConfig {
                 declared_architecture: architecture,
                 ..shipped_config(
-                    QWEN_MODELS[0],
+                    CANNOT_CONTINUE,
                     ChatBehavior::LongAnswer {
                         requests: 2,
                         fail_at: None,
@@ -11958,13 +11964,13 @@ fn a_format_that_can_continue_or_is_unknown_keeps_the_ladder() {
     }
 }
 
-/// **A turn that declares a cached prefix asks for the whole limit too**, on
-/// both shipped formats: a later turn of the lineage
+/// **A turn that declares a cached prefix asks for the whole limit too**,
+/// whether or not its format continues a message: a later turn of the lineage
 /// declares what the first left, and is held by the declaration at the
 /// row's cached and prompt rates and the whole limit, exactly.
 #[test]
-fn a_noncontinuable_turn_is_held_at_its_whole_limit_with_or_without_a_declared_prefix() {
-    for tag in QWEN_MODELS {
+fn a_turn_asked_for_its_whole_limit_is_held_at_it_with_or_without_a_declared_prefix() {
+    for tag in [CANNOT_CONTINUE, CAN_CONTINUE] {
         run(move || {
             let case = tag;
             let config = shipped_config(tag, ChatBehavior::OkEitherTransport);
@@ -11999,41 +12005,115 @@ fn a_noncontinuable_turn_is_held_at_its_whole_limit_with_or_without_a_declared_p
 
 /// At a hypothetical twenty credits per output token the full hold exceeds
 /// one denomination. The top rung that fits is 32,768. Even here, with
-/// output budget left and an inconsistent positive engine verdict, Qwen
-/// must stop with a single truncated generation.
+/// output budget left and an inconsistent positive engine verdict, a format
+/// that continues no message must stop with a single truncated generation.
 #[test]
 fn a_noncontinuable_limit_past_one_denomination_steps_down_instead_of_refusing() {
-    const DEAR_COMPLETION: u64 = 20_000_000;
-    for tag in QWEN_MODELS {
+    let tag = CANNOT_CONTINUE;
+    run(move || {
+        let case = tag;
+        let mut config = shipped_config(
+            tag,
+            ChatBehavior::LongAnswer {
+                requests: 2,
+                fail_at: None,
+            },
+        );
+        config.token_rates.as_mut().unwrap().1 = DEAR_COMPLETION;
+        let (mock, core, _dir) = setup(config.clone());
+        with_account(&core);
+        let (result, _, _) = ladder_turn(&core, "Tell me everything.");
+        let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(result.truncated && !result.continuable, "{case}");
+        assert_eq!(result.content, long_answer(1), "{case}");
+        let bodies = mock.chat_bodies();
+        assert_eq!(ceilings(&bodies), [32_768], "{case}");
+        let hold = base_rate_hold(&config, &bodies[0]);
+        assert_eq!(mock.chat_charges(), vec![Some(hold)], "{case}");
+        assert!(hold <= DEFAULT_ALLOCATION_CREDITS as u128, "{case}: {hold}");
+        let at_the_limit = hold - rate_term(32_768, DEAR_COMPLETION)
+            + rate_term(SHIPPED_OUTPUT_LIMIT, DEAR_COMPLETION);
+        assert!(
+            at_the_limit > DEFAULT_ALLOCATION_CREDITS as u128,
+            "{case}: the whole limit would pass one denomination: {at_the_limit}"
+        );
+        assert_eq!(mock.issued_amounts(), vec![DEFAULT_ALLOCATION_CREDITS]);
+        assert_eq!(mock.hold_mismatches(), 0, "{case}");
+    });
+}
+
+/// **A format that continues a message and is asked for its whole limit is
+/// continued only where it was asked for less**: cut at the limit, the answer
+/// ends there, as one request held at exactly the whole limit's price, and the
+/// reader may go on with it.
+#[test]
+fn a_format_that_can_continue_asks_for_its_whole_limit_and_stops_there() {
+    run(|| {
+        let config = shipped_config(
+            CAN_CONTINUE,
+            ChatBehavior::LongAnswer {
+                requests: 100,
+                fail_at: None,
+            },
+        );
+        let (mock, core, _dir) = setup(config.clone());
+        with_account(&core);
+        let (result, _, _) = ladder_turn(&core, "Never stop.");
+        let result = result.expect("the turn");
+        assert!(result.truncated && result.continuable);
+        assert_eq!(result.content, long_answer(1));
+        let bodies = mock.chat_bodies();
+        assert_eq!(ceilings(&bodies), [SHIPPED_OUTPUT_LIMIT]);
+        assert_eq!(
+            mock.chat_charges(),
+            vec![Some(base_rate_hold(&config, &bodies[0]))]
+        );
+        assert_eq!(mock.hold_mismatches(), 0);
+        let written = inferences(&core, &result.space_id);
+        assert_eq!(written.len(), 1);
+        assert!(written[0].truncated && written[0].continuable);
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// **Where the whole limit does not fit one denomination, an answer cut at the
+/// rung that does is continued** for what is left of the limit and no further,
+/// each request held at exactly its own price and the answer written once.
+#[test]
+fn a_format_that_can_continue_goes_on_from_a_stepped_down_limit() {
+    for requests in [2, 100] {
         run(move || {
-            let case = tag;
             let mut config = shipped_config(
-                tag,
+                CAN_CONTINUE,
                 ChatBehavior::LongAnswer {
-                    requests: 2,
+                    requests,
                     fail_at: None,
                 },
             );
             config.token_rates.as_mut().unwrap().1 = DEAR_COMPLETION;
             let (mock, core, _dir) = setup(config.clone());
             with_account(&core);
-            let (result, _, _) = ladder_turn(&core, "Tell me everything.");
-            let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
-            assert!(result.truncated && !result.continuable, "{case}");
-            assert_eq!(result.content, long_answer(1), "{case}");
+            let (result, content, _) = ladder_turn(&core, "Tell me everything.");
+            let result = result.expect("the turn");
+            assert_eq!(result.content, long_answer(2));
+            assert_eq!(content, long_answer(2), "one stream");
+            assert_eq!(result.truncated, requests > 2);
             let bodies = mock.chat_bodies();
-            assert_eq!(ceilings(&bodies), [32_768], "{case}");
-            let hold = base_rate_hold(&config, &bodies[0]);
-            assert_eq!(mock.chat_charges(), vec![Some(hold)], "{case}");
-            assert!(hold <= DEFAULT_ALLOCATION_CREDITS as u128, "{case}: {hold}");
-            let at_the_limit = hold - rate_term(32_768, DEAR_COMPLETION)
-                + rate_term(SHIPPED_OUTPUT_LIMIT, DEAR_COMPLETION);
-            assert!(
-                at_the_limit > DEFAULT_ALLOCATION_CREDITS as u128,
-                "{case}: the whole limit would pass one denomination: {at_the_limit}"
-            );
-            assert_eq!(mock.issued_amounts(), vec![DEFAULT_ALLOCATION_CREDITS]);
-            assert_eq!(mock.hold_mismatches(), 0, "{case}");
+            assert_eq!(ceilings(&bodies), [32_768, 32_768]);
+            assert_eq!(ceilings(&bodies).iter().sum::<u64>(), SHIPPED_OUTPUT_LIMIT);
+            assert!(bodies[0].get("continue_final_message").is_none());
+            assert_eq!(bodies[1]["continue_final_message"], true);
+            let held: Vec<Option<u128>> = bodies
+                .iter()
+                .map(|body| Some(base_rate_hold(&config, body)))
+                .collect();
+            assert_eq!(mock.chat_charges(), held);
+            for hold in held.into_iter().flatten() {
+                assert!(hold <= DEFAULT_ALLOCATION_CREDITS as u128, "{hold}");
+            }
+            assert_eq!(mock.hold_mismatches(), 0);
+            assert_eq!(inferences(&core, &result.space_id).len(), 1);
+            assert!(spending_credentials(&core).is_empty());
         });
     }
 }

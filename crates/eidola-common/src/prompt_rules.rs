@@ -54,7 +54,7 @@ pub enum PromptFormat {
     Qwen38,
     /// Qwen3.5's chat template.
     Qwen35,
-    /// Qwen4's prompt encoder.
+    /// Qwen4's prompt encoder, which continues a message.
     Qwen4,
 }
 
@@ -69,13 +69,16 @@ impl PromptFormat {
     ];
 
     /// Whether a request may continue a final message in this format
-    /// (`continue_final_message`): MiMo-V2.6's template and DeepSeek-V4.1's
-    /// encoder render one exactly as the model wrote it; the Qwen formats trim
-    /// it. [`check`] refuses a continuation in every other format, and a
-    /// client reads the same capability to decide whether an answer cut at
-    /// its ceiling could be continued at all.
+    /// (`continue_final_message`): MiMo-V2.6's template and DeepSeek-V4.1's and
+    /// Qwen4's encoders render one exactly as the model wrote it; the templates
+    /// of Qwen3.8 and Qwen3.5 trim it. [`check`] refuses a continuation in every
+    /// other format, and a client reads the same capability to decide whether
+    /// an answer cut at its ceiling could be continued at all.
     pub const fn continues_messages(self) -> bool {
-        matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
+        matches!(
+            self,
+            PromptFormat::MimoV26 | PromptFormat::DeepSeekV41 | PromptFormat::Qwen4
+        )
     }
 
     /// Whether a client's first request for an answer asks for less than the
@@ -973,8 +976,9 @@ fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> 
 /// picks the generation header the continued message follows (`<think>` or
 /// `</think>`) and the effort written at the prompt's start, so a continuation
 /// repeats the prompt it extends only under the setting the answer began
-/// with. On either, a setting is accepted only where it agrees with the field
-/// continued.
+/// with. So it does on Qwen4, whose setting is written in the first system turn
+/// and picks the header too. On each, a setting is accepted only where it
+/// agrees with the field continued.
 pub fn thinking(format: PromptFormat, thinking: Thinking) -> Result<Option<Thinks>, Refusal> {
     let Some(effort) = thinking.reasoning_effort else {
         return Ok(None);
@@ -1102,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn only_mimo_and_deepseek_continue() {
+    fn the_formats_that_continue_a_message() {
         for format in PromptFormat::ALL {
             let continued = verdict_with(
                 format,
@@ -1112,7 +1116,7 @@ mod tests {
             );
             assert_eq!(
                 continued.is_ok(),
-                matches!(format, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41),
+                !matches!(format, PromptFormat::Qwen38 | PromptFormat::Qwen35),
                 "{format:?}"
             );
             assert_eq!(format.continues_messages(), continued.is_ok(), "{format:?}");

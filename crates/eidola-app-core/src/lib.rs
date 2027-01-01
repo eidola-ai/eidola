@@ -18983,9 +18983,10 @@ impl TurnPrep {
         // A continuation carries the setting its answer began under: MiMo's
         // template renders none on a continuation (its prompt ends inside the
         // final message), while DeepSeek's encoder still picks the generation
-        // header by it. Either node refuses one that turns reasoning off while
-        // the reasoning is what is continued. An answer begun with reasoning
-        // off should have none to continue; where a server gave some anyway,
+        // header by it, and Qwen4's also writes it in the system turn. Each
+        // node refuses one that turns reasoning off while the reasoning is
+        // what is continued. An answer begun with reasoning off should have
+        // none to continue; where a server gave some anyway,
         // its continuation is sent without a setting.
         let continues_reasoning = self.context.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
@@ -28528,12 +28529,16 @@ mod tests {
             );
         }
 
-        // Continuation: accepted on MiMo-V2.6 and DeepSeek-V4.1, refused on
-        // the Qwen formats; turning off reasoning while continuing reasoning is
-        // refused on both that accept one.
+        // Continuation: accepted on MiMo-V2.6, DeepSeek-V4.1 and Qwen4, refused
+        // on Qwen3.8 and Qwen3.5; turning off reasoning while continuing
+        // reasoning is refused on each that accepts one.
         let begun = json!({"type": "reasoning", "content": "thought", "status": "incomplete"});
         let continued = build(json!([says("user", "hi"), begun]), Value::Null);
-        for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
+        for format in [
+            PromptFormat::MimoV26,
+            PromptFormat::DeepSeekV41,
+            PromptFormat::Qwen4,
+        ] {
             assert!(
                 preflight_eidola_prompt(format, &continued).is_ok(),
                 "{format:?}"
@@ -28547,11 +28552,7 @@ mod tests {
                 "{format:?}: {err}"
             );
         }
-        for format in [
-            PromptFormat::Qwen35,
-            PromptFormat::Qwen38,
-            PromptFormat::Qwen4,
-        ] {
+        for format in [PromptFormat::Qwen35, PromptFormat::Qwen38] {
             let err =
                 preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
             assert!(err.to_string().contains("status"), "{format:?}: {err}");

@@ -17,7 +17,7 @@ use eidola_engine_chat::replay::Codec as _;
 use eidola_server_engine::items::{self, Answer};
 use eidola_server_engine::model::{Codec, LoadedModel};
 use eidola_server_engine::pipeline::{self, Decoder};
-use eidola_server_engine::replay::Checked;
+use eidola_server_engine::replay::{Checked, SentBack};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
@@ -65,6 +65,8 @@ struct Checkable {
     prompt: Vec<u32>,
     items: Vec<Item>,
     checked: Checked,
+    /// As the node checks it: to be continued where it says it can be.
+    sent_back: SentBack,
 }
 
 fn read(model: &Arc<LoadedModel>, asked: &Value, sampled: &[u32]) -> Option<Checkable> {
@@ -74,6 +76,7 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, sampled: &[u32]) -> Option<Chec
     let mut checked = Checked::new(model, answer, &prompt).unwrap();
     checked.sampled(sampled);
     let (mut answer, mut events) = (Answer::default(), Vec::new());
+    let mut sent_back = SentBack::Ended;
     for (at, id) in sampled.iter().enumerate() {
         let ends = (at + 1 == sampled.len()).then(|| {
             if eos(model).contains(id) {
@@ -87,12 +90,16 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, sampled: &[u32]) -> Option<Chec
         if at + 1 < sampled.len() && step.finish.is_some() {
             return None;
         }
+        if step.continuable == Some(true) {
+            sent_back = SentBack::ToContinue;
+        }
     }
     answer.finish(&mut events);
     Some(Checkable {
         prompt,
         items: answer.into_items(),
         checked,
+        sent_back,
     })
 }
 
@@ -131,6 +138,16 @@ fn next(asked: &Value, items: &[Item], replay: Option<&Replay>) -> Value {
         input.push(json!({"type": "message", "role": "user", "content": "Go on."}));
     }
     input.extend(calls);
+    next
+}
+
+/// `asked` with `items` as the answer it goes on with, their lengths where `replay` has
+/// them.
+fn continuing(asked: &Value, items: &[Item], replay: Option<&Replay>) -> Value {
+    let mut next = next(asked, items, replay);
+    let input = next["input"].as_array_mut().unwrap();
+    input.pop();
+    input.last_mut().unwrap()["status"] = "incomplete".into();
     next
 }
 
@@ -255,6 +272,7 @@ fn apply(model: &LoadedModel, ids: &mut Vec<u32>, edit: &Edit) -> ControlFlow<()
 /// What came of an answer sent back with its `replay`.
 #[derive(Default)]
 struct Held {
+    continued: bool,
     with_lengths: bool,
     /// The next prompt's text begins with the answer's, so its ids had to.
     kept: bool,
@@ -262,7 +280,8 @@ struct Held {
 
 /// **A `replay` that is given reproduces the sampled ids**: whatever was sampled, the
 /// items sent back with it, in the next turn of their conversation, are a prompt that
-/// begins with the one before and then those ids, wherever they are its text at all.
+/// begins with the one before and then those ids, wherever they are its text at all. One
+/// cut off where it can be continued is the whole of the prompt that continues it.
 #[test]
 fn a_given_replay_is_the_sampled_ids() {
     for dev in MODELS {
@@ -291,10 +310,14 @@ fn a_given_replay_is_the_sampled_ids() {
                 prompt,
                 items,
                 checked,
+                sent_back,
             } = answer;
-            let Some(replay) = checked.replay(&model, items.clone(), &|| false) else {
+            let replay = checked.replay(&model, items.clone(), sent_back, &|| false);
+            let Some(replay) = replay else {
+                prop_assert_eq!(sent_back, SentBack::Ended, "one that continues replays");
                 return Ok(Held::default());
             };
+            let continued = sent_back == SentBack::ToContinue;
             let with_lengths = replay.tokens.iter().any(Option::is_some);
             let held = [prompt, sampled].concat();
             let text = |ids: &[u32]| -> Vec<u8> {
@@ -302,16 +325,25 @@ fn a_given_replay_is_the_sampled_ids() {
                     .flat_map(|id| bytes_of(&model, *id).unwrap().0)
                     .collect()
             };
-            let (canonically, _) = prepare(&model, &next(&asked, &items, None)).unwrap();
-            let (sent_back, _) = prepare(&model, &next(&asked, &items, Some(&replay))).unwrap();
+            let following = if continued { continuing } else { next };
+            let (canonically, _) = prepare(&model, &following(&asked, &items, None)).unwrap();
+            let (sent_back, _) =
+                prepare(&model, &following(&asked, &items, Some(&replay))).unwrap();
             let (canonically, sent_back) = (canonically.request.prompt, sent_back.request.prompt);
             // The lengths change no text.
             prop_assert_eq!(text(&canonically), text(&sent_back));
+            if continued {
+                prop_assert_eq!(&sent_back, &held);
+            }
             let kept = text(&canonically).starts_with(&text(&held));
             if kept {
                 prop_assert!(sent_back.starts_with(&held));
             }
-            Ok(Held { with_lengths, kept })
+            Ok(Held {
+                continued,
+                with_lengths,
+                kept,
+            })
         };
         // The answer as it is, then each of its tokens in turn as its bytes.
         assert!(check(&[]).unwrap().kept, "{}", dev.id);
@@ -322,8 +354,19 @@ fn a_given_replay_is_the_sampled_ids() {
             with_lengths += usize::from(held.with_lengths && held.kept);
             kept += usize::from(held.kept);
         }
+        // Cut after each of its tokens.
+        let cuts = (0..canonical.len())
+            .map(|at| (at << 16).div_ceil(canonical.len() - 1).min(0xffff) as u16)
+            .filter(|at| {
+                check(&[Edit::Bytes(*at / 2), Edit::Cut(*at)])
+                    .unwrap()
+                    .continued
+            })
+            .count();
+        let continues = model.codec().format().continues_messages();
+        assert_eq!(cuts > 10, continues, "{}: {cuts} cuts continue", dev.id);
         eprintln!(
-            "{}: {with_lengths} with lengths, {kept} kept, of {}",
+            "{}: {cuts} cuts continue, {with_lengths} with lengths, {kept} kept, of {}",
             dev.id,
             canonical.len()
         );
@@ -375,7 +418,10 @@ fn the_cost_of_a_check() {
                     .map(|_| {
                         let answer = read(&model, &asked, &sampled).unwrap();
                         let start = Instant::now();
-                        let replay = answer.checked.replay(&model, answer.items, &|| false);
+                        let replay =
+                            answer
+                                .checked
+                                .replay(&model, answer.items, answer.sent_back, &|| false);
                         (start.elapsed(), replay.expect("the answer replays"))
                     })
                     .collect();

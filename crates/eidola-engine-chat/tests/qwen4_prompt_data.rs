@@ -34,6 +34,7 @@ fn corpus_specials_are_scaffolding() {
                 .as_str()
                 .map(|e| ReasoningEffort::level(e).unwrap()),
             preserve_thinking: case["preserve_thinking"].as_bool(),
+            continue_final_message: None,
         };
         let prompt = qwen4::encode(&input.unwrap(), &options).unwrap();
         for segment in prompt.segments() {
