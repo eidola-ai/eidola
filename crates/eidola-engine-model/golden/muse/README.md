@@ -32,9 +32,11 @@ Output is deterministic down to the file bytes. After regenerating, run `cargo t
 
 ## Real weights (local, not CI)
 
-Fetch both repositories at the recorded revisions into a directory each. Every file is checked against `upstream-sha256.json` before anything reads it, by the scripts and by the Rust tests.
+`fetch_checkpoint.py` fetches a repository at its recorded revision. Every file is checked against `upstream-sha256.json` before anything reads it, by the scripts and by the Rust tests.
 
 ```sh
+uv run --frozen python fetch_checkpoint.py --dir <checkpoint>
+uv run --frozen python fetch_checkpoint.py --dir <drafter> --repository drafter
 uv run --frozen python health_check.py --dir <checkpoint> --out <golden>
 uv run --frozen python real_golden.py --dir <checkpoint> --drafter <drafter> --out <golden> --layers 4
 uv run --frozen python real_golden.py --dir <checkpoint> --drafter <drafter> --out <golden>
