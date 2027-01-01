@@ -56,7 +56,9 @@ fn kept(
         let taps: Vec<Matrix> = streams.iter().map(|s| s.select_rows(&rows)).collect();
         d.extend_context(&mut context, &taps).unwrap();
         from = p;
-        let block = d.draft(m, &context, tokens[p], width).unwrap();
+        let block = d
+            .draft(m, &context, tokens[p], width, m.config().vocab_size as u32)
+            .unwrap();
         let want = &tokens[p + 1..];
         sum += block
             .drafts

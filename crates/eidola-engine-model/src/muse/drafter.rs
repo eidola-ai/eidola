@@ -22,7 +22,8 @@
 //!
 //! **Candidates and selector.** Row `i ≥ 1` proposes the token at its own
 //! position: the `top_k` best of the target's head over the normed row (no
-//! multiplier, no soft cap), ties to the lower id. A path through them starts
+//! multiplier, no soft cap) among the ids a caller may emit, ties to the lower
+//! id. A path through them starts
 //! at the anchor and takes, at each step, the candidate with the best
 //! `logit + Σ bf16(predecessor · z) · successor`, `z` the row's projection.
 //!
@@ -43,6 +44,7 @@ use crate::rounding::bf16_round;
 use crate::tensor::{Matrix, dot};
 
 /// One block's proposals.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DraftBlock {
     /// After the final norm, each mask row.
     pub normed: Matrix,
@@ -61,6 +63,12 @@ pub struct MuseDrafter {
     pub weights: DrafterWeights,
     inv_freq: Vec<f32>,
 }
+
+/// The context's keys and values by drafter layer and position, one row of
+/// every KV head each.
+pub trait Context<'a>: Fn(usize, usize) -> (&'a [f32], &'a [f32]) + Sync {}
+
+impl<'a, F: Fn(usize, usize) -> (&'a [f32], &'a [f32]) + Sync> Context<'a> for F {}
 
 /// One side of a convolution over a block's rows: `coefficients` holds
 /// `[rows, 2 sides · taps · groups]`. Terms add in tap order in f32, rounded
@@ -105,11 +113,12 @@ impl MuseDrafter {
         vec![KvCache::default(); self.weights.layers.len()]
     }
 
-    /// Norms each head of every row and rotates it at `start + row`.
-    fn norm_and_rotate(&self, mut x: Matrix, norm: &[f32], start: usize) -> Matrix {
+    /// Norms each head of every row and rotates row `r` at `positions[r]`.
+    fn norm_and_rotate(&self, mut x: Matrix, norm: &[f32], positions: &[usize]) -> Matrix {
+        assert_eq!(x.rows, positions.len(), "a position per row");
         let eps = self.config().rms_norm_eps;
-        for r in 0..x.rows {
-            let (cos, sin) = rope_cos_sin(&self.inv_freq, start + r);
+        for (r, &at) in positions.iter().enumerate() {
+            let (cos, sin) = rope_cos_sin(&self.inv_freq, at);
             for h in x.row_mut(r).chunks_exact_mut(norm.len()) {
                 rms_norm(h, Some(norm), eps);
                 apply_rope(h, &cos, &sin);
@@ -118,19 +127,21 @@ impl MuseDrafter {
         x
     }
 
-    /// Extend `context` by the positions whose target streams are `streams`,
-    /// one matrix per `target_layers` entry, in that order.
-    pub fn extend_context(&self, context: &mut [KvCache], streams: &[Matrix]) -> Result<()> {
+    /// Each drafter layer's keys and values for rows of the target, row `r` at
+    /// `positions[r]`, from `streams`: its residual streams there, one matrix
+    /// per `target_layers` entry, in that order.
+    pub fn context_rows(
+        &self,
+        streams: &[Matrix],
+        positions: &[usize],
+    ) -> Result<Vec<(Matrix, Matrix)>> {
         let c = self.config();
         let h = c.hidden_size;
-        let rows = streams.first().map_or(0, |s| s.rows);
-        if context.len() != c.layers
-            || streams.len() != c.target_layers.len()
+        let rows = positions.len();
+        if streams.len() != c.target_layers.len()
             || streams.iter().any(|s| (s.rows, s.cols) != (rows, h))
         {
-            return Err(Error::Input(
-                "drafter context or target streams of the wrong shape".into(),
-            ));
+            return Err(Error::Input("target streams of the wrong shape".into()));
         }
         let mut taps = Matrix::zeros(rows, h * streams.len());
         for r in 0..rows {
@@ -140,26 +151,53 @@ impl MuseDrafter {
         }
         let w = &self.weights;
         let x = rms_norm_rows(w.fc.apply(&taps), Some(&w.hidden_norm), c.rms_norm_eps);
-        for (l, cache) in w.layers.iter().zip(context) {
-            let start = cache.len(c.attention.kv_width());
-            let k = self.norm_and_rotate(l.k_proj.apply(&x), &l.k_norm, start);
+        let kv = |l: &DrafterLayerWeights| {
+            let k = self.norm_and_rotate(l.k_proj.apply(&x), &l.k_norm, positions);
+            (k, l.v_proj.apply(&x))
+        };
+        Ok(w.layers.iter().map(kv).collect())
+    }
+
+    /// Extend `context` by the positions whose target streams are `streams`.
+    pub fn extend_context(&self, context: &mut [KvCache], streams: &[Matrix]) -> Result<()> {
+        let c = self.config();
+        if context.len() != c.layers {
+            return Err(Error::Input("drafter context for another model".into()));
+        }
+        let start = context[0].len(c.attention.kv_width());
+        let rows = streams.first().map_or(0, |s| s.rows);
+        let positions: Vec<usize> = (start..start + rows).collect();
+        for (cache, (k, v)) in context
+            .iter_mut()
+            .zip(self.context_rows(streams, &positions)?)
+        {
             cache.keys.extend_from_slice(&k.data);
-            cache.values.extend_from_slice(&l.v_proj.apply(&x).data);
+            cache.values.extend_from_slice(&v.data);
         }
         Ok(())
     }
 
-    fn attention(&self, w: &DrafterLayerWeights, context: &KvCache, x: &Matrix) -> Matrix {
+    /// Layer `layer`'s attention over the block's rows `x` at `start..`.
+    fn attention<'a>(
+        &self,
+        layer: usize,
+        start: usize,
+        context: &impl Context<'a>,
+        x: &Matrix,
+    ) -> Matrix {
         let a = &self.config().attention;
+        let w = &self.weights.layers[layer];
         let (d, nq, width) = (a.head_dim, a.num_q_heads, a.kv_width());
-        let start = context.len(width);
-        let q = self.norm_and_rotate(w.q_proj.apply(x), &w.q_norm, start);
+        let positions: Vec<usize> = (start..start + x.rows).collect();
+        let q = self.norm_and_rotate(w.q_proj.apply(x), &w.q_norm, &positions);
         let own = KvCache {
             keys: self
-                .norm_and_rotate(w.k_proj.apply(x), &w.k_norm, start)
+                .norm_and_rotate(w.k_proj.apply(x), &w.k_norm, &positions)
                 .data,
             values: w.v_proj.apply(x).data,
         };
+        let seen = (start + 1).saturating_sub(a.window);
+        let before: Vec<_> = (seen..start).map(|pos| context(layer, pos)).collect();
         let mut y = Matrix::zeros(x.rows, nq * d);
         y.data.par_chunks_mut(d).enumerate().for_each(|(i, out)| {
             let (r, h) = (i / nq, i % nq);
@@ -167,7 +205,11 @@ impl MuseDrafter {
             // The context in the window, then every row of the block: a block
             // is never longer than the window.
             let first = (start + r + 1).saturating_sub(a.window).min(start);
-            let (mut keys, mut values) = context.head(width, g, d, first..start);
+            let of = g * d..(g + 1) * d;
+            let (mut keys, mut values): (Vec<&[f32]>, Vec<&[f32]>) = (before[first - seen..]
+                .iter())
+            .map(|(k, v)| (&k[of.clone()], &v[of.clone()]))
+            .unzip();
             let (k, v) = own.head(width, g, d, 0..x.rows);
             keys.extend(k);
             values.extend(v);
@@ -184,14 +226,38 @@ impl MuseDrafter {
         convolve(&f(&convolve(x, w, &c, 0, taps)), w, &c, 1, taps)
     }
 
-    /// Propose `drafts` tokens after `anchor`, the token at the position after
-    /// `context`.
+    /// Propose `drafts` tokens below id `emittable` after `anchor`, the token
+    /// at the position after `context`.
     pub fn draft(
         &self,
         target: &MuseModel,
         context: &[KvCache],
         anchor: u32,
         drafts: usize,
+        emittable: u32,
+    ) -> Result<DraftBlock> {
+        let width = self.config().attention.kv_width();
+        if context.len() != self.config().layers {
+            return Err(Error::Input("drafter context for another model".into()));
+        }
+        let rows = |layer: usize, pos: usize| {
+            let (at, c) = (pos * width..(pos + 1) * width, &context[layer]);
+            (&c.keys[at.clone()], &c.values[at])
+        };
+        let start = context[0].len(width);
+        self.draft_at(target, start, &rows, anchor, drafts, emittable)
+    }
+
+    /// [`MuseDrafter::draft`] for an anchor at position `start`, its context
+    /// read through `context` at the positions before it in the window.
+    pub fn draft_at<'a>(
+        &self,
+        target: &MuseModel,
+        start: usize,
+        context: &impl Context<'a>,
+        anchor: u32,
+        drafts: usize,
+        emittable: u32,
     ) -> Result<DraftBlock> {
         let (c, w) = (self.config(), &self.weights);
         if drafts == 0 || drafts >= c.block_size {
@@ -200,16 +266,21 @@ impl MuseDrafter {
                 c.block_size
             )));
         }
-        if context.len() != c.layers {
-            return Err(Error::Input("drafter context for another model".into()));
+        if (emittable as usize) < c.top_k || emittable as usize > c.vocab_size {
+            return Err(Error::Input(format!(
+                "{} candidates among {emittable} ids",
+                c.top_k
+            )));
         }
         let mut ids = vec![c.mask_token_id; drafts + 1];
         ids[0] = anchor;
         let mut h = target.embed(&ids)?;
         let eps = c.rms_norm_eps;
-        for (l, context) in w.layers.iter().zip(context) {
+        for (i, l) in w.layers.iter().enumerate() {
             let x = rms_norm_rows(h.clone(), Some(&l.input_norm), eps);
-            let y = self.around(&l.attention_conv, &x, |x| self.attention(l, context, x));
+            let y = self.around(&l.attention_conv, &x, |x| {
+                self.attention(i, start, context, x)
+            });
             residual_add(&mut h, &y);
             let x = rms_norm_rows(h.clone(), Some(&l.post_attention_norm), eps);
             let y = self.around(&l.mlp_conv, &x, |x| mlp(&l.mlp, x));
@@ -221,7 +292,7 @@ impl MuseDrafter {
         let mut logits = Matrix::zeros(drafts, c.top_k);
         let mut candidates = Vec::with_capacity(drafts);
         for r in 0..drafts {
-            let best = top_k(all.row(r), c.top_k);
+            let best = top_k(&all.row(r)[..emittable as usize], c.top_k);
             for (o, &t) in logits.row_mut(r).iter_mut().zip(&best) {
                 *o = all.row(r)[t as usize];
             }
