@@ -13,7 +13,7 @@
 //!
 //! [`WholeAnswer::for_backend`] is the one choice, keyed on the backend kind:
 //! it says whether the request streams ([`WholeAnswer::streams`]) and how the
-//! answer is read ([`WholeAnswer::read`]).
+//! answer is read ([`WholeAnswer::read_by`]).
 //!
 //! The stream is read by [`read_events`], the reader a turn's streaming round
 //! reads with, under the envelope's ceiling (padding uncounted), and what is
