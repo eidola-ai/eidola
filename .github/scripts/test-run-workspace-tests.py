@@ -221,6 +221,26 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(lines[i - 1].startswith(f"::group::{name} / "), lines[i - 1:i + 2])
             self.assertEqual(lines[i + 1], "::endgroup::")
 
+    def test_a_hung_executable_is_killed_and_its_output_kept(self):
+        plan = self.plan(["unrelated.json"])
+        real = subprocess.run
+
+        def run(command, **kwargs):
+            if command[0] == "cargo":
+                return subprocess.CompletedProcess(command, 0)
+            if "common-test" not in command[0]:
+                return subprocess.CompletedProcess(command, 0)
+            return real([sys.executable, "-c",
+                         "import time; print('test stuck ...', flush=True); time.sleep(60)"], **kwargs)
+
+        out, start = io.StringIO(), time.monotonic()
+        with contextlib.redirect_stdout(out), patch.object(runner, "SUITE_LIMIT", 3), \
+                patch.object(runner.subprocess, "run", side_effect=run):
+            self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan), 1)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertIn("test stuck ...", out.getvalue())
+        self.assertIn("common / common was killed after 3 seconds", out.getvalue())
+
     def test_no_executables_fails(self):
         with self.assertRaisesRegex(ValueError, "no test executables"):
             runner.execute(self.metadata(), [], {})
