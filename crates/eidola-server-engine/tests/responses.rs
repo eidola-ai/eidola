@@ -678,8 +678,12 @@ fn as_chat(asked: &Value) -> Value {
         "temperature": 0.0,
         "reasoning_effort": asked["reasoning_effort"],
     });
-    let mut function = asked["tools"][0].clone();
-    function.as_object_mut().unwrap().remove("type");
+    // In the order asked: another is another prompt, and may be longer.
+    let members = asked["tools"][0].as_object().unwrap().iter();
+    let function: serde_json::Map<String, Value> = members
+        .filter(|(name, _)| *name != "type")
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     chat["tools"] = json!([{"type": "function", "function": function}]);
     for (name, chat_name) in [
         ("max_output_tokens", "max_completion_tokens"),
@@ -704,6 +708,17 @@ fn as_chat(asked: &Value) -> Value {
         chat["add_generation_prompt"] = false.into();
     }
     chat
+}
+
+/// The length of the prompt the chat route is asked `chat` with.
+fn chat_prompt_len(model: &LoadedModel, chat: &Value) -> usize {
+    let mut chat = chat.clone();
+    chat["stream"] = true.into();
+    chat["stream_options"] = json!({"include_usage": true});
+    let request =
+        eidola_server_engine::api::parse_request(chat.to_string().as_bytes(), &body_model(&chat));
+    let prepared = pipeline::prepare(model, &SaltDeriver::new(), 1 << 20, 1, request.unwrap());
+    prepared.unwrap().request.prompt.len()
 }
 
 /// The request that continues `answer`, sent back as its text alone.
@@ -748,6 +763,9 @@ impl Node {
     /// and where it is said to continue, sent back it is the text and the added tokens
     /// the model generated.
     async fn agrees(&self, model: &LoadedModel, ids: &[u32], asked: &Value) -> Answer {
+        // Prompts of one length leave one room: what either answer runs out of.
+        let room = prompt(model, asked).len();
+        assert_eq!(chat_prompt_len(model, &as_chat(asked)), room, "{asked}");
         let answer = self.says(ids, asked).await;
         let chat = self.chat_continuable(ids, asked).await;
         assert_eq!(answer.continuable, chat, "{asked}: {answer:?}");
