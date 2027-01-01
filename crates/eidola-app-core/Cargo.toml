@@ -153,6 +153,8 @@ eidola-server-gateway = { path = "../eidola-server-gateway", features = ["test-s
 # process, on its synthetic dev model, behind an attestation shim. Test-only,
 # as the gateway above: app-core's production graph must not include it.
 eidola-server-engine = { path = "../eidola-server-engine" }
+# The type of the salts the node prepares a prompt under.
+eidola-engine = { path = "../eidola-engine", default-features = false }
 # The dev model's derivation (`eidola-server-engine/tests/common/fixture.rs`,
 # included by path) reads the committed fixtures compressed.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

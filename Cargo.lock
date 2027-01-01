@@ -2984,6 +2984,7 @@ dependencies = [
  "eidola-apple",
  "eidola-attestation",
  "eidola-common",
+ "eidola-engine",
  "eidola-server-engine",
  "eidola-server-gateway",
  "eidola-tls",
