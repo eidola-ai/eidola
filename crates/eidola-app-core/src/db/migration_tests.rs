@@ -1176,9 +1176,11 @@ async fn with_conversations(conn: &Connection, migrations: usize) -> i64 {
 }
 
 /// **Every conversation comes through to items**, from the oldest schema and
-/// from the one before: no row or value differs.
+/// from the one before: no row or value differs, and each turn reads back as
+/// the items it was, a cut-off one as what its continuation goes on from.
 #[tokio::test]
 async fn conversations_are_carried_into_items() {
+    use crate::turn_items::{chat_messages, said, values};
     for migrated in [0, MIGRATIONS.len() - 1] {
         let (_db, conn) = memory().await;
         let version = with_conversations(&conn, migrated).await;
@@ -1195,6 +1197,41 @@ async fn conversations_are_carried_into_items() {
         )
         .await;
         assert_eq!(given[0][0], "0", "nothing is said that was not known");
+
+        let call = values(&action_items(&conn, "t-call").await.unwrap());
+        assert_eq!(
+            call,
+            [
+                serde_json::json!({"type": "reasoning", "content": "Two sources,\n  then compare."}),
+                serde_json::json!({"type": "message", "role": "assistant", "content": "Looking it up — twice."}),
+                serde_json::json!({"type": "function_call", "call_id": "c1", "name": "search", "arguments": "{\"q\": \"tide\" }"}),
+                serde_json::json!({"type": "function_call", "call_id": "c2", "name": "search", "arguments": ""}),
+            ]
+        );
+        let cut = continuation_source(&conn, "t-cut").await.unwrap().unwrap();
+        assert!(cut.truncated && cut.resumable);
+        let said: Vec<_> = cut.items.iter().filter_map(said).collect();
+        assert_eq!(said, ["The moon.", "The moon pulls "]);
+        let thinking = continuation_source(&conn, "t-thinking").await.unwrap();
+        assert_eq!(thinking.unwrap().items.len(), 1);
+
+        // The tool round is replayed as the version before replayed it.
+        let blocks = assembly_trace_blocks(&conn, "t-answer").await.unwrap();
+        let (trace, ids) = crate::trace_items(&blocks, &mut Default::default());
+        assert_eq!(ids, ["t-call", "t-result"]);
+        let call = |id: &str, arguments: &str| {
+            serde_json::json!({"id": id, "type": "function",
+                "function": {"name": "search", "arguments": arguments}})
+        };
+        assert_eq!(
+            chat_messages(&trace, &Default::default()),
+            [
+                serde_json::json!({"role": "assistant", "content": "Looking it up — twice.",
+                    "tool_calls": [call("c1", "{\"q\": \"tide\" }"), call("c2", "{}")]}),
+                serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "High at noon."}),
+                serde_json::json!({"role": "tool", "tool_call_id": "c2", "content": "error: no query"}),
+            ]
+        );
     }
 }
 

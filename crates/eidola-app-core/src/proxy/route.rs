@@ -2602,12 +2602,14 @@ fn note_proxy_answer(
         identity,
         ResumePoint {
             prompt_digest: crate::prefix_cache::prompt_digest(
+                crate::turn_items::Wire::Chat,
                 crate::prefix_cache::PromptSettings::of(body),
                 cache_tools,
                 messages,
             ),
             message_count: messages.len() as i64,
             prompt_tokens,
+            answer: None,
         },
     );
 }
@@ -3313,6 +3315,7 @@ mod tests {
                 base_url: base_url.to_string(),
                 wire_model: "m".into(),
                 sha256: None,
+                wire: crate::turn_items::Wire::Chat,
                 upstream: Upstream::OpenAi { api_key: None },
             },
             client: client_pool::TurnClient::plain(0, client.into()),

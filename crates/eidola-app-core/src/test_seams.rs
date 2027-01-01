@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Inner;
+use crate::turn_items::Wire;
 
 /// A gap between two steps that something else can land in, and that a test
 /// cannot reach by racing: it holds the core there, commits what the gap is
@@ -151,6 +152,9 @@ pub(crate) struct TestSeams {
     /// unreachable from any test, and only the override half could be
     /// exercised.
     pub(crate) trust_declared_capabilities: AtomicBool,
+    /// Ask Eidola's routes for items whatever this build's engines must serve
+    /// (`AppCore::test_ask_for_items`).
+    pub(crate) items_wire: AtomicBool,
     /// Where a provider's list is fetched from instead
     /// of the provider (`AppCore::test_set_socks_list_url`).
     pub(crate) socks_list_url: Mutex<Option<String>>,
@@ -182,6 +186,7 @@ impl Default for TestSeams {
             fail_cache_key_cleanup: Default::default(),
             fail_account_writes: Default::default(),
             trust_declared_capabilities: Default::default(),
+            items_wire: Default::default(),
             socks_list_url: Default::default(),
             issuer_calendar: Mutex::new(eidola_common::issuer_calendar::ISSUER_CALENDAR),
         }
@@ -197,10 +202,33 @@ impl Inner {
 
     #[cfg(not(feature = "test-support"))]
     pub(crate) async fn pause(&self, _window: Window) {}
+
+    /// The API this core asks Eidola's routes through ([`Wire::of_eidola`]).
+    pub(crate) fn wire(&self) -> Wire {
+        #[cfg(feature = "test-support")]
+        if self
+            .test
+            .items_wire
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Wire::Items;
+        }
+        Wire::of_eidola()
+    }
 }
 
 #[cfg(feature = "test-support")]
 impl crate::AppCore {
+    /// Test-only seam: ask Eidola's routes for items from now on, as a build
+    /// whose engines all serve them does.
+    #[doc(hidden)]
+    pub fn test_ask_for_items(&self) {
+        self.inner
+            .test
+            .items_wire
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Test-only seam: hold whatever next reaches `window`, until the resume
     /// handle it sends down the returned channel is used.
     #[doc(hidden)]

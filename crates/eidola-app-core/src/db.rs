@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
+use eidola_common::items::Item;
 use eidola_common::prompt_rules::ReasoningEffort;
 use turso::{Builder, Connection, Database, Value};
 
@@ -2921,7 +2922,8 @@ async fn claim_prefix_cache_key_body(
              generation = excluded.generation, key_bytes = excluded.key_bytes, \
              created_at = excluded.created_at, last_used_at = excluded.last_used_at, \
              resume_prompt_digest = NULL, resume_message_count = NULL, \
-             resume_prompt_tokens = NULL",
+             resume_prompt_tokens = NULL, resume_answer_digest = NULL, \
+             resume_answer_items = NULL, resume_answer_tokens = NULL",
         vec![
             lineage.0,
             lineage.1,
@@ -2963,12 +2965,13 @@ pub(crate) async fn prefix_cache_resume(
     )>,
     AppError,
 > {
-    use crate::prefix_cache::{KeyIdentity, ResumePoint, StoredKeyAge};
+    use crate::prefix_cache::{KeyIdentity, ResumeAnswer, ResumePoint, StoredKeyAge};
     let mut rows = conn
         .query(
             &format!(
                 "SELECT model, trust_domain, created_at, last_used_at, generation, \
-                        resume_prompt_digest, resume_message_count, resume_prompt_tokens \
+                        resume_prompt_digest, resume_message_count, resume_prompt_tokens, \
+                        resume_answer_digest, resume_answer_items, resume_answer_tokens \
                  FROM prefix_cache_key WHERE {LINEAGE_IS}"
             ),
             (
@@ -2995,11 +2998,24 @@ pub(crate) async fn prefix_cache_resume(
     let prompt_digest = digest(row.get::<Option<Vec<u8>>>(5).map_err(AppError::db)?);
     let message_count = row.get::<Option<i64>>(6).map_err(AppError::db)?;
     let prompt_tokens = row.get::<Option<i64>>(7).map_err(AppError::db)?;
+    let answer = match (
+        digest(row.get::<Option<Vec<u8>>>(8).map_err(AppError::db)?),
+        row.get::<Option<i64>>(9).map_err(AppError::db)?,
+        row.get::<Option<i64>>(10).map_err(AppError::db)?,
+    ) {
+        (Some(digest), Some(items), Some(tokens)) => Some(ResumeAnswer {
+            digest,
+            items,
+            tokens,
+        }),
+        _ => None,
+    };
     let point = match (prompt_digest, message_count, prompt_tokens) {
         (Some(prompt_digest), Some(message_count), Some(prompt_tokens)) => Some(ResumePoint {
             prompt_digest,
             message_count,
             prompt_tokens,
+            answer,
         }),
         _ => None,
     };
@@ -3019,10 +3035,12 @@ pub(crate) async fn record_prefix_resume(
 ) -> Result<(), AppError> {
     let blob = |b: Option<&[u8; 32]>| b.map_or(Value::Null, |b| Value::Blob(b.to_vec()));
     let int = |i: Option<i64>| i.map_or(Value::Null, Value::Integer);
+    let answer = point.and_then(|p| p.answer.as_ref());
     conn.execute(
         &format!(
             "UPDATE prefix_cache_key SET resume_prompt_digest = ?5, resume_message_count = ?6, \
-                 resume_prompt_tokens = ?7 \
+                 resume_prompt_tokens = ?7, resume_answer_digest = ?8, \
+                 resume_answer_items = ?9, resume_answer_tokens = ?10 \
              WHERE {LINEAGE_IS} AND generation = ?3 AND created_at = ?4"
         ),
         vec![
@@ -3033,6 +3051,9 @@ pub(crate) async fn record_prefix_resume(
             blob(point.map(|p| &p.prompt_digest)),
             int(point.map(|p| p.message_count)),
             int(point.map(|p| p.prompt_tokens)),
+            blob(answer.map(|a| &a.digest)),
+            int(answer.map(|a| a.items)),
+            int(answer.map(|a| a.tokens)),
         ],
     )
     .await
@@ -3050,7 +3071,9 @@ pub(crate) async fn forget_prefix_resume(
     conn.execute(
         &format!(
             "UPDATE prefix_cache_key SET resume_prompt_digest = NULL, \
-                 resume_message_count = NULL, resume_prompt_tokens = NULL \
+                 resume_message_count = NULL, resume_prompt_tokens = NULL, \
+                 resume_answer_digest = NULL, resume_answer_items = NULL, \
+                 resume_answer_tokens = NULL \
              WHERE {LINEAGE_IS}"
         ),
         (
@@ -3850,9 +3873,7 @@ pub async fn turns_taken_in_space(conn: &Connection, space_id: &str) -> Result<i
 }
 
 /// What a continuation extends: the generation's author and model, whether it
-/// stopped at its completion ceiling, and the reasoning and answer it wrote —
-/// each its `thinking` / `text` blocks joined in ordinal order (a turn writes
-/// at most one of each).
+/// stopped at its completion ceiling, and the items it wrote, in order.
 #[derive(Debug, Clone)]
 pub struct ContinuationSource {
     pub action_type: ActionType,
@@ -3861,8 +3882,7 @@ pub struct ContinuationSource {
     pub truncated: bool,
     /// Its text is exactly what the model generated (`action.resumable`).
     pub resumable: bool,
-    pub thinking: String,
-    pub text: String,
+    pub items: Vec<Item>,
 }
 
 /// The [`ContinuationSource`] of `action_id`, or `None` for no such action.
@@ -3887,35 +3907,103 @@ pub async fn continuation_source(
         model: row.get::<Option<String>>(1).map_err(AppError::db)?,
         truncated: row.get::<i64>(2).map_err(AppError::db)? != 0,
         resumable: row.get::<i64>(4).map_err(AppError::db)? != 0,
-        thinking: String::new(),
-        text: String::new(),
+        items: Vec::new(),
     };
     drop(rows);
-    let mut blocks = conn
+    source.items = action_items(conn, action_id).await?;
+    Ok(Some(source))
+}
+
+/// One content block read as the item it holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemBlock {
+    pub block_type: String,
+    pub text_content: Option<String>,
+    pub data: Option<String>,
+    pub tool_name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub phase: Option<String>,
+    pub tool_namespace: Option<String>,
+    pub token_lengths: Option<String>,
+}
+
+/// What [`item_block`] reads, of `cb`.
+const ITEM_BLOCK_COLUMNS: &str = "cb.block_type, cb.text_content, cb.data, cb.tool_name, \
+                                  cb.tool_call_id, cb.phase, cb.tool_namespace, cb.token_lengths";
+
+/// The [`ITEM_BLOCK_COLUMNS`] of `row`, from column `at`.
+fn item_block(row: &turso::Row, at: usize) -> Result<ItemBlock, AppError> {
+    let text = |i| row.get::<Option<String>>(at + i).map_err(AppError::db);
+    Ok(ItemBlock {
+        block_type: row.get::<String>(at).map_err(AppError::db)?,
+        text_content: text(1)?,
+        data: text(2)?,
+        tool_name: text(3)?,
+        tool_call_id: text(4)?,
+        phase: text(5)?,
+        tool_namespace: text(6)?,
+        token_lengths: text(7)?,
+    })
+}
+
+/// The items `action_id` wrote, in order ([`crate::turn_items::from_blocks`]).
+pub async fn action_items(conn: &Connection, action_id: &str) -> Result<Vec<Item>, AppError> {
+    let mut rows = conn
         .query(
-            "SELECT block_type, text_content FROM content_block \
-             WHERE action_id = ?1 AND block_type IN ('thinking', 'text') \
-               AND text_content IS NOT NULL \
-             ORDER BY ordinal ASC",
+            &format!(
+                "SELECT {ITEM_BLOCK_COLUMNS} FROM content_block cb \
+                 WHERE cb.action_id = ?1 ORDER BY cb.ordinal ASC"
+            ),
             [Value::Text(action_id.to_string())],
         )
         .await
         .map_err(AppError::db)?;
-    while let Some(row) = blocks.next().await.map_err(AppError::db)? {
-        let text = row.get::<String>(1).map_err(AppError::db)?;
-        match row.get::<String>(0).map_err(AppError::db)?.as_str() {
-            "thinking" => source.thinking.push_str(&text),
-            _ => source.text.push_str(&text),
-        }
+    let mut blocks = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        blocks.push(item_block(&row, 0)?);
     }
-    Ok(Some(source))
+    Ok(crate::turn_items::from_blocks(&blocks))
 }
 
-/// The request body the Record keeps for the chat completion that produced
+/// Write `items` as the blocks of `action_id`, in order.
+pub async fn insert_item_blocks(
+    conn: &Connection,
+    action_id: &str,
+    items: &[Item],
+) -> Result<(), AppError> {
+    for (ordinal, item) in items.iter().enumerate() {
+        let block = crate::turn_items::to_block(item);
+        conn.execute(
+            "INSERT INTO content_block (id, action_id, ordinal, block_type, text_content, data, \
+                 tool_name, tool_call_id, phase, tool_namespace, token_lengths) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            vec![
+                Value::Text(uuid::Uuid::now_v7().to_string()),
+                Value::Text(action_id.to_string()),
+                Value::Integer(ordinal as i64),
+                Value::Text(block.block_type),
+                opt_text(&block.text_content),
+                opt_text(&block.data),
+                opt_text(&block.tool_name),
+                opt_text(&block.tool_call_id),
+                opt_text(&block.phase),
+                opt_text(&block.tool_namespace),
+                opt_text(&block.token_lengths),
+            ],
+        )
+        .await
+        .map_err(|e| AppError::Database {
+            message: format!("failed to insert content_block: {e}"),
+        })?;
+    }
+    Ok(())
+}
+
+/// The request body the Record keeps for the request that produced
 /// `action_id` — the generation's own request row, the last one when there is
-/// more than one. `None` when there is none. A completion's path is its
-/// backend's base URL's path, if any, then `/v1/chat/completions`, so it is
-/// matched by that suffix.
+/// more than one. `None` when there is none. Its path is its backend's base
+/// URL's path, if any, then the route it was asked at
+/// ([`crate::turn_items::Wire::path`]), so it is matched by that suffix.
 pub async fn generation_request_body(
     conn: &Connection,
     action_id: &str,
@@ -3923,7 +4011,8 @@ pub async fn generation_request_body(
     let mut rows = conn
         .query(
             "SELECT request_body FROM request \
-             WHERE action_id = ?1 AND path LIKE '%/v1/chat/completions' \
+             WHERE action_id = ?1 \
+               AND (path LIKE '%/v1/chat/completions' OR path LIKE '%/v1/responses') \
                AND request_body IS NOT NULL \
              ORDER BY request_at DESC, id DESC LIMIT 1",
             [Value::Text(action_id.to_string())],
@@ -3946,7 +4035,7 @@ pub async fn first_quotable_block(
     let mut rows = conn
         .query(
             "SELECT id, text_content FROM content_block \
-             WHERE action_id = ?1 AND block_type = ?2 AND text_content IS NOT NULL \
+             WHERE action_id = ?1 AND block_type = ?2 AND text_content != '' \
              ORDER BY ordinal ASC LIMIT 1",
             (
                 Value::Text(action_id.to_string()),
@@ -9106,20 +9195,24 @@ pub struct RawActionRow {
 }
 
 /// One content block of a [`RawActionRow`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RawBlockRow {
     pub block_type: String,
     pub text_content: Option<String>,
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
     pub data: Option<String>,
+    pub phase: Option<String>,
+    pub tool_namespace: Option<String>,
+    pub token_lengths: Option<String>,
 }
 
 /// An action's content blocks, in order.
 async fn raw_blocks(conn: &Connection, action_id: &str) -> Result<Vec<RawBlockRow>, AppError> {
     let mut stmt = conn
         .prepare(
-            "SELECT block_type, text_content, tool_name, tool_call_id, data \
+            "SELECT block_type, text_content, tool_name, tool_call_id, data, \
+             phase, tool_namespace, token_lengths \
              FROM content_block WHERE action_id = ?1 ORDER BY ordinal ASC",
         )
         .await
@@ -9136,6 +9229,9 @@ async fn raw_blocks(conn: &Connection, action_id: &str) -> Result<Vec<RawBlockRo
             tool_name: row.get::<Option<String>>(2).map_err(AppError::db)?,
             tool_call_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
             data: row.get::<Option<String>>(4).map_err(AppError::db)?,
+            phase: row.get::<Option<String>>(5).map_err(AppError::db)?,
+            tool_namespace: row.get::<Option<String>>(6).map_err(AppError::db)?,
+            token_lengths: row.get::<Option<String>>(7).map_err(AppError::db)?,
         });
     }
     Ok(out)
@@ -9429,15 +9525,19 @@ pub struct TraceBlockRow {
     pub action_id: String,
     /// `tool_call` | `tool_result`.
     pub action_type: ActionType,
-    /// `text` (a `tool_call`'s narration) | `tool_use` | `tool_result`.
-    pub block_type: String,
-    pub tool_name: Option<String>,
-    pub tool_call_id: Option<String>,
-    /// Public narration or tool result text.
-    pub text_content: Option<String>,
-    /// A `tool_use` block's arguments text.
-    pub data: Option<String>,
+    /// `text` (a `tool_call`'s narration) | `tool_use` | `tool_result`. Its
+    /// token lengths are left out where its round also reasoned
+    /// ([`crate::turn_items::sent_back`]).
+    pub block: ItemBlock,
 }
+
+/// [`ITEM_BLOCK_COLUMNS`] for a [`TraceBlockRow`], of an action `a`.
+const TRACE_BLOCK_COLUMNS: &str = "cb.block_type, cb.text_content, cb.data, cb.tool_name, \
+    cb.tool_call_id, cb.phase, cb.tool_namespace, \
+    CASE WHEN cb.token_lengths IS NULL OR EXISTS ( \
+        SELECT 1 FROM content_block r \
+        WHERE r.action_id = a.id AND r.block_type = 'thinking' \
+    ) THEN NULL ELSE cb.token_lengths END";
 
 /// The tool rounds an inference's turn actually ran, in the order they were
 /// fed upstream: the `tool_use` / `tool_result` blocks of the `tool_call` and
@@ -9458,9 +9558,8 @@ pub async fn assembly_trace_blocks(
     inference_action_id: &str,
 ) -> Result<Vec<TraceBlockRow>, AppError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT a.id, a.action_type, cb.block_type, cb.tool_name, cb.tool_call_id, \
-                    cb.text_content, cb.data \
+        .prepare(&format!(
+            "SELECT a.id, a.action_type, {TRACE_BLOCK_COLUMNS} \
              FROM context_assembly ca \
              JOIN context_assembly_action caa ON caa.context_assembly_id = ca.id \
              JOIN action a ON a.id = caa.action_id \
@@ -9469,8 +9568,8 @@ pub async fn assembly_trace_blocks(
                AND a.action_type IN ('tool_call', 'tool_result') \
                AND (cb.block_type IN ('tool_use', 'tool_result') \
                     OR (a.action_type = 'tool_call' AND cb.block_type = 'text')) \
-             ORDER BY caa.position ASC, cb.ordinal ASC",
-        )
+             ORDER BY caa.position ASC, cb.ordinal ASC"
+        ))
         .await
         .map_err(AppError::db)?;
     let mut rows = stmt
@@ -9482,11 +9581,7 @@ pub async fn assembly_trace_blocks(
         out.push(TraceBlockRow {
             action_id: row.get::<String>(0).map_err(AppError::db)?,
             action_type: ActionType::column(&row, 1)?,
-            block_type: row.get::<String>(2).map_err(AppError::db)?,
-            tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
-            tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
-            text_content: row.get::<Option<String>>(5).map_err(AppError::db)?,
-            data: row.get::<Option<String>>(6).map_err(AppError::db)?,
+            block: item_block(&row, 2)?,
         });
     }
     Ok(out)
@@ -9536,8 +9631,7 @@ async fn trace_blocks_for_actions_chunked(
         let placeholders = sql_placeholders(chunk.len());
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT a.id, a.action_type, cb.block_type, cb.tool_name, cb.tool_call_id, \
-                        cb.text_content, cb.data \
+                "SELECT a.id, a.action_type, {TRACE_BLOCK_COLUMNS} \
                  FROM action a \
                  JOIN content_block cb ON cb.action_id = a.id \
                  WHERE a.id IN ({placeholders}) \
@@ -9562,11 +9656,7 @@ async fn trace_blocks_for_actions_chunked(
                 .push(TraceBlockRow {
                     action_id,
                     action_type: ActionType::column(&row, 1)?,
-                    block_type: row.get::<String>(2).map_err(AppError::db)?,
-                    tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
-                    tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
-                    text_content: row.get::<Option<String>>(5).map_err(AppError::db)?,
-                    data: row.get::<Option<String>>(6).map_err(AppError::db)?,
+                    block: item_block(&row, 2)?,
                 });
         }
     }
@@ -17354,11 +17444,7 @@ mod tests {
                     kept.extend(blocks[idx..end].iter().map(|b| TraceBlockRow {
                         action_id: b.action_id.clone(),
                         action_type: b.action_type,
-                        block_type: b.block_type.clone(),
-                        tool_name: b.tool_name.clone(),
-                        tool_call_id: b.tool_call_id.clone(),
-                        text_content: b.text_content.clone(),
-                        data: b.data.clone(),
+                        block: b.block.clone(),
                     }));
                 }
                 idx = end;
@@ -17407,13 +17493,14 @@ mod tests {
             actual
                 .values()
                 .flatten()
-                .any(|b| b.block_type == "text" && b.text_content.as_deref() == Some("narration"))
+                .any(|b| b.block.block_type == "text"
+                    && b.block.text_content.as_deref() == Some("narration"))
         );
         assert!(
             actual
                 .values()
                 .flatten()
-                .all(|b| b.block_type != "thinking")
+                .all(|b| b.block.block_type != "thinking")
         );
         assert!(
             oracle_rows_fetched > stats.block_rows_fetched * 10,
