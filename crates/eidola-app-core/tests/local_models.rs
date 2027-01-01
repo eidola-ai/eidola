@@ -1522,6 +1522,144 @@ fn write_sleeping_engine(dir: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// A GGUF header of a model with 32 layers that take 32 KiB a token between
+/// them, trained for `trained` tokens; `state` recurrent layers more keep
+/// 1 MiB each for a conversation.
+fn gguf_of_a_model(trained: u32, state: u32) -> Vec<u8> {
+    let mut out = b"GGUF\x03\0\0\0".to_vec();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let string = |out: &mut Vec<u8>, text: &str| {
+        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    };
+    let mut numbers = vec![
+        ("toy.block_count", 32 + state),
+        ("toy.context_length", trained),
+        ("toy.embedding_length", 1024),
+        ("toy.attention.head_count", 4),
+    ];
+    if state > 0 {
+        numbers.push(("toy.ssm.state_size", 64));
+        numbers.push(("toy.ssm.inner_size", 4096));
+    }
+    out.extend_from_slice(&(numbers.len() as u64 + 2).to_le_bytes());
+    string(&mut out, "general.architecture");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut out, "toy");
+    for (key, number) in numbers {
+        string(&mut out, key);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    // A layer without heads of keys and values is a recurrent one.
+    string(&mut out, "toy.attention.head_count_kv");
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&u64::from(32 + state).to_le_bytes());
+    for layer in 0..32 + state {
+        out.extend_from_slice(&u32::from(layer < 32).to_le_bytes());
+    }
+    out
+}
+
+/// **An engine is started with the window its model and this machine have
+/// room for**, is listed with it, and counts for the memory that takes.
+#[test]
+fn an_engine_is_started_with_the_window_that_fits() {
+    use std::os::unix::fs::PermissionsExt;
+    // 32 layers, a 256-wide key and value each, two bytes an element.
+    const PER_TOKEN: u64 = 32 * 1024;
+    let run_on = |machine: u64, trained: u32, state: u32, window: u32, slots: u64| {
+        let (core, dir) = bare_core();
+        let core = std::sync::Arc::new(core);
+        let models = dir.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let file = models.join("toy.gguf");
+        std::fs::write(&file, gguf_of_a_model(trained, state)).unwrap();
+        core.runtime()
+            .block_on(core.add_local_model(LocalModelSpec {
+                source: LocalModelSource::File,
+                root: None,
+                locator: file.display().to_string(),
+            }))
+            .expect("add");
+        let args = dir.path().join("args");
+        let engine = dir.path().join("fake-llama-server");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\nexec sleep 30\n",
+            args.display()
+        );
+        std::fs::write(&engine, script).unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.set_llama_server_path(Some(engine.display().to_string()))
+            .unwrap();
+        core.test_set_machine_memory(machine);
+
+        // What it counts for: a pool of nothing refuses it by its size.
+        core.test_set_memory_budget(0);
+        let refused = core
+            .runtime()
+            .block_on(core.load_local_model("toy@local".into()))
+            .expect_err("no room");
+        let AppError::LocalEngine {
+            failure:
+                LocalModelFailure::EngineLoadRefused {
+                    refusal: LoadRefusal::TooLarge { needed, .. },
+                    ..
+                },
+        } = refused
+        else {
+            panic!("got {refused:?}");
+        };
+        let size = std::fs::metadata(&file).unwrap().len();
+        // Two copies for each request of a turn at its longest.
+        let checkpoints = 2 * eidola_app_core::MAX_TURN_ROUNDS as u64;
+        let states = u64::from(state) * (checkpoints + 1) * (1 << 20);
+        // The window, half a gibibyte and 2 KiB a token to compute in, each
+        // slot's state with its copies, and one conversation that fills the
+        // window set aside with its own.
+        let held = size + GIB / 2 + u64::from(window) * (PER_TOKEN + 2048) + slots * states;
+        let saved = u64::from(window) * PER_TOKEN + states;
+        assert_eq!(needed, held + saved);
+
+        core.test_set_memory_budget(64 * GIB);
+        let load = core.runtime().spawn({
+            let core = core.clone();
+            async move { core.load_local_model("toy@local".into()).await }
+        });
+        for _ in 0..200 {
+            if args.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let running = core.running_engines();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].context_tokens, window);
+        let args = std::fs::read_to_string(&args).expect("the engine started");
+        let args: Vec<&str> = args.lines().collect();
+        let after = |name: &str| {
+            let at = args.iter().position(|a| *a == name).expect(name);
+            args[at + 1].to_string()
+        };
+        assert_eq!(after("-c"), window.to_string());
+        assert_eq!(after("--parallel"), slots.to_string());
+        assert!(args.contains(&"--kv-unified"), "{args:?}");
+        assert_eq!(after("--ctx-checkpoints"), checkpoints.to_string());
+        assert_eq!(after("--cache-ram"), (saved >> 20).to_string());
+        core.shutdown_engines();
+        let _ = core.runtime().block_on(load);
+    };
+    run(move || {
+        run_on(8 * GIB, 131_072, 0, 8_192, 4);
+        run_on(32 * GIB, 131_072, 0, 45_056, 4);
+        run_on(128 * GIB, 131_072, 0, 131_072, 4);
+        run_on(128 * GIB, 4_096, 0, 4_096, 4);
+        // 64 MiB of state, and so 1,088 MiB a slot of at most 3 GiB.
+        run_on(32 * GIB, 131_072, 64, 45_056, 2);
+    });
+}
+
 /// The supervisor's own shutdown arm must be silent during a quit, exactly
 /// like the drain that signalled it.
 ///

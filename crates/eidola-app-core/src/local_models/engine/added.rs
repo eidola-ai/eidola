@@ -137,9 +137,7 @@ pub(super) async fn add_downloaded_row(
     let parts = vec![path.clone()];
     let (stat, name) = tokio::task::spawn_blocking(move || {
         let stat = detect::stat(&parts);
-        let name = std::fs::File::open(&parts[0])
-            .ok()
-            .and_then(|f| crate::local_models::gguf::read_info(std::io::BufReader::new(f)).ok())
+        let name = crate::local_models::gguf::read_file(&parts[0])
             .and_then(|info| info.name)
             .filter(|n| !n.trim().is_empty());
         (stat, name)

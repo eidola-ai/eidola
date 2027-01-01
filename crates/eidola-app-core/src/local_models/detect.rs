@@ -514,8 +514,7 @@ fn model_header(path: &Path) -> Option<GgufInfo> {
     if file_name(path).to_ascii_lowercase().contains("mmproj") {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    let info = gguf::read_info(io::BufReader::new(file)).ok()?;
+    let info = gguf::read_file(path)?;
     (!info.is_projector()).then_some(info)
 }
 

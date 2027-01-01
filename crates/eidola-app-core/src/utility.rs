@@ -62,7 +62,7 @@ fn chore_ceiling(route: &Route, chore: u32) -> u32 {
     if !reasons {
         return chore;
     }
-    let limit = crate::completion_ceiling(route.max_output(), route.context_length());
+    let limit = route.output_limit();
     chore.max(
         u32::try_from(crate::FIRST_CEILING_RUNG)
             .unwrap_or(u32::MAX)

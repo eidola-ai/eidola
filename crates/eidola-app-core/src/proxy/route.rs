@@ -982,11 +982,15 @@ impl Inner {
     /// a funding error rather than as the arithmetic mistake it is. An
     /// undeclared ceiling is never read as a zero, so nothing is clamped where
     /// nothing was declared. A request that named none asks for what the app's
-    /// own turns ask for ([`crate::completion_ceiling`]) — one rule, so a
+    /// own turns ask for (`own`, [`Route::output_limit`]) — one rule, so a
     /// proxied request and an in-app one ask the same model for the same budget.
-    fn proxy_completion_budget(request: &ProxyRequest, declared_max_output: Option<u64>) -> u32 {
+    fn proxy_completion_budget(
+        request: &ProxyRequest,
+        declared_max_output: Option<u64>,
+        own: u32,
+    ) -> u32 {
         let Some(asked) = request.max_output_tokens else {
-            return crate::completion_ceiling(declared_max_output, 0);
+            return own;
         };
         match declared_max_output {
             Some(declared) => asked.min(u32::try_from(declared).unwrap_or(u32::MAX)),
@@ -1113,7 +1117,8 @@ impl Inner {
                 .store
                 .restore(lineage, model, &cache.scope, at, &mut request.input);
         }
-        let max_output_tokens = Self::proxy_completion_budget(&request, route.to.max_output());
+        let max_output_tokens =
+            Self::proxy_completion_budget(&request, route.to.max_output(), route.to.output_limit());
         // A non-streamed completion from a backend that answers only as a
         // stream asks it for one, assembled into the answer (`whole_answer`).
         let whole = route.to.upstream.whole_answer();
@@ -3132,26 +3137,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            Inner::proxy_completion_budget(&asking(None), None),
-            crate::FALLBACK_MAX_COMPLETION_TOKENS,
-            "a request that named none gets the app's own fallback"
+            Inner::proxy_completion_budget(&asking(None), None, 4_096),
+            4_096,
+            "a request that named none asks for what the app's own turns do"
         );
         assert_eq!(
-            Inner::proxy_completion_budget(&asking(None), Some(32_768)),
-            32_768,
-            "and where the model declares a ceiling, the app's own turn's ceiling"
+            Inner::proxy_completion_budget(&asking(None), Some(32_768), 8_192),
+            8_192,
+            "whatever the model declares"
         );
         assert_eq!(
-            Inner::proxy_completion_budget(&asking(Some(100)), Some(500)),
+            Inner::proxy_completion_budget(&asking(Some(100)), Some(500), 500),
             100
         );
         assert_eq!(
-            Inner::proxy_completion_budget(&asking(Some(u32::MAX)), Some(500)),
+            Inner::proxy_completion_budget(&asking(Some(u32::MAX)), Some(500), 500),
             500,
             "a typo cannot ask for a hold nothing could cover"
         );
         assert_eq!(
-            Inner::proxy_completion_budget(&asking(Some(9_999)), None),
+            Inner::proxy_completion_budget(&asking(Some(9_999)), None, 4_096),
             9_999,
             "an undeclared ceiling is not a zero"
         );

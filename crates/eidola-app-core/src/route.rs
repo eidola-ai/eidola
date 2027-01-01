@@ -182,6 +182,11 @@ impl Upstream {
     }
 }
 
+/// The longest answer an on-device model is asked for. A small model can go on
+/// for as long as it is let, and nothing else ends such an answer while nobody
+/// is watching it.
+const LOCAL_MAX_OUTPUT: u32 = 32_768;
+
 impl Route {
     /// The architecture an Eidola route's catalog row names, when this build
     /// knows it.
@@ -199,6 +204,29 @@ impl Route {
     /// `None` where nothing was declared, which is never read as a zero.
     pub(crate) fn max_output(&self) -> Option<u64> {
         self.upstream.listed()?.entry.max_output_tokens
+    }
+
+    /// The most tokens one answer may be asked for where the request names no
+    /// fewer: what the catalog declares ([`crate::completion_ceiling`]), and
+    /// of an on-device engine, for whose model nothing is declared, half of its
+    /// window, so that a prompt of the other half is always answered in full,
+    /// and at most [`LOCAL_MAX_OUTPUT`].
+    pub(crate) fn output_limit(&self) -> u32 {
+        let declared = match &self.upstream {
+            Upstream::Local { context_tokens, .. } => {
+                Some(u64::from((*context_tokens / 2).min(LOCAL_MAX_OUTPUT)))
+            }
+            _ => self.max_output(),
+        };
+        crate::completion_ceiling(declared, self.context_length())
+    }
+
+    /// Whether the backend is given a model's own reasoning back for the rest
+    /// of the turn it was thought in ([`turn_items::sent_on`]): Eidola's
+    /// engines and this machine's, which read it. An external backend may
+    /// refuse a request that carries the member.
+    pub(crate) fn reads_reasoning(&self) -> bool {
+        !matches!(self.upstream, Upstream::OpenAi { .. })
     }
 
     /// The model's context window, `0` where it is not known.

@@ -426,6 +426,9 @@ pub enum ChatBehavior {
     /// answers normally. Written as a whole completion, so the gateway path
     /// streams it to either transport.
     NarratedToolRound,
+    /// One tool round for each prompt size listed, which that request's usage
+    /// reports, each reasoned first ([`round_reasoning`]); then an answer.
+    ReasonedToolRounds(&'static [i64]),
     /// Blocking: a tool call with **no `id`** — structurally unusable, so the
     /// turn must fail honestly rather than panic or silently drop it.
     ToolCallMalformed,
@@ -3846,6 +3849,20 @@ async fn handle_chat(
             };
             write_completion(stream, body, inline_refund).await
         }
+        ChatBehavior::ReasonedToolRounds(prompts) => {
+            let body = match prompts.get(hit as usize - 1) {
+                Some(prompt) => {
+                    let mut body = tool_call_body(&tool_call_object(hit, &tool_arguments(hit)));
+                    body["choices"][0]["message"]["reasoning_content"] =
+                        round_reasoning(hit).into();
+                    body["usage"]["prompt_tokens"] = (*prompt).into();
+                    body["usage"]["completion_tokens"] = 400.into();
+                    body
+                }
+                None => completion_body(TOOL_FINAL_CONTENT),
+            };
+            write_completion(stream, body, inline_refund).await
+        }
         ChatBehavior::ToolCallMalformed => {
             // No `id` on the call — nothing to execute, nothing to persist.
             let call = serde_json::json!({
@@ -4223,6 +4240,11 @@ pub const NARRATION: &str = "Let me check that with the tool.";
 
 /// What [`ChatBehavior::NarratedToolRound`] reasons before its call.
 pub const NARRATION_REASONING: &str = "private planning, not for the transcript";
+
+/// What round `n` of [`ChatBehavior::ReasonedToolRounds`] reasons: 1,600 bytes.
+pub fn round_reasoning(n: u64) -> String {
+    format!("thought {n:07} ").repeat(100)
+}
 
 /// The `text` argument round `n`'s tool call carries.
 pub fn tool_arguments(round: u64) -> String {

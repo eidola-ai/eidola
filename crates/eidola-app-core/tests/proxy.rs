@@ -5811,6 +5811,7 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
             // The new incarnation loads the same slug: a ready engine under the
             // same key, belonging to an incarnation this listing never read.
             core.test_register_loaded_local_model("m", mock.port(), chat_harness::ANY_WEIGHTS);
+            core.test_set_local_context("m", 65_536);
             let _ = resume.send(());
             listing.await.expect("the listing finishes")
         });
@@ -5830,6 +5831,18 @@ fn a_listing_offers_only_the_engines_of_the_incarnation_it_authorized() {
             body.contains("m@local"),
             "the authorized incarnation's engine is offered: {body}"
         );
+        // With the window that engine was started with.
+        let listed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let model = listed["data"]
+            .as_array()
+            .and_then(|models| models.iter().find(|m| m["id"] == "m@local"))
+            .expect("the model");
+        assert_eq!(model["context_length"], 65_536);
+        // And a request that names no limit asks for half of it.
+        let request = post("/v1/responses", &key, r#"{"model":"m@local","input":"hi"}"#);
+        let (status, body) = runtime.block_on(exchange(&core, &request));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(mock.chat_bodies()[0]["max_completion_tokens"], 32_768);
     });
 }
 

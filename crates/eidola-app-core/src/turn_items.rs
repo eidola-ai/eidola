@@ -133,19 +133,63 @@ pub(crate) fn set_tokens(item: &mut Item, lengths: Option<TokenLengths>) {
     }
 }
 
-/// A finished tool round as the rest of its turn sends it through `wire`, with
-/// its calls' arguments as they ran ([`crate::canonical_argument_text`]).
+/// A finished tool round as the rest of its turn sends it, with its calls'
+/// arguments as they ran ([`crate::canonical_argument_text`]).
 ///
-/// Eidola's engines are given the round whole: a model goes on from what it
-/// was thinking when it called, and the request extends what the engine has
-/// just generated. Every other backend is given it without the reasoning
-/// ([`sent_back`]). An external one may refuse the member that would carry it,
-/// and an on-device engine's small context window (`LOCAL_CONTEXT_TOKENS`) is
-/// kept for the conversation.
-pub(crate) fn sent_on(round: &[Item], wire: Wire) -> Vec<Item> {
-    match wire {
-        Wire::Items => round.iter().cloned().map(canonical_call).collect(),
-        Wire::Chat => sent_back(round),
+/// A backend that reads reasoning ([`crate::route::Route::reads_reasoning`]) is
+/// given the round whole: a model goes on from what it was thinking when it
+/// called, and the request extends what the engine has just generated. Any
+/// other is given it without the reasoning ([`sent_back`]).
+pub(crate) fn sent_on(round: &[Item], reads_reasoning: bool) -> Vec<Item> {
+    if reads_reasoning {
+        round.iter().cloned().map(canonical_call).collect()
+    } else {
+        sent_back(round)
+    }
+}
+
+/// What a message takes in a prompt besides its text, at most: the markers a
+/// model's template puts around it.
+const MESSAGE_TOKENS: u64 = 32;
+
+/// Leave out the turn's earliest reasoning, a whole item at a time, until what
+/// `items` come to fits `room` tokens or none is left. The reasoning in `items`
+/// is all this turn's own, since no other is ever in a prompt.
+///
+/// `held` is how many tokens the first `counted` of them came to, as the
+/// engine reported them; the rest have not been counted and are taken at their
+/// most, a token for each byte. What leaving out a counted item saves is taken
+/// at its least, a token for every eight bytes. So what is kept fits, and the
+/// same turn is always sent the same way; the engine's next count is exact
+/// again.
+///
+/// `extensions` are the items' by index ([`chat_messages`]), and move with them.
+pub(crate) fn fit_reasoning(
+    items: &mut Vec<Item>,
+    extensions: &mut BTreeMap<usize, Value>,
+    held: u64,
+    mut counted: usize,
+    room: u64,
+) {
+    let mut tokens = items.iter().skip(counted).fold(held, |sum, item| {
+        sum + MESSAGE_TOKENS + serde_json::to_string(item).map_or(0, |text| text.len() as u64)
+    });
+    while tokens > room
+        && let Some(at) = items.iter().position(is_reasoning)
+    {
+        let item = items.remove(at);
+        let bytes = said(&item).map_or(0, |text| text.len() as u64);
+        let saved = if at < counted {
+            counted -= 1;
+            bytes / 8
+        } else {
+            bytes
+        };
+        tokens = tokens.saturating_sub(saved);
+        *extensions = std::mem::take(extensions)
+            .into_iter()
+            .map(|(i, call)| (if i > at { i - 1 } else { i }, call))
+            .collect();
     }
 }
 
@@ -559,18 +603,73 @@ mod tests {
         );
     }
 
-    /// The rest of a turn sends a round whole to Eidola's engines, and without
-    /// its reasoning to any other.
+    /// The rest of a turn sends a round whole to a backend that reads
+    /// reasoning, and without it to any other.
     #[test]
-    fn a_round_goes_on_whole_only_to_eidolas_engines() {
+    fn a_round_goes_on_whole_only_where_reasoning_is_read() {
         let round = interleaved();
-        let whole = sent_on(&round, Wire::Items);
+        let whole = sent_on(&round, true);
         assert_eq!(values(&whole[..4]), values(&round[..4]));
         // The call given no arguments ran with an empty object.
         assert_eq!(values(&whole)[4]["arguments"], "{}");
         assert!(whole[4].tokens().is_none() && whole[5].tokens().is_some());
-        let without = sent_on(&round, Wire::Chat);
+        let without = sent_on(&round, false);
         assert_eq!(values(&without), values(&sent_back(&round)));
+    }
+
+    /// Reasoning that does not fit goes, the earliest first, and no more of it
+    /// than has to; nothing else does, and each call keeps its own members.
+    #[test]
+    fn the_earliest_reasoning_gives_way_to_what_has_to_fit() {
+        let thought = |byte: &str| Item::Reasoning {
+            content: byte.repeat(800),
+            status: None,
+            tokens: None,
+        };
+        let call = |id: &str| Item::FunctionCall {
+            call_id: id.into(),
+            name: "look".into(),
+            arguments: "{}".into(),
+            namespace: None,
+            tokens: None,
+        };
+        let items = vec![
+            message(Role::User, "hi"),
+            thought("a"),
+            call("c1"),
+            call_output("c1", "one"),
+            thought("b"),
+            call("c2"),
+            call_output("c2", &"x".repeat(1_000)),
+        ];
+        let extensions = BTreeMap::from([(2, json!("c1")), (5, json!("c2"))]);
+        let fitted = |room: u64| {
+            let (mut items, mut extensions) = (items.clone(), extensions.clone());
+            fit_reasoning(&mut items, &mut extensions, 500, 6, room);
+            let kept: Vec<String> = items
+                .iter()
+                .filter(|i| is_reasoning(i))
+                .map(|i| said(i).unwrap()[..1].to_string())
+                .collect();
+            for (at, own) in &extensions {
+                assert_eq!(values(&items)[*at]["call_id"], *own);
+            }
+            assert_eq!(extensions.len(), 2);
+            assert_eq!(items.len(), 5 + kept.len());
+            kept
+        };
+        let last = serde_json::to_string(&items[6]).unwrap().len() as u64;
+        let whole = 500 + MESSAGE_TOKENS + last;
+        assert_eq!(fitted(whole), ["a", "b"]);
+        assert_eq!(fitted(whole - 1), ["b"]);
+        assert_eq!(fitted(whole - 100), ["b"]);
+        assert_eq!(fitted(whole - 101), Vec::<String>::new());
+        assert_eq!(fitted(0), Vec::<String>::new());
+
+        // Of items nobody has counted, each saves what it was taken for.
+        let mut uncounted = vec![thought("a"), thought("b")];
+        fit_reasoning(&mut uncounted, &mut BTreeMap::new(), 0, 0, 1_000);
+        assert_eq!(uncounted.len(), 1);
     }
 
     /// Where the backend is not Eidola's, what a chat completion cannot say is

@@ -19,6 +19,7 @@ use crate::changes::{BroadcastSource, Change};
 use crate::config::Config;
 use crate::error::AppError;
 
+use super::context::{CHECKPOINTS, EngineRoom};
 use super::*;
 
 /// How long a spawned engine gets to reach `/health` = 200 before the load
@@ -139,7 +140,7 @@ struct EngineEntry {
     /// half and lets it go when it returns; a load that evicts this engine
     /// waits on it before starting its own ([`await_exits`]).
     exited: tokio::sync::oneshot::Receiver<()>,
-    /// Estimated resident footprint (file size + [`ENGINE_OVERHEAD_BYTES`])
+    /// The estimate of all the memory it may hold ([`EngineRoom::footprint`])
     /// — the eviction planner's currency.
     footprint: u64,
     /// Pinned engines are protected from *automatic* (LRU) unloading;
@@ -306,6 +307,9 @@ pub(crate) struct LocalRuntime {
     failures: StdMutex<HashMap<String, EngineFailure>>,
     /// Test override for the machine memory budget ([`memory_budget`]).
     budget_override: StdMutex<Option<u64>>,
+    /// Test-only size of the machine's memory ([`Self::machine_memory`]).
+    #[cfg(feature = "test-support")]
+    machine_override: StdMutex<Option<u64>>,
     /// The current [`EngineEpoch`]. **Only ever touched while the `engines`
     /// lock is held** — that ordering is what makes "bump on retirement" and
     /// "validate on reservation" atomic with respect to each other; it is an
@@ -484,7 +488,7 @@ impl LocalRuntime {
         &self,
         slug: &str,
         port: u16,
-        footprint: u64,
+        room: EngineRoom,
         shutdown: tokio::sync::oneshot::Sender<()>,
         epoch: EngineEpoch,
         sha256: &str,
@@ -531,7 +535,7 @@ impl LocalRuntime {
                 warming: !e.ready,
             })
             .collect();
-        let victims = plan_evictions(footprint, self.memory_budget(), &snapshot)?;
+        let victims = plan_evictions(room.footprint, self.memory_budget(), &snapshot)?;
         let evicted = victims
             .into_iter()
             .filter_map(|victim| engines.remove_entry(&victim))
@@ -544,11 +548,11 @@ impl LocalRuntime {
             EngineEntry {
                 instance,
                 port,
-                context_tokens: LOCAL_CONTEXT_TOKENS,
+                context_tokens: room.tokens,
                 ready: false,
                 shutdown,
                 exited,
-                footprint,
+                footprint: room.footprint,
                 pinned: false,
                 last_used_ms: crate::now_ms(),
                 in_flight: Arc::new(AtomicU64::new(0)),
@@ -737,11 +741,27 @@ impl LocalRuntime {
         if let Some(b) = *self.budget_override.lock().expect("budget lock") {
             return b;
         }
-        total_memory_bytes()
+        self.machine_memory()
             .map(|total| total / MEMORY_BUDGET_DEN * MEMORY_BUDGET_NUM)
             // Unknown RAM (exotic platform): a permissive fallback — the
             // planner never evicts needlessly and real failures surface.
             .unwrap_or(u64::MAX / 2)
+    }
+
+    /// Physical RAM, if the platform tells us, or the test override.
+    fn machine_memory(&self) -> Option<u64> {
+        #[cfg(feature = "test-support")]
+        if let Some(bytes) = *self.machine_override.lock().expect("machine memory lock") {
+            return Some(bytes);
+        }
+        total_memory_bytes()
+    }
+
+    /// Test seam: plan as on a machine with `bytes` of memory.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_machine_memory_for_test(&self, bytes: u64) {
+        *self.machine_override.lock().expect("machine memory lock") = Some(bytes);
     }
 
     /// Test seam: pin the memory budget so eviction tests are
@@ -814,7 +834,15 @@ impl LocalRuntime {
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub(crate) fn register_for_test(&self, slug: &str, port: u16, sha256: &str) -> String {
-        self.insert_engine_for_test(slug, port, ENGINE_OVERHEAD_BYTES, false, 0, true, sha256)
+        self.insert_engine_for_test(slug, port, TEST_FOOTPRINT, false, 0, true, sha256)
+    }
+
+    /// Test seam: give a registered engine a window of `tokens`.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_context_for_test(&self, slug: &str, tokens: u32) {
+        let mut engines = self.engines.lock().expect("engines lock");
+        engines.get_mut(slug).expect("registered").context_tokens = tokens;
     }
 
     /// Test seam: like [`register_for_test`] but with explicit footprint,
@@ -849,7 +877,7 @@ impl LocalRuntime {
         self.insert_engine_for_test(
             slug,
             port,
-            ENGINE_OVERHEAD_BYTES,
+            TEST_FOOTPRINT,
             false,
             0,
             false,
@@ -881,7 +909,7 @@ impl LocalRuntime {
             EngineEntry {
                 instance: EngineInstance::next(),
                 port,
-                context_tokens: LOCAL_CONTEXT_TOKENS,
+                context_tokens: SMALLEST_CONTEXT,
                 ready,
                 shutdown: tx,
                 exited,
@@ -909,21 +937,13 @@ const UNNAMED_TEST_WEIGHTS: &str =
 
 /// Fraction of physical RAM the engine pool may occupy (numerator /
 /// denominator): 4/5. The remainder is headroom for the app, the OS, and
-/// the KV-cache estimate error.
+/// what the estimate of an engine's memory misses ([`EngineRoom::plan`]).
 const MEMORY_BUDGET_NUM: u64 = 4;
 const MEMORY_BUDGET_DEN: u64 = 5;
 
-/// Estimated per-engine overhead beyond the mmapped weights: KV cache at
-/// [`LOCAL_CONTEXT_TOKENS`], compute buffers, and the process itself. A
-/// deliberate rough heuristic — the planner only decides *evictions*; a
-/// load that genuinely doesn't fit still fails at the engine and surfaces
-/// as an honest error.
-const ENGINE_OVERHEAD_BYTES: u64 = 1 << 30; // 1 GiB
-
-/// Estimated resident footprint of an engine serving a model file.
-fn engine_footprint(file_size: u64) -> u64 {
-    file_size.saturating_add(ENGINE_OVERHEAD_BYTES)
-}
+/// What an engine a test registers counts for where the test does not say.
+#[cfg(feature = "test-support")]
+const TEST_FOOTPRINT: u64 = 1 << 30;
 
 /// Physical RAM, if the platform tells us.
 fn total_memory_bytes() -> Option<u64> {
@@ -1661,7 +1681,17 @@ impl Inner {
         // `model` field matches what the engine expects verbatim.
         let model_id = engine_model_id(LOCAL_BACKEND_ID, slug);
 
-        let footprint = engine_footprint(gated.row.accepted.stat.size_bytes);
+        let header = model_path.clone();
+        let info = tokio::task::spawn_blocking(move || gguf::read_file(&header))
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("reading the model's header did not finish: {e}"),
+            })?;
+        let room = EngineRoom::plan(
+            info.as_ref(),
+            gated.row.accepted.stat.size_bytes,
+            self.local.machine_memory(),
+        );
 
         // Test seam only: widen the window between the configuration read
         // above and the reservation below, so the race the epoch closes can be
@@ -1679,7 +1709,7 @@ impl Inner {
             .reserve_engine(
                 slug,
                 port,
-                footprint,
+                room,
                 shutdown_tx,
                 epoch,
                 &gated.row.accepted.sha256,
@@ -1757,7 +1787,11 @@ impl Inner {
             .env_remove("LLAMA_ARG_SLOT_SAVE_PATH")
             .env_remove("LLAMA_ARG_LOG_FILE")
             .args(["--alias", &model_id])
-            .args(["-c", &LOCAL_CONTEXT_TOKENS.to_string()])
+            .args(["-c", &room.tokens.to_string()])
+            .args(["--parallel", &room.slots.to_string()])
+            .arg("--kv-unified")
+            .args(["--ctx-checkpoints", &CHECKPOINTS.to_string()])
+            .args(["--cache-ram", &(room.saved_bytes >> 20).to_string()])
             .args(["-ngl", "999"])
             .arg("--jinja")
             .arg("--no-webui")
@@ -2534,6 +2568,15 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    fn room(footprint: u64) -> EngineRoom {
+        EngineRoom {
+            tokens: SMALLEST_CONTEXT,
+            slots: 4,
+            footprint,
+            saved_bytes: 0,
+        }
+    }
+
     fn usage(
         name: &str,
         footprint: u64,
@@ -2624,7 +2667,7 @@ mod tests {
             .reserve_engine(
                 &key_a,
                 4001,
-                6 * GIB,
+                room(6 * GIB),
                 tx_a,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2639,7 +2682,7 @@ mod tests {
             .reserve_engine(
                 &key_b,
                 4002,
-                6 * GIB,
+                room(6 * GIB),
                 tx_b,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2658,7 +2701,7 @@ mod tests {
                 .reserve_engine(
                     &key_a,
                     4003,
-                    6 * GIB,
+                    room(6 * GIB),
                     tx_a2,
                     runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS
@@ -2688,7 +2731,7 @@ mod tests {
             .reserve_engine(
                 &key,
                 4101,
-                6 * GIB,
+                room(6 * GIB),
                 tx,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2744,7 +2787,7 @@ mod tests {
             .reserve_engine(
                 &key,
                 4300,
-                GIB,
+                room(GIB),
                 tx,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2777,7 +2820,7 @@ mod tests {
             .reserve_engine(
                 &key,
                 4004,
-                GIB,
+                room(GIB),
                 tx,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2811,7 +2854,7 @@ mod tests {
                 .reserve_engine(
                     &key,
                     port,
-                    GIB,
+                    room(GIB),
                     tx,
                     runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS,
@@ -2890,7 +2933,7 @@ mod tests {
             .reserve_engine(
                 &key,
                 5001,
-                GIB,
+                room(GIB),
                 tx1,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2905,7 +2948,7 @@ mod tests {
             .reserve_engine(
                 &key,
                 5002,
-                GIB,
+                room(GIB),
                 tx2,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -2959,7 +3002,7 @@ mod tests {
         assert!(runtime.mark_engine_ready(&key, second));
         assert_eq!(
             runtime.ready_engine(&key),
-            Some(("http://127.0.0.1:5002".to_string(), LOCAL_CONTEXT_TOKENS))
+            Some(("http://127.0.0.1:5002".to_string(), SMALLEST_CONTEXT))
         );
         runtime.fail_instance(
             &key,
@@ -3001,7 +3044,7 @@ mod tests {
         // ...and its reservation is refused when it finally arrives.
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let err = runtime
-            .reserve_engine(&key, 6001, GIB, tx, epoch, UNNAMED_TEST_WEIGHTS)
+            .reserve_engine(&key, 6001, room(GIB), tx, epoch, UNNAMED_TEST_WEIGHTS)
             .unwrap_err();
         assert!(err.to_string().contains("changed while"), "got {err}");
         assert!(
@@ -3017,7 +3060,7 @@ mod tests {
                 .reserve_engine(
                     &key,
                     6002,
-                    GIB,
+                    room(GIB),
                     tx,
                     runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS
@@ -3052,7 +3095,7 @@ mod tests {
             .reserve_engine(
                 &key,
                 9001,
-                GIB,
+                room(GIB),
                 tx,
                 runtime.engine_epoch(),
                 UNNAMED_TEST_WEIGHTS,
@@ -3333,7 +3376,7 @@ mod tests {
                 .reserve_engine(
                     &key,
                     port,
-                    GIB,
+                    room(GIB),
                     tx,
                     runtime.engine_epoch(),
                     UNNAMED_TEST_WEIGHTS,

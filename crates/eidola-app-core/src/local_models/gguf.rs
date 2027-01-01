@@ -1,12 +1,14 @@
 //! What a GGUF file says about itself, read from the head of its header.
 //!
-//! Only the metadata detection shows is read — `general.architecture`,
-//! `general.name` and `general.file_type` — and only while it is cheap:
-//! writers put the `general.*` keys first, so the reader stops at the first
+//! What is read is the metadata detection shows — `general.architecture`,
+//! `general.name` and `general.file_type` — and the integers the architecture's
+//! own keys hold, which say how the model is built ([`GgufInfo::numbers`]).
+//! Writers put both before the tokenizer, so the reader stops at the first
 //! `tokenizer.*` key (whose vocabulary arrays run to megabytes), after a
 //! bounded number of keys, or at a bounded number of bytes, whichever comes
 //! first. A key not reached reads as absent.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 /// The file magic: `GGUF`, little-endian.
@@ -18,6 +20,8 @@ const MAX_HEADER_BYTES: u64 = 4 << 20;
 const MAX_KEYS: u64 = 256;
 /// The longest string it will hold.
 const MAX_STRING_BYTES: u64 = 64 << 10;
+/// The longest array of integers it will hold: one for each layer.
+const MAX_NUMBERS: u64 = 4096;
 
 /// What the header says, as far as it was read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,14 +30,39 @@ pub(crate) struct GgufInfo {
     pub(crate) name: Option<String>,
     /// `general.file_type` spelled as llama.cpp names it (`Q4_K_M`).
     pub(crate) quantization: Option<String>,
+    /// Every other key's value that is an integer, a flag (0 or 1), or an
+    /// array of either, by the key; a lone value is an array of one.
+    numbers: BTreeMap<String, Vec<u64>>,
 }
 
 impl GgufInfo {
+    /// The integers the architecture's own key `name` holds
+    /// (`<architecture>.<name>`), at least one.
+    pub(crate) fn numbers(&self, name: &str) -> Option<&[u64]> {
+        let key = format!("{}.{name}", self.architecture.as_deref()?);
+        self.numbers.get(&key).map(Vec::as_slice)
+    }
+
+    /// The one integer the architecture's own key `name` holds.
+    pub(crate) fn number(&self, name: &str) -> Option<u64> {
+        match self.numbers(name)? {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
     /// Whether this is a multimodal projector rather than a language model:
     /// a file llama.cpp loads beside a model (`--mmproj`), never as one.
     pub(crate) fn is_projector(&self) -> bool {
         self.architecture.as_deref() == Some("clip")
     }
+}
+
+/// The header of the file at `path`, or `None` where it cannot be read or is
+/// not GGUF.
+pub(crate) fn read_file(path: &std::path::Path) -> Option<GgufInfo> {
+    let file = std::fs::File::open(path).ok()?;
+    read_info(io::BufReader::new(file)).ok()
 }
 
 /// Read the header of a GGUF stream. `Err` when the stream is not GGUF (no
@@ -72,8 +101,12 @@ pub(crate) fn read_info(reader: impl Read) -> io::Result<GgufInfo> {
             "general.architecture" | "general.name" if kind == STRING => r.string().ok(),
             "general.file_type" if kind == U32 || kind == I32 => r.u32().ok().map(file_type_name),
             _ => {
-                if r.skip_value(kind).is_err() {
-                    break;
+                match r.numbers(kind) {
+                    Ok(numbers) if numbers.is_empty() => {}
+                    Ok(numbers) => {
+                        info.numbers.insert(key, numbers);
+                    }
+                    Err(_) => break,
                 }
                 continue;
             }
@@ -83,9 +116,6 @@ pub(crate) fn read_info(reader: impl Read) -> io::Result<GgufInfo> {
             "general.architecture" => info.architecture = Some(value),
             "general.name" => info.name = Some(value),
             _ => info.quantization = Some(value),
-        }
-        if info.architecture.is_some() && info.name.is_some() && info.quantization.is_some() {
-            break;
         }
     }
     Ok(info)
@@ -204,6 +234,56 @@ impl<R: Read> Bounded<R> {
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
 
+    /// An integer's value, a flag's as 0 or 1; `None` for a value of another
+    /// kind, of which nothing is read. A negative integer reads as 0.
+    fn number(&mut self, kind: u32) -> io::Result<Option<u64>> {
+        let (size, signed) = match kind {
+            U8 | BOOL => (1, false),
+            I8 => (1, true),
+            U16 => (2, false),
+            I16 => (2, true),
+            U32 => (4, false),
+            I32 => (4, true),
+            U64 => (8, false),
+            I64 => (8, true),
+            _ => return Ok(None),
+        };
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b[..size])?;
+        let negative = signed && b[size - 1] >> 7 == 1;
+        Ok(Some(if negative { 0 } else { u64::from_le_bytes(b) }))
+    }
+
+    /// Read past a value, and give the integers it holds: none where it is of
+    /// another kind, or an array longer than is held.
+    fn numbers(&mut self, kind: u32) -> io::Result<Vec<u64>> {
+        if kind != ARRAY {
+            if let Some(number) = self.number(kind)? {
+                return Ok(vec![number]);
+            }
+            self.skip_value(kind)?;
+            return Ok(Vec::new());
+        }
+        let item = self.u32()?;
+        let count = self.u64()?;
+        let integers = !matches!(item, F32 | F64 | STRING | ARRAY);
+        if !integers || count > MAX_NUMBERS {
+            self.skip_array(item, count)?;
+            return Ok(Vec::new());
+        }
+        let mut numbers = Vec::new();
+        for _ in 0..count {
+            let number = self.number(item)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown metadata type {item}"),
+                )
+            })?;
+            numbers.push(number);
+        }
+        Ok(numbers)
+    }
+
     fn skip_value(&mut self, kind: u32) -> io::Result<()> {
         match kind {
             U8 | I8 | BOOL => self.skip(1),
@@ -217,24 +297,7 @@ impl<R: Read> Bounded<R> {
             ARRAY => {
                 let item = self.u32()?;
                 let count = self.u64()?;
-                match item {
-                    U8 | I8 | BOOL => self.skip(count),
-                    U16 | I16 => self.skip(count.saturating_mul(2)),
-                    U32 | I32 | F32 => self.skip(count.saturating_mul(4)),
-                    U64 | I64 | F64 => self.skip(count.saturating_mul(8)),
-                    // An array of arrays is no GGUF llama.cpp reads, and
-                    // refusing it keeps the walk one level deep.
-                    ARRAY => Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "nested metadata arrays",
-                    )),
-                    _ => {
-                        for _ in 0..count {
-                            self.skip_value(item)?;
-                        }
-                        Ok(())
-                    }
-                }
+                self.skip_array(item, count)
             }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -242,10 +305,31 @@ impl<R: Read> Bounded<R> {
             )),
         }
     }
+
+    fn skip_array(&mut self, item: u32, count: u64) -> io::Result<()> {
+        match item {
+            U8 | I8 | BOOL => self.skip(count),
+            U16 | I16 => self.skip(count.saturating_mul(2)),
+            U32 | I32 | F32 => self.skip(count.saturating_mul(4)),
+            U64 | I64 | F64 => self.skip(count.saturating_mul(8)),
+            // An array of arrays is no GGUF llama.cpp reads, and refusing it
+            // keeps the walk one level deep.
+            ARRAY => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nested metadata arrays",
+            )),
+            _ => {
+                for _ in 0..count {
+                    self.skip_value(item)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// A GGUF header holding `entries`, for tests: each entry a key and either a
-/// string value or a `u32`.
+/// string value, a `u32`, or an array of strings or flags.
 #[cfg(test)]
 pub(crate) fn header_for_test(entries: &[(&str, TestValue)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -276,6 +360,12 @@ pub(crate) fn header_for_test(entries: &[(&str, TestValue)]) -> Vec<u8> {
                     string(&mut out, item);
                 }
             }
+            TestValue::Flags(items) => {
+                out.extend_from_slice(&ARRAY.to_le_bytes());
+                out.extend_from_slice(&BOOL.to_le_bytes());
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                out.extend(items.iter().map(|item| u8::from(*item)));
+            }
         }
     }
     out
@@ -286,6 +376,7 @@ pub(crate) enum TestValue {
     Str(&'static str),
     U32(u32),
     Strings(&'static [&'static str]),
+    Flags(&'static [bool]),
 }
 
 #[cfg(test)]
@@ -301,15 +392,17 @@ mod tests {
             ("qwen3.context_length", TestValue::U32(40960)),
             ("general.name", TestValue::Str("Qwen3 8B")),
             ("general.file_type", TestValue::U32(15)),
+            ("qwen3.sliding", TestValue::Flags(&[true, false])),
         ]);
-        assert_eq!(
-            read_info(&bytes[..]).unwrap(),
-            GgufInfo {
-                architecture: Some("qwen3".into()),
-                name: Some("Qwen3 8B".into()),
-                quantization: Some("Q4_K_M".into()),
-            }
-        );
+        let info = read_info(&bytes[..]).unwrap();
+        assert_eq!(info.architecture.as_deref(), Some("qwen3"));
+        assert_eq!(info.name.as_deref(), Some("Qwen3 8B"));
+        assert_eq!(info.quantization.as_deref(), Some("Q4_K_M"));
+        // The architecture's integers, before and after the general keys.
+        assert_eq!(info.number("context_length"), Some(40960));
+        assert_eq!(info.numbers("sliding"), Some(&[1, 0][..]));
+        assert_eq!(info.number("sliding"), None);
+        assert_eq!(info.number("block_count"), None);
     }
 
     #[test]
