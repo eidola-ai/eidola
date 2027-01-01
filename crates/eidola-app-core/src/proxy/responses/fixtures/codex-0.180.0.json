@@ -1,0 +1,429 @@
+{
+  "model": "eidola-test",
+  "stream": true,
+  "input": [
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project "
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000001",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Be"
+        },
+        {
+          "type": "input_text",
+          "text": "<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-onl"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000002",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<environment_context>\n  <cwd>/project/cwd</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-12-31</current_date>\n  <timezone>"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000003",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "read a.txt"
+        }
+      ]
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_1a",
+      "summary": [],
+      "content": [
+        {
+          "type": "reasoning_text",
+          "text": "\n raw reasoning one  \n"
+        }
+      ],
+      "encrypted_content": "another-server.A"
+    },
+    {
+      "type": "message",
+      "status": "completed",
+      "id": "msg_1b",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "  Looking now. \n\n",
+          "annotations": []
+        }
+      ],
+      "phase": "commentary"
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_1c",
+      "summary": [],
+      "content": null,
+      "encrypted_content": "another-server.B"
+    },
+    {
+      "type": "function_call",
+      "status": "completed",
+      "id": "fc_1",
+      "name": "exec_command",
+      "arguments": "{\"cmd\" :  \"cat a.txt\" }",
+      "call_id": "call_1"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_00000000-0000-0000-0000-000000000004",
+      "call_id": "call_1",
+      "output": "Chunk ID: ee64ab\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nhello\n"
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_2a",
+      "summary": [],
+      "content": [
+        {
+          "type": "reasoning_text",
+          "text": " raw two <|x|> \n\n"
+        }
+      ],
+      "encrypted_content": "another-server.B"
+    },
+    {
+      "type": "message",
+      "status": "completed",
+      "id": "msg_2b",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "ok. ",
+          "annotations": []
+        }
+      ],
+      "phase": "final_answer"
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000005",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "read it again"
+        }
+      ]
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_3a",
+      "summary": [],
+      "content": [
+        {
+          "type": "reasoning_text",
+          "text": "\n raw reasoning one  \n"
+        }
+      ],
+      "encrypted_content": "another-server.A"
+    },
+    {
+      "type": "message",
+      "status": "completed",
+      "id": "msg_3b",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "  Looking now. \n\n",
+          "annotations": []
+        }
+      ],
+      "phase": "commentary"
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_3c",
+      "summary": [],
+      "content": null,
+      "encrypted_content": "another-server.B"
+    },
+    {
+      "type": "function_call",
+      "status": "completed",
+      "id": "fc_3",
+      "name": "exec_command",
+      "arguments": "{\"cmd\" :  \"cat a.txt\" }",
+      "call_id": "call_3"
+    },
+    {
+      "type": "function_call_output",
+      "id": "fco_00000000-0000-0000-0000-000000000006",
+      "call_id": "call_3",
+      "output": "Chunk ID: a01b22\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nhello\n"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "exec_command",
+      "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+      "strict": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cmd": {
+            "type": "string",
+            "description": "Shell command to execute."
+          },
+          "justification": {
+            "type": "string",
+            "description": "User-facing approval question for `require_escalated`; omit otherwise."
+          },
+          "login": {
+            "type": "boolean",
+            "description": "Request login-shell startup. Omit to inherit."
+          },
+          "max_output_tokens": {
+            "type": "number",
+            "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+          },
+          "prefix_rule": {
+            "type": "array",
+            "description": "Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.",
+            "enum": [
+              "use_default",
+              "require_escalated"
+            ]
+          },
+          "shell": {
+            "type": "string",
+            "description": "Shell binary to launch. Defaults to the user's default shell."
+          },
+          "tty": {
+            "type": "boolean",
+            "description": "True allocates a PTY for the command; false or omitted uses plain pipes."
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Working directory for the command. Defaults to the turn cwd."
+          },
+          "yield_time_ms": {
+            "type": "number",
+            "description": "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
+          }
+        },
+        "required": [
+          "cmd"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "namespace",
+      "name": "message_user",
+      "description": "Ask the user questions.",
+      "tools": [
+        {
+          "type": "function",
+          "name": "request_user_input",
+          "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "questions": {
+                "type": "array",
+                "description": "Questions to show the user. Prefer 1 and do not exceed 3",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "header": {
+                      "type": "string",
+                      "description": "Short header label shown in the UI (12 or fewer chars)."
+                    },
+                    "id": {
+                      "type": "string",
+                      "description": "Stable identifier for mapping answers (snake_case)."
+                    },
+                    "options": {
+                      "type": "array",
+                      "description": "Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do n",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "description": {
+                            "type": "string",
+                            "description": "One short sentence explaining impact/tradeoff if selected."
+                          },
+                          "label": {
+                            "type": "string",
+                            "description": "User-facing label (1-5 words)."
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "description"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "question": {
+                      "type": "string",
+                      "description": "Single-sentence prompt shown to the user."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "header",
+                    "question",
+                    "options"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "namespace",
+      "name": "multi_agent_v1",
+      "description": "Tools for spawning and managing sub-agents.",
+      "tools": [
+        {
+          "type": "function",
+          "name": "close_agent",
+          "description": "Close an agent and any open descendants when they are no longer needed, and return the target agent's previous status be",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "target": {
+                "type": "string",
+                "description": "Agent id to close (from spawn_agent)."
+              }
+            },
+            "required": [
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "resume_agent",
+          "description": "Resume a previously closed agent by id so it can receive send_input and wait_agent calls.",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Agent id to resume."
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "namespace",
+      "name": "goals",
+      "description": "Tools in the goals namespace.",
+      "tools": [
+        {
+          "type": "function",
+          "name": "create_goal",
+          "description": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordin",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "objective": {
+                "type": "string",
+                "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+              },
+              "token_budget": {
+                "type": "integer",
+                "description": "Positive token budget for the new goal. Omit unless explicitly requested."
+              }
+            },
+            "required": [
+              "objective"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "function",
+          "name": "get_goal",
+          "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
+          "strict": false,
+          "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "web_search",
+      "external_web_access": false
+    }
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "reasoning": {
+    "summary": "auto"
+  },
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "prompt_cache_key": "00000000-0000-0000-0000-000000000007",
+  "client_metadata": {
+    "thread_id": "00000000-0000-0000-0000-000000000007",
+    "turn_id": "00000000-0000-0000-0000-000000000008",
+    "originator": "codex_exec",
+    "session_id": "00000000-0000-0000-0000-000000000007",
+    "root_turn_id": "00000000-0000-0000-0000-000000000008"
+  }
+}

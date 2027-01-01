@@ -296,13 +296,13 @@ fn socks_core(config: MockConfig, proxies: usize, behaviour: Behaviour) -> Socks
     t
 }
 
-/// The Record's transport for every chat completion it holds.
+/// The Record's transport for every answer asked for.
 fn completion_transports(core: &AppCore) -> Vec<Option<String>> {
     let mut rows = core
         .runtime()
         .block_on(core.list_requests(1000, 0))
         .expect("requests");
-    rows.retain(|r| r.path == "/v1/chat/completions");
+    rows.retain(|r| ["/v1/chat/completions", "/v1/responses"].contains(&r.path.as_str()));
     rows.reverse();
     rows.into_iter().map(|r| r.transport).collect()
 }
@@ -1498,14 +1498,14 @@ fn the_updater_follows_the_profiles_transport() {
 fn proxied(
     core: &AppCore,
     model: &str,
-) -> Result<eidola_app_core::proxy::route::ProxyChatResponse, AppError> {
-    let request = eidola_app_core::proxy::route::ProxyChatRequest::from_json(&serde_json::json!({
+) -> Result<eidola_app_core::proxy::route::ProxyResponse, AppError> {
+    let request = eidola_app_core::proxy::route::ProxyRequest::from_json(&serde_json::json!({
         "model": model,
-        "messages": [{"role": "user", "content": "How do tides work?"}],
+        "input": "How do tides work?",
     }))
     .expect("a request");
     core.runtime()
-        .block_on(core.proxy_chat(request, core.proxy_work().admit().expect("admitted")))
+        .block_on(core.proxy_respond(request, core.proxy_work().admit().expect("admitted")))
 }
 
 /// Expose backend `id` to the proxy.

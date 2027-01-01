@@ -6,7 +6,7 @@ Eidola is not limited to its own chat window. You can connect coding editors, wr
 
 Many third-party apps — code editors, terminal assistants, browser extensions, and custom scripts — let you plug in an "OpenAI-compatible API" by entering a base URL and an API key.
 
-Eidola's **local inference proxy** gives you exactly that endpoint right on your own computer (`http://127.0.0.1:11437` by default). Requests sent through the proxy go through Eidola's normal privacy pipeline:
+Eidola's **local inference proxy** gives tools that speak OpenAI's **Responses API** that endpoint right on your own computer (`http://127.0.0.1:11437` by default). Requests sent through the proxy go through Eidola's normal privacy pipeline:
 
 - Hosted requests still verify hardware attestation on every connection and pay with your anonymous credit tokens.
 - Requests are logged in your local **Record** so you can audit attestations and spending.
@@ -21,13 +21,28 @@ Open **Settings → Proxy** in the desktop app:
 3. **Choose on-device model availability (optional).** If you expose your local models, decide whether external tools may use only **currently loaded models**, or **all downloaded models** (which lets a request load a model into memory automatically).
 4. **Turn on "Serve requests."** Once active, point your tool at the base URL `http://127.0.0.1:11437/v1` and paste your `eid-...` API key.
 
+### What the proxy answers
+
+Tools ask for answers with `POST /v1/responses`, streamed or whole. The older Chat Completions API (`/v1/chat/completions`) is not served: in a tool that offers both, choose Responses.
+
+The proxy keeps no conversations, so a tool sends the whole conversation in `input` each time, as tools that set `store` to `false` do. It reads text messages, reasoning, and function tools with their calls and results. What a request asks for beyond that is handled in one of two ways:
+
+- **Refused, whatever the key's setting:** anything that would change the answer and that the proxy cannot do. Examples are a stored conversation (`store: true`, `previous_response_id`), images and files, a required output format, and penalties. The `400` error names the field in `param`. Spelling out a default, such as `store: false`, is accepted.
+- **Left out:** what a model can answer without, such as a hosted tool like `web_search`, or a field the API does not have. Turn on **Refuse unknown fields** for a key, or run `eidola proxy key fields <id> strict`, to have such a request refused instead.
+
+Some models take a system message only at the start of a conversation. The proxy gives such a model a later one as a user message, or refuses the request under a key that refuses unknown fields.
+
+**Continuing an answer.** An answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped.
+
+**Reasoning.** A tool that lists `reasoning.encrypted_content` in `include` gets each reasoning item's text in that field as well, so it can send the reasoning back later. Despite OpenAI's name for the field, Eidola's value is **encoded, not encrypted**: anyone who has it can read the reasoning. Treat it like the rest of the conversation.
+
 ### Prompt caching
 
 Coding agents and similar tools resend a long, growing conversation on every request. For Eidola models whose engines keep a prefix cache, the proxy lets those requests reuse the work already done on their earlier turns, which makes them faster and cheaper:
 
 - **A tool that names a cache** with OpenAI's `prompt_cache_key` field is cached automatically. Eidola never sends the tool's value: it keeps a random key of its own for each tool, model, cache name and way a prompt begins, holds it only in memory, and replaces it on the same schedule as your conversations' keys.
 - **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**, or run `eidola proxy key cache <id> auto` (`named` turns it off again; `eidola proxy key list` shows each key's ID and setting). Its requests are then grouped by how each prompt begins.
-- A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are.
+- A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are. Where the model is shown its earlier answer exactly as it wrote it, and the tool sends that answer back unchanged, the answer is included.
 
 `eidola launch opencode` has OpenCode name a cache for each session, so a launched agent is cached without that setting.
 
@@ -43,12 +58,12 @@ Requests under one key can be linked to each other by the server that answers th
 
 Each of Eidola's hosted models renders a conversation in its own prompt format, and refuses one its format cannot express. The proxy checks a request against the same rules the model's server uses before it spends credits or sends anything, and refuses one the model would refuse with a `400` error naming the field in `param`. For example:
 
-- A `system` message after the first, on Qwen3.5 and Qwen3.8, which take one only first.
+- A `system` message after the first, on Qwen3.5 and Qwen3.8, which take one only first, under a key that refuses unknown fields.
 - On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses.
 - A replayed tool call whose `name` or `arguments` its model's format cannot read, such as `arguments` that are not a JSON object.
-- On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder. A continued assistant message must directly follow a user message, tool results or a `system` message after the first.
-- Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, MiMo and DeepSeek continue one. On DeepSeek, send the `reasoning_effort` or `enable_thinking` the answer began with: the setting still chooses how the continued message is rendered.
-- `enable_thinking: false` beside a `reasoning_effort` other than `none`, or `enable_thinking: true` beside `none`, and turning reasoning off while continuing a message's reasoning. One of the two would not apply.
+- On DeepSeek, a conversation ending in an assistant message or made of one system message, and a message that spells the model's image placeholder. A continued assistant message must directly follow a user message, tool results or a `system` message after the first.
+- Continuing an `incomplete` item on a model whose answers cannot be continued exactly. Of Eidola's hosted models, MiMo and DeepSeek continue one. On DeepSeek, send the `reasoning.effort` the answer began with: the setting still chooses how the continued message is rendered.
+- Turning reasoning off while continuing an item of reasoning.
 
 ### Errors from a model's server
 
@@ -56,7 +71,7 @@ When a model's server refuses a request, the proxy answers with the server's sta
 
 ### Reasoning effort
 
-Eidola's hosted models reason before they answer at a level you can set per request with OpenAI's `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high` or `xhigh`), or switch on and off with `enable_thinking` (also read from vLLM's `chat_template_kwargs: {"enable_thinking": …}`). Without either, a model reasons at its own default. Each level runs at the model's nearest level at or above it, so a request never reasons less than it asked for:
+Eidola's hosted models reason before they answer at a level you can set per request with OpenAI's `reasoning.effort` (`none`, `minimal`, `low`, `medium`, `high` or `xhigh`). Without one, a model reasons at its own default. Each level runs at the model's nearest level at or above it, so a request never reasons less than it asked for:
 
 | Model | `none` | `minimal` | `low` | `medium` | `high` | `xhigh` | Default |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -66,9 +81,9 @@ Eidola's hosted models reason before they answer at a level you can set per requ
 | MiMo-V2.6 | off | on | on | on | on | on | on |
 | Qwen3.5 | off | on | on | on | on | on | off |
 
-MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. DeepSeek's levels are its own release's reading of OpenAI's. Any other value of `reasoning_effort` is refused. Reasoning is generated output: it is charged as completion tokens and counts toward `max_completion_tokens`.
+MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. DeepSeek's levels are its own release's reading of OpenAI's. Any other value is refused. Reasoning is generated output: it is charged as output tokens and counts toward `max_output_tokens`.
 
-On an external OpenAI-compatible backend, the proxy sends `reasoning_effort` as you wrote it, and that backend decides what it means. It refuses `enable_thinking` there, and both fields on an on-device model, because neither can say what the model's template does with them.
+On an external OpenAI-compatible backend, the proxy sends the effort as you wrote it, and that backend decides what it means. It refuses one on an on-device model, because it cannot say what the model's template does with it.
 
 ### Top-k and min-p sampling
 

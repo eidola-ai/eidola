@@ -33,9 +33,11 @@
 
 use zeroize::Zeroizing;
 
-use eidola_common::engine_protocol::{CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, encode_cache_key};
+use eidola_common::engine_protocol::{
+    CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, ContinueField, encode_cache_key,
+};
 use eidola_common::items::{self, Item};
-use eidola_common::prompt_rules::Follows;
+use eidola_common::prompt_rules::{self, Follows, PromptFormat, ReasoningEffort};
 
 use crate::turn_items::{self, Wire};
 
@@ -415,6 +417,31 @@ pub(crate) fn items_declaration(
         added,
         context_length,
     )
+}
+
+/// Whether `format`, as a request sets it, renders an answer followed by
+/// `follows` as it was generated. A model whose format is not known does not.
+pub(crate) fn keeps_answer(
+    format: Option<PromptFormat>,
+    reasoning_effort: Option<ReasoningEffort>,
+    continuation: Option<ContinueField>,
+    tools: bool,
+    follows: Follows,
+) -> bool {
+    let Some(format) = format else {
+        return false;
+    };
+    let thinking = prompt_rules::Thinking {
+        enable_thinking: None,
+        reasoning_effort,
+        continuation,
+    };
+    // What it thinks by is only asked where it would change the answer.
+    let Ok(thinks) = prompt_rules::thinking(format, thinking) else {
+        return false;
+    };
+    let thinks = thinks.unwrap_or_else(|| prompt_rules::default_thinking(format));
+    prompt_rules::keeps_answer(format, thinks != prompt_rules::Thinks::Off, tools, follows)
 }
 
 /// What a claim hands the request being written.

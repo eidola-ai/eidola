@@ -1,0 +1,137 @@
+{
+  "model": "m@e",
+  "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools yo"
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "read a.txt"
+        }
+      ]
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_1a",
+      "summary": [
+        {
+          "type": "summary_text",
+          "text": "\n raw reasoning one  \n"
+        }
+      ],
+      "encrypted_content": "another-server.A"
+    },
+    {
+      "type": "message",
+      "id": "msg_1b",
+      "role": "assistant",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "  Looking now. \n\n"
+        }
+      ],
+      "phase": "commentary"
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_1c",
+      "summary": [],
+      "encrypted_content": "another-server.B"
+    },
+    {
+      "type": "function_call",
+      "id": "fc_1",
+      "call_id": "call_1",
+      "name": "read",
+      "arguments": "{\"filePath\":\"/project/a.txt\",\"path\":\"/project/a.txt\"}",
+      "status": "completed"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_1",
+      "output": "Read file /project/a.txt, lines 1-1\n1: hello"
+    }
+  ],
+  "stream": true,
+  "max_output_tokens": 65536,
+  "store": false,
+  "prompt_cache_key": "ses_0",
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "edit",
+      "description": "Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact ",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "File to edit"
+          },
+          "oldString": {
+            "type": "string",
+            "description": "Exact text to find and replace"
+          },
+          "newString": {
+            "type": "string",
+            "description": "Text to replace oldString with (must differ from oldString)"
+          },
+          "replaceAll": {
+            "type": "boolean",
+            "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."
+          }
+        },
+        "required": [
+          "path",
+          "oldString",
+          "newString"
+        ],
+        "additionalProperties": false
+      },
+      "strict": false
+    },
+    {
+      "type": "function",
+      "name": "glob",
+      "description": "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "Glob pattern to match files against"
+          },
+          "path": {
+            "type": "string",
+            "description": "Directory to search. Defaults to the current working directory."
+          },
+          "hidden": {
+            "type": "boolean",
+            "description": "Include hidden files and directories (default: false)."
+          },
+          "limit": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "description": "Maximum number of matching files to return (default: 100)"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      },
+      "strict": false
+    }
+  ]
+}

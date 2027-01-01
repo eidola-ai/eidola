@@ -1,6 +1,13 @@
 //! The **local inference proxy** — an OpenAI-compatible surface other tools on
 //! this machine reach Eidola-served models through.
 //!
+//! One module reads and writes each API a tool may speak ([`responses`] is the
+//! Responses API): it turns the tool's body into a [`request::ProxyRequest`],
+//! whose conversation is [`eidola_common::items`], and the answer's events into
+//! the API's own. Everything between knows items only: [`contract`] holds a
+//! request to what its route takes, [`route`] sends it and pays for it, and
+//! [`answer`] reads every route's answer as items.
+//!
 //! This module is the wire contract and the space-free turn behind it. The
 //! *listener* that binds the TCP socket lives in the app
 //! (`crates/eidola-gui/AGENTS.md` → App lifecycle), because that is the process
@@ -72,9 +79,12 @@
 //! declare the cached prefix its lineage's earlier answers left. See
 //! [`crate::proxy_cache`] and [`route`].
 
+mod answer;
 pub mod contract;
 pub mod http;
 pub mod listener;
+mod request;
+mod responses;
 pub mod route;
 pub mod work;
 
@@ -226,8 +236,8 @@ pub struct ProxyKeyInfo {
     /// Whether the tool's requests that name no `prompt_cache_key` are sent
     /// under a prefix-cache key anyway ([`ProxyCaller::auto_prompt_cache`]).
     pub auto_prompt_cache: bool,
-    /// Whether the tool's requests are refused for a member Eidola's request
-    /// type does not name, rather than sent without it
+    /// Whether the tool's requests are refused for what the proxy cannot carry,
+    /// rather than sent without it
     /// ([`ProxyCaller::strict_fields`]).
     #[serde(default)]
     pub strict_fields: bool,
@@ -243,11 +253,11 @@ pub struct ProxyCaller {
     /// under a prefix-cache key anyway, scoped by how their prompt begins.
     /// Off unless the reader turned it on for this key.
     pub auto_prompt_cache: bool,
-    /// Whether a member of the tool's request that Eidola's request type does
-    /// not name refuses the request, naming the member (`true`), or is dropped
-    /// from what is sent. Dropped unless the reader turned this on for this
-    /// key. A member that would change the answer if it were honored is
-    /// refused either way ([`super::contract`]).
+    /// Whether what the proxy cannot carry of the tool's request (a member
+    /// unknown to its API, a hosted tool) refuses the request, naming it
+    /// (`true`), or is left out of what is sent. Left out unless the reader
+    /// turned this on for this key. What would change the answer if it were
+    /// honored is refused either way ([`super::responses`]).
     pub strict_fields: bool,
     /// The proxy cache store's epoch, read **before** the key's row was:
     /// every forget that could withdraw what the row granted — its
@@ -613,8 +623,8 @@ impl Inner {
         Ok(wrote)
     }
 
-    /// Set whether a live key's requests are refused for a member Eidola's
-    /// request type does not name, rather than sent without it.
+    /// Set whether a live key's requests are refused for what the proxy cannot
+    /// carry, rather than sent without it.
     pub(crate) async fn set_proxy_key_strict_fields(
         &self,
         id: &str,
@@ -803,18 +813,18 @@ impl AppCore {
     /// callers ([`work::Ticket::caller_left`]). No turn starts without one of
     /// this core's own, so the full shutdown's drain sees every proxied turn
     /// there is.
-    pub async fn proxy_chat(
+    pub async fn proxy_respond(
         &self,
-        request: route::ProxyChatRequest,
+        request: route::ProxyRequest,
         ticket: work::Ticket,
-    ) -> Result<route::ProxyChatResponse, AppError> {
+    ) -> Result<route::ProxyResponse, AppError> {
         self.counted(&ticket)?;
         let inner = self.inner.clone();
         // Held by this await, so it closes when the caller stops waiting:
         // what the turn watches to drop a request nothing is owed for.
         let (caller, _waiting) = tokio::sync::mpsc::channel(1);
         self.runtime
-            .spawn(async move { Box::pin(inner.proxy_chat(request, caller, ticket)).await })
+            .spawn(async move { Box::pin(inner.proxy_respond(request, caller, ticket)).await })
             .await
             .map_err(join_err)?
     }
@@ -829,14 +839,14 @@ impl AppCore {
     /// is read to its end (silence bounded) for nobody. What a vanished caller
     /// loses there is delivery, never the accounting. A turn that owes nothing
     /// ends with its caller, its upstream request dropped.
-    pub async fn proxy_chat_stream(
+    pub async fn proxy_respond_stream(
         &self,
-        request: route::ProxyChatRequest,
+        request: route::ProxyRequest,
         sender: tokio::sync::mpsc::Sender<route::ProxyStreamEvent>,
         ticket: work::Ticket,
     ) -> Result<(), AppError> {
         self.counted(&ticket)?;
-        self.spawn_proxy_chat_stream(request, sender, ticket)
+        self.spawn_proxy_respond_stream(request, sender, ticket)
             .await
             .map_err(join_err)?
     }
@@ -860,19 +870,20 @@ impl AppCore {
         }
     }
 
-    /// Start [`Self::proxy_chat_stream`]'s turn holding `ticket` as
-    /// [`Self::proxy_chat`] does, and hand back its task. The task holds the
+    /// Start [`Self::proxy_respond_stream`]'s turn holding `ticket` as
+    /// [`Self::proxy_respond`] does, and hand back its task. The task holds the
     /// core's internals and never the `AppCore` itself, so a turn left running
     /// does not keep the core from closing.
-    pub(crate) fn spawn_proxy_chat_stream(
+    pub(crate) fn spawn_proxy_respond_stream(
         &self,
-        request: route::ProxyChatRequest,
+        request: route::ProxyRequest,
         sender: tokio::sync::mpsc::Sender<route::ProxyStreamEvent>,
         ticket: work::Ticket,
     ) -> tokio::task::JoinHandle<Result<(), AppError>> {
         let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { Box::pin(inner.proxy_chat_stream(request, sender, ticket)).await })
+        self.runtime.spawn(async move {
+            Box::pin(inner.proxy_respond_stream(request, sender, ticket)).await
+        })
     }
 }
 
