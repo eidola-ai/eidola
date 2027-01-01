@@ -369,7 +369,8 @@ fn another_participants_traces_never_reach_this_turn() {
 
 /// The same rule for a round's **narration**: Ada's words beside her call come
 /// back to Ada with the call, and reach Bo neither as narration nor any other
-/// way — he reads her post. Her reasoning reaches nobody.
+/// way — he reads her post. Her reasoning goes back to her alone, and only for
+/// the rest of the turn it was thought in.
 #[test]
 fn another_participants_narration_never_reaches_this_turn() {
     use chat_harness::{NARRATION, NARRATION_REASONING};
@@ -415,7 +416,8 @@ fn another_participants_narration_never_reaches_this_turn() {
         assert_eq!(bodies[3]["messages"][2]["role"], "assistant");
         assert_eq!(bodies[3]["messages"][2]["content"], NARRATION);
         assert!(bodies[3]["messages"][2].get("tool_calls").is_some());
-        for body in &bodies[1..] {
+        assert!(bodies[1].to_string().contains(NARRATION_REASONING));
+        for body in &bodies[2..] {
             assert!(!body.to_string().contains(NARRATION_REASONING), "{body}");
         }
     });

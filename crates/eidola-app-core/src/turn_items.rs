@@ -133,14 +133,28 @@ pub(crate) fn set_tokens(item: &mut Item, lengths: Option<TokenLengths>) {
     }
 }
 
-/// A finished tool round as later requests carry it: without its reasoning,
-/// and with its calls' arguments as they ran
-/// ([`crate::canonical_argument_text`]).
+/// A finished tool round as the rest of its turn sends it through `wire`, with
+/// its calls' arguments as they ran ([`crate::canonical_argument_text`]).
+///
+/// Eidola's engines are given the round whole: a model goes on from what it
+/// was thinking when it called, and the request extends what the engine has
+/// just generated. Every other backend is given it without the reasoning
+/// ([`sent_back`]). An external one may refuse the member that would carry it,
+/// and an on-device engine's small context window (`LOCAL_CONTEXT_TOKENS`) is
+/// kept for the conversation.
+pub(crate) fn sent_on(round: &[Item], wire: Wire) -> Vec<Item> {
+    match wire {
+        Wire::Items => round.iter().cloned().map(canonical_call).collect(),
+        Wire::Chat => sent_back(round),
+    }
+}
+
+/// A finished tool round as later turns send it: without its reasoning, and
+/// with its calls' arguments as they ran ([`crate::canonical_argument_text`]).
 ///
 /// Token lengths say that the items render to the tokens that were generated,
 /// which a round sent without its reasoning does not. They are left out with
-/// it, so what is sent is the same whether the round is this turn's or read
-/// from storage (`db::TRACE_BLOCK_COLUMNS` applies the same rule).
+/// it, and `db::TRACE_BLOCK_COLUMNS` reads a stored round by the same rule.
 pub(crate) fn sent_back(round: &[Item]) -> Vec<Item> {
     let reasoned = round.iter().any(is_reasoning);
     let mut items: Vec<Item> = round
@@ -543,6 +557,20 @@ mod tests {
             sent[2].tokens().is_none(),
             "another text than was generated"
         );
+    }
+
+    /// The rest of a turn sends a round whole to Eidola's engines, and without
+    /// its reasoning to any other.
+    #[test]
+    fn a_round_goes_on_whole_only_to_eidolas_engines() {
+        let round = interleaved();
+        let whole = sent_on(&round, Wire::Items);
+        assert_eq!(values(&whole[..4]), values(&round[..4]));
+        // The call given no arguments ran with an empty object.
+        assert_eq!(values(&whole)[4]["arguments"], "{}");
+        assert!(whole[4].tokens().is_none() && whole[5].tokens().is_some());
+        let without = sent_on(&round, Wire::Chat);
+        assert_eq!(values(&without), values(&sent_back(&round)));
     }
 
     /// Where the backend is not Eidola's, what a chat completion cannot say is

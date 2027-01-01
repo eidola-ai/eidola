@@ -837,3 +837,48 @@ fn an_interior_prefix_also_needs_its_window_or_recurrent_state() {
         assert_eq!(!refused, admitted, "{what}");
     }
 }
+
+/// An anchor's prompt is still held after later requests have gone on past it: a tool
+/// loop's rounds each extend the one before, and the next turn, which leaves their
+/// reasoning out, declares the first round's prompt and parts from them where it ends.
+#[test]
+fn an_anchor_outlives_the_requests_that_extend_it() {
+    let geometry = || {
+        Geometry::default()
+            .vocab(VOCAB)
+            .block_size(16)
+            .num_blocks(512)
+            .slots(8)
+            .drafts(3)
+    };
+    for (what, spec) in [
+        ("sliding windows", mimo_like_spec(geometry(), 40, 70)),
+        ("recurrent state", qwen_like_spec(geometry(), 64)),
+    ] {
+        let mut h = Harness::new(spec, sched(false), MockConfig::default());
+        let mut rng = TestRng(78);
+        let anchor = rng.tokens(900, VOCAB);
+        let g = SamplingParams::greedy();
+        h.submit(request(1, anchor.clone(), g, 4, case_scope(1)));
+        h.run();
+        let mut round = anchor.clone();
+        for id in 2..5 {
+            let required = declarable_cached_tokens(round.len() as u64);
+            round.extend(rng.tokens(600, VOCAB));
+            h.submit(requiring(id, round.clone(), 4, case_scope(1), required));
+            h.run();
+            let finished = h.finished.get(&id);
+            assert_ne!(finished, Some(&FinishReason::CachedPrefixMissing), "{what}");
+        }
+        h.flush();
+        let mut next = anchor.clone();
+        next.push((round[900] + 1) % VOCAB);
+        next.extend(rng.tokens(90, VOCAB));
+        let required = declarable_cached_tokens(900);
+        h.submit(requiring(9, next, 4, case_scope(1), required));
+        h.run();
+        let finished = h.finished.get(&9);
+        assert!(finished.is_some(), "{what}");
+        assert_ne!(finished, Some(&FinishReason::CachedPrefixMissing), "{what}");
+    }
+}
