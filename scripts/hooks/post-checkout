@@ -1,0 +1,275 @@
+#!/bin/sh
+# Seed Cargo caches for a new linked worktree on macOS. Copy this file into
+# Git's hooks directory once per clone. Only use it with trusted worktrees.
+# EIDOLA_SEED_TARGET=0 disables this. Use "verbose" for decisions and errors.
+# Never seed on a branch switch, path restore or initial clone.
+case "$1" in ''|*[!0]*) exit 0 ;; esac
+[ "$3" = 1 ] && [ -f .git ] && [ ! -L .git ] || exit 0
+[ "${EIDOLA_SEED_TARGET:-}" != 0 ] && [ -x /usr/bin/python3 ] || exit 0
+
+# These caches are optional. Even an interpreter or system call failure must not fail Git.
+/usr/bin/python3 -I - "$2" <<'PY' || :
+import ctypes
+from collections import deque
+from contextlib import ExitStack
+import fcntl
+import hashlib
+from itertools import groupby
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+if sys.platform != 'darwin':
+    sys.exit(0)
+
+ROOT = Path.cwd()
+DEVICE = ROOT.stat().st_dev
+HEAD = sys.argv[1].encode()
+PROFILES = ('debug', 'release', 'mobile', 'docker-dev')
+CACHES = ('deps', '.fingerprint', 'build', 'incremental')
+LOCKS = ('.cargo-build-lock', '.cargo-lock', '.cargo-artifact-lock')
+
+
+def log(target, message):
+    if os.environ.get('EIDOLA_SEED_TARGET') == 'verbose':
+        print(f'eidola {target}:', message, file=sys.stderr)
+
+
+def git(*args):
+    return subprocess.check_output(['/usr/bin/git', *args], stderr=subprocess.DEVNULL, timeout=15)
+
+
+def local_dir(path):
+    try:
+        s = path.lstat()
+        return stat.S_ISDIR(s.st_mode) and s.st_dev == DEVICE and s.st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def local_workspace(tree, workspace):
+    # Check every ancestor of a nested target before looking through it.
+    if not local_dir(tree):
+        return False
+    for part in workspace.parts:
+        tree = tree / part
+        if not local_dir(tree) or os.path.lexists(tree / '.git'):
+            return False
+    return True
+
+
+def inputs(tree, workspace):
+    result = []
+    for name in ('rust-toolchain.toml', workspace / 'Cargo.lock'):
+        path = tree / name
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(path)
+        result.append(hashlib.sha256(path.read_bytes()).digest())
+    return result
+
+
+def profiles(target):
+    # Only Cargo profiles, including cross builds like wasm32-unknown-unknown.
+    # Never copy the whole target: it can contain signing files and other worktrees.
+    bases = [target] + [p for p in target.iterdir() if p.name.count('-') >= 2 and local_dir(p)]
+    result = []
+    for base in bases:
+        for name in PROFILES:
+            profile = base / name
+            if (local_dir(profile) and local_dir(profile / 'deps')
+                    and local_dir(profile / '.fingerprint') and (profile / '.cargo-lock').is_file()):
+                result.append(profile)
+    return result
+
+
+def successes(dirs):
+    # Cargo writes a unit's fingerprint on success and truncates it on rebuild.
+    for profile in dirs:
+        for unit in (profile / '.fingerprint').iterdir():
+            if not local_dir(unit):
+                continue
+            for metadata in unit.glob('*.json'):
+                try:
+                    marker = metadata.with_suffix('').lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(marker.st_mode) and marker.st_size:
+                    yield marker.st_mtime_ns
+
+
+def ancestors(start, parents):
+    # Shortest number of parent edges, including second parents of merges.
+    distance = {start: 0}
+    queue = deque([start])
+    while queue:
+        child = queue.popleft()
+        for parent in parents.get(child, ()):
+            if parent not in distance:
+                distance[parent] = distance[child] + 1
+                queue.append(parent)
+    return distance
+
+
+def ranked_sources(target):
+    expected = inputs(ROOT, target.parent)
+    candidates = []
+    for entry in git('worktree', 'list', '--porcelain', '-z').split(b'\0\0'):
+        fields = dict(line.partition(b' ')[::2] for line in entry.split(b'\0'))
+        if b'HEAD' not in fields or b'prunable' in fields or b'bare' in fields:
+            continue
+        tree = Path(os.fsdecode(fields[b'worktree']))
+        if tree == ROOT or not local_workspace(tree, target.parent) or not local_dir(tree / target):
+            continue
+        try:
+            dirs = profiles(tree / target)
+            if dirs:
+                mismatch = tuple(a != b for a, b in zip(expected, inputs(tree, target.parent)))
+                candidates.append((tree, fields[b'HEAD'], dirs, mismatch))
+        except (OSError, ValueError):
+            continue
+    if not candidates:
+        return
+
+    history = git('rev-list', '--parents', HEAD, *{c[1] for c in candidates}, '--')
+    parents = dict((oid, ps) for oid, *ps in map(bytes.split, history.splitlines()))
+    here = ancestors(HEAD, parents)
+    ranked = []
+    for tree, oid, dirs, mismatch in candidates:
+        there = ancestors(oid, parents)
+        common = here.keys() & there.keys()
+        if common:
+            distance = min(here[c] + there[c] for c in common)
+            ranked.append(((*mismatch, distance), tree, oid, dirs))
+
+    # Only scan all timestamps when breaking a tie.
+    def newest(item):
+        try:
+            return max(successes(item[3]), default=0)
+        except OSError:
+            return 0
+
+    for _, group in groupby(sorted(ranked), key=lambda item: item[0]):
+        tied = list(group)
+        if len(tied) > 1:
+            tied.sort(key=newest, reverse=True)
+        yield from tied
+
+
+def lock_profiles(stack, dirs):
+    # Older Cargo uses .cargo-lock alone. Hold every existing lock through cloning.
+    for profile in dirs:
+        for name in LOCKS:
+            try:
+                fd = os.open(profile / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                if name == '.cargo-lock':
+                    raise
+                continue
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(profile / name)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+# Darwin <sys/clonefile.h> and <sys/stdio.h>. Recursive copyfile cannot force
+# cloning. Use clonefile per regular file, with no byte-copy fallback.
+libc = ctypes.CDLL(None, use_errno=True)
+CLONE_NOFOLLOW_ANY = 0x0008
+RENAME_EXCL = 0x0004
+RENAME_NOFOLLOW_ANY = 0x0010
+for call in (libc.clonefile, libc.renamex_np):
+    call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    call.restype = ctypes.c_int
+
+
+def checked(call, src, dst, flags):
+    if call(os.fsencode(src), os.fsencode(dst), flags):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), src)
+
+
+def clone_dir(src, dst):
+    os.mkdir(dst)
+    with os.scandir(src) as entries:
+        for entry in entries:
+            new = os.path.join(dst, entry.name)
+            if entry.name == '.git':
+                raise ValueError(entry.path)
+            if entry.is_file(follow_symlinks=False):
+                checked(libc.clonefile, entry.path, new, CLONE_NOFOLLOW_ANY)
+            elif entry.is_dir(follow_symlinks=False) and local_dir(Path(entry.path)):
+                clone_dir(entry.path, new)
+            else:
+                raise ValueError(entry.path)  # Never transplant symlinks or special files.
+
+
+def seed(tree, target, dirs):
+    source = tree / target
+    with tempfile.TemporaryDirectory(prefix='.eidola-seed-', dir=ROOT) as temp:
+        staged = Path(temp) / 'target'
+        staged.mkdir()
+        tag = source / 'CACHEDIR.TAG'
+        if tag.is_file() and not tag.is_symlink():
+            checked(libc.clonefile, tag, staged / tag.name, CLONE_NOFOLLOW_ANY)
+        for profile in dirs:
+            dest = staged / profile.relative_to(source)
+            dest.mkdir(parents=True)
+            for cache in CACHES:
+                src = profile / cache
+                if local_dir(src):
+                    clone_dir(str(src), str(dest / cache))
+        # Don't follow a swapped parent or replace a target created during the clone.
+        checked(libc.renamex_np, staged, ROOT / target, RENAME_EXCL | RENAME_NOFOLLOW_ANY)
+
+
+def seed_target(target):
+    if not local_workspace(ROOT, target.parent) or os.path.lexists(ROOT / target):
+        return
+    if git('ls-files', '-z', '--', target):
+        return
+    git('check-ignore', '-q', '--', f'{target}/debug/deps/')
+    for score, tree, oid, dirs in ranked_sources(target):
+        with ExitStack() as stack:
+            try:
+                lock_profiles(stack, dirs)
+                if git('ls-tree', '-z', oid, '--', target):
+                    continue
+                if not any(successes(dirs)) or not any(any((p / 'deps').iterdir()) for p in dirs):
+                    continue
+            except (OSError, ValueError) as exc:
+                log(target, f'skipping {tree!s} ({exc})')
+                continue
+            log(target, f'cloning from {tree} (toolchain match={not score[0]}, '
+                f'lockfile match={not score[1]}, distance={score[2]})')
+            try:
+                seed(tree, target, dirs)
+            except ValueError as exc:
+                log(target, f'unsafe cache entry, skipping {exc}')
+                continue
+            log(target, 'ready')
+            return
+    log(target, 'no eligible local cache')
+
+
+def main():
+    if any(os.getenv(key) for key in ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR')):
+        return
+    if git('rev-parse', 'HEAD').strip() != HEAD:
+        return
+    # Independent Cargo workspaces share the toolchain but have their own
+    # lockfiles. A missing, busy or unusable cache must not block the other.
+    for target in (Path('target'), Path('crates/devtools/target')):
+        try:
+            seed_target(target)
+        except Exception as exc:
+            log(target, f'left unseeded ({exc})')
+
+
+try:
+    main()
+except Exception as exc:
+    log('targets', f'left unseeded ({exc})')
+PY

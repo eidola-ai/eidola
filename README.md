@@ -32,6 +32,8 @@ The Rust toolchain version is pinned in `rust-toolchain.toml` (the Rust of the p
 
 All Rust workspace packages live under `crates/`, including the code generation binary `generate-openapi` and operational utilities such as `tinfoil-shim-mock` and `measure-enclave`. `crates/devtools/` is its own small workspace, excluded from the main one, that version-pins upstream Rust-based dev tools — `just`, the [rumdl](https://rumdl.dev/) markdown linter, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) — in its own `Cargo.lock`; `.envrc` builds them and direnv exposes them on `PATH`. `just check` runs rumdl and cargo-deny, and `just lint-md-fix` applies auto-fixes.
 
+On macOS, we recommend the optional [post-checkout hook](scripts/hooks/post-checkout) for parallel Git worktrees, especially when running multiple coding agents. It uses APFS copy-on-write to seed `target/` and `crates/devtools/target/` independently from other worktrees on the same volume. Enable it only if you trust their build artifacts. From the main checkout, `cp -nv scripts/hooks/post-checkout .git/hooks/` installs it in Git’s default hooks directory without replacing an existing hook.
+
 ### Run a separate development profile
 
 Leave your installed Eidola running. In a development shell, select an absolute directory for the build from this checkout.
