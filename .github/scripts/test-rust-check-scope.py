@@ -32,6 +32,9 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(scope.plan([], full=True), {"oci": True, "markdown": True})
         self.assertTrue(scope.plan(["crates/a/AGENTS.md"])["markdown"])
         self.assertTrue(scope.plan([".rumdl.toml"])["markdown"])
+        for path in ("crates/devtools/Cargo.toml", "crates/devtools/Cargo.lock", "rust-toolchain.toml"):
+            with self.subTest(path=path):
+                self.assertTrue(scope.plan([path])["markdown"])
         self.assertFalse(scope.plan(["crates/a/lib.rs"])["markdown"])
 
     def test_cli_nul_paths_and_full(self):

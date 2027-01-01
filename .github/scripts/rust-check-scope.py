@@ -25,7 +25,9 @@ def plan(paths, full=False):
         for path in paths
     )
     return {"oci": oci, "markdown": full or any(
-        path.endswith(".md") or path == ".rumdl.toml" for path in paths
+        # The linter is pinned in devtools and built with the pinned Rust.
+        path.endswith(".md") or path in (".rumdl.toml", "rust-toolchain.toml")
+        or path.startswith("crates/devtools/") for path in paths
     )}
 
 
