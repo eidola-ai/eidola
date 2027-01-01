@@ -156,8 +156,26 @@ impl MuseCpuExecutor {
                 last.is_none_or(|&l| l < model.config().layers.len()),
                 "the drafter reads a layer the model does not run"
             );
+            let (d, mc) = (d.config(), model.config());
+            assert_eq!(
+                (d.vocab_size, d.hidden_size),
+                (mc.vocab_size, mc.hidden_size),
+                "the drafter's vocabulary and width are not the model's"
+            );
+            assert!(
+                cfg.sampleable_vocab_size as usize >= d.top_k,
+                "the drafter keeps {} candidates of {} sampleable ids",
+                d.top_k,
+                cfg.sampleable_vocab_size
+            );
         }
         let mc = model.config();
+        assert!(
+            cfg.max_model_len as usize <= mc.max_position_embeddings,
+            "{} positions, and the model has {}",
+            cfg.max_model_len,
+            mc.max_position_embeddings
+        );
         let a = &mc.attention;
         let mut layers = [0usize; 2];
         let layer_kv = (mc.layers.iter())

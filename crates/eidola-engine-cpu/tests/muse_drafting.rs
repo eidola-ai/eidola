@@ -355,18 +355,23 @@ fn a_cancelled_neighbour_changes_nothing() {
     }
 }
 
+/// The message an executor of `rig` is refused with.
+fn refused(rig: Rig, cfg: MuseCpuExecutorConfig) -> String {
+    let build = std::panic::AssertUnwindSafe(|| MuseCpuExecutor::new(rig.model, rig.drafter, cfg));
+    let err = std::panic::catch_unwind(build).expect_err("a refused construction");
+    err.downcast_ref::<String>().cloned().unwrap_or_default()
+}
+
 #[test]
 fn a_width_past_the_drafters_block_is_refused() {
     let refused = |drafter: bool, draft_tokens| {
-        let rig = drafting(8, &[1]).remove(0);
+        let mut rig = drafting(8, &[1]).remove(0);
+        rig.drafter = rig.drafter.filter(|_| drafter);
         let cfg = MuseCpuExecutorConfig {
             draft_tokens,
             ..exec_config(8, 8)
         };
-        let drafter = rig.drafter.filter(|_| drafter);
-        let build = std::panic::AssertUnwindSafe(|| MuseCpuExecutor::new(rig.model, drafter, cfg));
-        let err = std::panic::catch_unwind(build).expect_err("a refused construction");
-        err.downcast_ref::<String>().cloned().unwrap_or_default()
+        refused(rig, cfg)
     };
     assert!(refused(true, 8).contains("the drafter's block holds 7"));
     assert!(refused(false, 1).contains("the drafter's block holds 0"));
@@ -384,6 +389,24 @@ fn redrafted(name: &str, change: impl FnOnce(&mut DrafterWeights)) -> Rig {
         drafter: Some(Arc::new(MuseDrafter::new(weights))),
         drafts: 7,
     }
+}
+
+#[test]
+fn a_drafter_the_model_cannot_serve_is_refused() {
+    let rig = drafting(8, &[1]).remove(0);
+    let cfg = |sampleable_vocab_size| MuseCpuExecutorConfig {
+        draft_tokens: 1,
+        sampleable_vocab_size,
+        ..exec_config(8, 8)
+    };
+    let top_k = rig.drafter.as_ref().unwrap().config().top_k as u32;
+    assert!(refused(rig.clone(), cfg(top_k - 1)).contains("keeps 4 candidates of 3"));
+    MuseCpuExecutor::new(rig.model.clone(), rig.drafter.clone(), cfg(top_k));
+    let other = "the drafter's vocabulary and width are not the model's";
+    let wider = redrafted(FIXTURES[0], |w| w.config.vocab_size += 1);
+    assert!(refused(wider, cfg(SAMPLEABLE)).contains(other));
+    let wider = redrafted(FIXTURES[0], |w| w.config.hidden_size += 1);
+    assert!(refused(wider, cfg(SAMPLEABLE)).contains(other));
 }
 
 /// A drafter's heads may be of another width than the model's: here twice as many of half
