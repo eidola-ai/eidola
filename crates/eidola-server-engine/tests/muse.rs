@@ -20,9 +20,9 @@ use eidola_engine_chat::json;
 use eidola_engine_chat::muse::{self, EncodeOptions};
 use eidola_engine_cpu::muse::MuseCpuExecutor;
 use eidola_engine_model::muse::MuseModel;
-use eidola_server_engine::config::env;
+use eidola_server_engine::config::{DrafterWeights, WeightsStorage, env};
 use eidola_server_engine::items::Answer;
-use eidola_server_engine::model::{LoadedModel, Served};
+use eidola_server_engine::model::{DrafterPack, LoadedModel, Served};
 use eidola_server_engine::pipeline::{self, Decoder};
 use eidola_server_engine::{items, muse_cpu_config};
 use serde_json::Value;
@@ -226,6 +226,22 @@ fn more_drafts_than_the_drafter_holds_are_refused() {
     assert!(e.contains("drafts of the model's drafter"), "{e}");
     let e = start_refused(&MUSE, &[(env::DRAFT_TOKENS, "8")]);
     assert!(e.contains("drafts of the model's drafter"), "{e}");
+}
+
+/// The node's hash of a drafter's directory is the one `scripts/test-weights-hash.sh` holds
+/// the standalone script to, over the same files.
+#[test]
+fn a_drafters_hash_is_the_scripts() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eidola-engine-model/tests/fixtures/muse_tiny_d128/drafter");
+    let mut weights = DrafterWeights {
+        dir: dir.display().to_string(),
+        sha256: "0750e4271c049122f98f8f89876acd16c47445b4ea31ef17e3cf84d83dfb49e2".into(),
+    };
+    let open = |weights: &DrafterWeights| DrafterPack::open(weights, WeightsStorage::DevWritable);
+    assert_eq!(open(&weights).unwrap().weights_hash(), weights.sha256);
+    weights.sha256 = "ab".repeat(32);
+    assert!(open(&weights).is_err());
 }
 
 /// A directory missing a file its node reads is refused, naming the file.
