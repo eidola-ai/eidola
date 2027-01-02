@@ -9,19 +9,18 @@
 //! its conversations stay out of the user's other ones. The home outlives the
 //! session so that `/resume` works, and is not in the system's temporary folder
 //! because Codex refuses one there.
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
 
-use super::{KEY, Session, program};
+use super::{KEY, Session, own_folder, program};
 
 /// The oldest whose handling of each override in [`configure`] has been checked.
 const OLDEST: program::Version = (0, 180, 0);
 
 pub fn program() -> Result<Command, String> {
-    let home = home()?;
+    // Codex requires that it exist.
+    let home = own_folder("codex")?;
     let mut agent = Command::new("codex");
     agent
         .env("CODEX_HOME", home)
@@ -31,21 +30,6 @@ pub fn program() -> Result<Command, String> {
         .env_remove("CODEX_SQLITE_HOME");
     program::check(&agent, OLDEST)?;
     Ok(agent)
-}
-
-/// The launcher's own Codex home, beside Eidola's data and not in it: no
-/// profile need be on this machine. Codex requires that it exist.
-fn home() -> Result<PathBuf, String> {
-    let home = eidola_app_core::config::default_data_dir()
-        .ok_or("could not determine the data directory for this account")?
-        .with_file_name("eidola-launch")
-        .join("codex");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&home)
-        .map_err(|e| format!("could not create {}: {e}", home.display()))?;
-    Ok(home)
 }
 
 pub fn configure(agent: &mut Command, session: &Session) {
