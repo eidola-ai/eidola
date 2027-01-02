@@ -597,6 +597,7 @@ fn serve<E: Executor>(
                     max_tokens,
                     required_cached_tokens: 0,
                     generated_spans: p.spans.clone(),
+                    resumed_prompt_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
                 })
@@ -1616,6 +1617,7 @@ mod tests {
                     max_tokens,
                     required_cached_tokens: 0,
                     generated_spans: Vec::new(),
+                    resumed_prompt_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Private,
                 })

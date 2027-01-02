@@ -22,7 +22,8 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 
 - Sliding-window layers are paged (not rings) so blocks can be shared.
 - A hit of `m` blocks needs full blocks `0..m`, attached sliding windows, and (if stateful) a snapshot at `m - 1`.
-- Keyed sequences retain windows/snapshots at three points: **branch**, **regeneration**, **continuation**.
+- Keyed sequences retain windows/snapshots at three points (**branch**, **regeneration**, **continuation**), and at a fourth the request names: `resumed_prompt_tokens`, the prompt the next turn goes on from after a tool loop.
+- Window blocks and snapshots no current point or branch needs are *superseded* and go first under pressure, to free host room if there is any, before any eviction or demotion; a wrong mark or hint may cost hits, never correctness.
 - `required_cached_tokens` checks once at first admission via side-effect-free `KvManager::lookup` before compute, promotion, or decryption.
 - Shorter hits refuse (`FinishReason::CachedPrefixMissing`) without blocking peers; never re-checked after preemption.
 - Observed cache hits never feed into pricing.
@@ -57,5 +58,5 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 cargo test -p eidola-engine
 ```
 
-- Covers `engine`, `idle_encryption`, `required_prefix`, `host_tier`, `window_chain`, `recurrent_state`, `qwen4_state`, `seam_transcripts`.
+- Covers `engine`, `idle_encryption`, `required_prefix`, `host_tier`, `window_chain`, `recurrent_state`, `qwen4_state`, `window_eviction`, `snapshot_eviction`, `seam_transcripts`.
 - Update `tests/seam_transcripts.rs` digests only with deliberate seam step-stream changes.

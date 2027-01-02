@@ -537,7 +537,7 @@ fn qwen35_step_streams_are_pinned() {
             "tight drafted",
             qwen35(48, 12),
             config(7, 64, true),
-            "d3e42df86ea057fbb780b50b9f4c6a5b",
+            "fec35179785b8998be26ea2b7558d52d",
         ),
     ];
     check(&cases, 37);

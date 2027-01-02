@@ -191,6 +191,7 @@ fn released_decode_rows_equal_the_dense_forward() {
             cache: CacheScope::Private,
             required_cached_tokens: 0,
             generated_spans: Vec::new(),
+            resumed_prompt_tokens: 0,
         })
         .unwrap();
         let (mut now, mut checked, mut first) = (0, 0, None);
@@ -366,6 +367,7 @@ fn released_chat_decode_rows_equal_the_dense_forward() {
             cache: CacheScope::Private,
             required_cached_tokens: 0,
             generated_spans: Vec::new(),
+            resumed_prompt_tokens: 0,
         })
         .unwrap();
         let (mut now, mut checked, mut first) = (0, 0, None);
@@ -474,6 +476,7 @@ fn follow(model: Arc<DsModel>, tokens: &[u32], prompt: usize, steps: usize, samp
         cache: CacheScope::Private,
         required_cached_tokens: 0,
         generated_spans: Vec::new(),
+        resumed_prompt_tokens: 0,
     })
     .unwrap();
     let t = std::time::Instant::now();
