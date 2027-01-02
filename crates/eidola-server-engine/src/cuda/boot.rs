@@ -17,21 +17,25 @@ use std::sync::Arc;
 use eidola_engine::executor::Executor;
 use eidola_engine_cuda::deepseek::{DsCudaExecutor, DsCudaExecutorConfig};
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs};
+use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseCudaExecutorConfig};
 use eidola_engine_cuda::qwen::{QwenCudaExecutor, QwenCudaExecutorConfig};
 use eidola_engine_cuda::qwen4::executor::{Qwen4CudaExecutor, Qwen4CudaExecutorConfig};
 use eidola_engine_cuda::{Gpu, KernelDir};
 use eidola_engine_model::deepseek::DsConfig;
+use eidola_engine_model::muse::{MuseDrafter, MuseModel};
 use eidola_engine_model::qwen::QwenModel;
 use eidola_engine_model::qwen4::Qwen4Model;
 use eidola_engine_model::safetensors::WeightSet;
 
 use super::{
-    DEEPSEEK_DEVICES, DEVICE_ORDINAL, QWEN_PROFILE, QWEN4_PROFILE, check_qwen4_scratch,
-    deepseek_config, mimo_config, open_qwen4, qwen_config, qwen4_config, qwen4_scratch_bound,
-    refused,
+    DEEPSEEK_DEVICES, DEVICE_ORDINAL, MUSE_PROFILE, QWEN_PROFILE, QWEN4_PROFILE, check_muse_device,
+    check_qwen4_scratch, deepseek_config, mimo_config, muse_config, muse_dims, open_qwen4,
+    qwen_config, qwen4_config, qwen4_scratch_bound, refused,
 };
 use crate::BootError;
-use crate::config::{CacheConfig, DeviceBudgets, GpuCc, Sizing, env};
+use crate::config::{
+    CacheConfig, Config, DeviceBudgets, DraftSteps, ExecutorConfig, GpuCc, Sizing, env,
+};
 use crate::gpu_cc::CcState;
 use crate::http::DeviceReport;
 use crate::model::{LoadedModel, Served};
@@ -47,6 +51,31 @@ pub struct CudaSettings<'a> {
     /// Whether decode steps replay captured graphs.
     pub graphs: CudaGraphs,
     pub gpu_cc: GpuCc,
+    /// The draft widths that follow the load, for a model whose width does.
+    pub draft_steps: Option<&'a DraftSteps>,
+}
+
+impl<'a> CudaSettings<'a> {
+    /// The node's, where it runs the CUDA executor.
+    pub fn of(config: &'a Config) -> Option<Self> {
+        let ExecutorConfig::Cuda {
+            kernels_dir,
+            kv_device_bytes,
+            graphs,
+            gpu_cc,
+        } = &config.executor
+        else {
+            return None;
+        };
+        Some(Self {
+            kernels_dir,
+            kv_device_bytes,
+            kv_host_bytes: config.kv_host_bytes,
+            graphs: *graphs,
+            gpu_cc: *gpu_cc,
+            draft_steps: config.draft_steps.as_ref(),
+        })
+    }
 }
 
 /// One model's part of the boot.
@@ -457,6 +486,102 @@ impl CudaBoot for Qwen4 {
     }
 }
 
+/// Muse Glimmer 1.5 on one GPU, in [`MUSE_PROFILE`], with its drafter if it drafts.
+pub struct Muse {
+    model: Arc<MuseModel>,
+    drafter: Option<MuseDrafter>,
+    sizing: Sizing,
+    config: MuseCudaExecutorConfig,
+}
+
+impl Muse {
+    /// What the executor is built with.
+    pub fn config(&self) -> &MuseCudaExecutorConfig {
+        &self.config
+    }
+}
+
+impl CudaBoot for Muse {
+    type Executor = MuseCudaExecutor<eidola_engine_cuda::muse::cuda::CudaDevice>;
+    const DEVICES: &'static [usize] = &[DEVICE_ORDINAL];
+
+    fn configure(
+        model: &LoadedModel,
+        sizing: &Sizing,
+        cache: &CacheConfig,
+        settings: &CudaSettings,
+    ) -> Result<Self, BootError> {
+        let [budget] = crate::device_budgets(model.architecture(), settings.kv_device_bytes)?;
+        let Served::Muse { model: muse } = model.served() else {
+            return Err(BootError("the loaded model is not a Muse model".into()));
+        };
+        eidola_engine_cuda::muse::executor::check_supported(muse).map_err(refused)?;
+        let drafter = model.muse_drafter(muse)?;
+        let config = muse_config(
+            muse.config(),
+            drafter.as_ref().map(MuseDrafter::config),
+            sizing,
+            settings.draft_steps,
+            cache,
+            budget,
+            settings.kv_host_bytes,
+            settings.graphs,
+            model.sampleable_vocab_size(),
+        )?;
+        Ok(Muse {
+            model: muse.clone(),
+            drafter,
+            sizing: *sizing,
+            config,
+        })
+    }
+
+    /// The budget beside the weights and the executor's working memory.
+    fn admit(&self, gpus: &[Gpu], settings: &CudaSettings) -> Result<(), BootError> {
+        let drafter = self.drafter.as_ref().map(MuseDrafter::config);
+        let dims = muse_dims(self.model.config(), drafter);
+        for (gpu, &budget) in gpus.iter().zip(settings.kv_device_bytes.as_slice()) {
+            check_muse_device(
+                &dims,
+                &self.sizing,
+                budget,
+                gpu.info().total_mem_bytes as u64,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn log(&self, device: &DeviceReport) {
+        let c = &self.config;
+        tracing::info!(
+            device = %device.name,
+            compute_capability = %device.compute_capability,
+            kv_blocks = c.num_blocks,
+            window_kv_blocks = c.window_blocks,
+            host_kv_blocks = c.host_blocks,
+            window_host_kv_blocks = c.window_host_blocks,
+            draft_tokens = c.draft_tokens,
+            draft_steps = c.draft_steps.is_some(),
+            cuda_graphs = c.graphs.as_str(),
+            profile = MUSE_PROFILE.name(),
+            "loading the model onto the device"
+        );
+    }
+
+    fn build(self, gpus: Vec<Gpu>, kernels: &KernelDir) -> Result<Self::Executor, String> {
+        let dev = eidola_engine_cuda::muse::cuda::CudaDevice::open(
+            Self::DEVICES[0],
+            kernels,
+            MUSE_PROFILE,
+        )
+        .map_err(|e| e.to_string())?;
+        let exec = MuseCudaExecutor::new(dev, &self.model, self.drafter.as_ref(), self.config)
+            .map_err(|e| e.to_string());
+        drop(gpus);
+        exec
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +599,7 @@ mod tests {
             DeepSeek::DEVICES,
             Qwen::DEVICES,
             Qwen4::DEVICES,
+            Muse::DEVICES,
         ] {
             let n = devices.len() as u32;
             assert_eq!(ask(n, on, n).map_err(|e| e.0), Ok(()));

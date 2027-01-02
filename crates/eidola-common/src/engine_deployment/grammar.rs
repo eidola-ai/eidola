@@ -208,11 +208,12 @@ pub mod caps {
     /// Speculative draft width: MiMo's MTP heads are a handful; the node also
     /// refuses more than the loaded model has.
     pub const DRAFT_TOKENS: u32 = 8;
-    /// Speculative draft width with the CUDA executor: the most MTP layers
-    /// (`num_nextn_predict_layers`, one per draft depth) an implemented
-    /// architecture ships (`crate::architecture::Shape::mtp_layers`;
-    /// MiMo-V2.6-Flash's three, `eidola-engine-cuda` `support::MTP_LAYERS`).
-    pub const CUDA_DRAFT_TOKENS: u32 = 3;
+    /// Speculative draft width with the CUDA executor: the widest any
+    /// implemented architecture drafts
+    /// (`crate::architecture::Shape::mtp_layers`; Muse Glimmer 1.5's seven).
+    /// The grammar does not know the architecture, so the node and the
+    /// deployment check each hold a model to its own.
+    pub const CUDA_DRAFT_TOKENS: u32 = 7;
     /// Admission slots: each may hold a request body of up to
     /// `engine_protocol::MAX_REQUEST_BODY_BYTES` and its parse, which
     /// [`super::check_fits`] sizes against the VM's memory.
@@ -693,13 +694,12 @@ pub fn parse_measured(
             n(env::DRAFT_TOKENS)
         )));
     }
-    // The CUDA executor drafts with the model's MTP layers, one per depth:
-    // no wider than any implemented architecture ships (a deployment is held
-    // to its own architecture's width by `deployment::check_deployment`,
-    // and the node to its checkpoint's when it loads).
+    // No wider than any implemented architecture drafts. A deployment is held
+    // to its own architecture's width by `deployment::check_deployment`, and
+    // the node to its model's when it starts.
     if kind == Executor::Cuda && sizing.draft_tokens > caps::CUDA_DRAFT_TOKENS {
         return Err(ConfigError(format!(
-            "{} must be at most {} with the cuda executor (the model's MTP layers)",
+            "{} must be at most {} with the cuda executor",
             n(env::DRAFT_TOKENS),
             caps::CUDA_DRAFT_TOKENS
         )));
@@ -1257,7 +1257,7 @@ pub(super) mod tests {
         map.insert(env::KV_BLOCKS, "256".into());
         let err = parse_map(&map).unwrap_err();
         assert!(err.contains(env::KV_BLOCKS) && err.contains("cpu"), "{err}");
-        // The cuda executor drafts up to the model's three MTP layers.
+        // The cuda executor drafts up to the widest any model does.
         for k in 1..=caps::CUDA_DRAFT_TOKENS {
             let mut map = cuda.clone();
             map.insert(env::DRAFT_TOKENS, k.to_string());
@@ -1267,7 +1267,7 @@ pub(super) mod tests {
         map.insert(env::DRAFT_TOKENS, (caps::CUDA_DRAFT_TOKENS + 1).to_string());
         let err = parse_map(&map).unwrap_err();
         assert!(
-            err.contains(env::DRAFT_TOKENS) && err.contains("cuda") && err.contains("at most 3"),
+            err.contains(env::DRAFT_TOKENS) && err.contains("cuda") && err.contains("at most 7"),
             "{err}"
         );
 

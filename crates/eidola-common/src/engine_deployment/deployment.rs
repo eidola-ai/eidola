@@ -1427,7 +1427,11 @@ shim:
             if !architecture.is_implemented() {
                 continue;
             }
-            for (executor, widest) in [(Executor::Cpu, 8), (Executor::Cuda, 3)] {
+            let cuda = match architecture {
+                Architecture::MuseGlimmer15Dense30B => 7,
+                _ => 3,
+            };
+            for (executor, widest) in [(Executor::Cpu, 8), (Executor::Cuda, cuda)] {
                 let check = |k: u32| {
                     let fixture = match executor {
                         Executor::Cpu => DeploymentFixture::cpu(architecture),

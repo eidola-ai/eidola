@@ -206,10 +206,10 @@ impl core::fmt::Display for Architecture {
 /// device (`engine_deployment::check_fits` and the bounds it is built from).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
-    /// The widest draft the CUDA executor can run: the MTP layers the
+    /// The widest draft the CUDA executor serves: the MTP layers the
     /// checkpoint ships where each serves one draft depth (MiMo-V2.6's), or
-    /// the grammar's cuda cap for a drafter that runs any depth
-    /// (DeepSeek-V4.1's slots, Qwen3.8's one layer run on its own output).
+    /// the width chosen for a drafter that runs more (DeepSeek-V4.1's slots,
+    /// Qwen3.8's one layer run on its own output, Muse Glimmer 1.5's block).
     pub mtp_layers: u32,
     /// The most host bytes a live response's output keeps per token of output:
     /// its reading (`eidola-server-engine`'s `pipeline::Decoder` over this
@@ -745,8 +745,7 @@ pub const QWEN38_DENSE_27B: Shape = hybrid_shape(QWEN38_DIMS);
 const fn hybrid_shape(dims: HybridDims) -> Shape {
     Shape {
         // One MTP layer, run again on its own output for each further depth: the
-        // executor drafts at any width, and the grammar holds a CUDA draft to
-        // `caps::CUDA_DRAFT_TOKENS`.
+        // executor drafts at any width, and is tested and sized at three.
         mtp_layers: 3,
         output_bytes_per_token: 992,
         memory: MemoryModel::Hybrid(dims),
@@ -970,8 +969,7 @@ pub const QWEN4_35B_A3B_DIMS: SparseMoeDims = SparseMoeDims {
 /// Qwen4-35B-A3B's numbers on its one GPU.
 pub const QWEN4_MOE_35B_A3B: Shape = Shape {
     // One MTP layer, run again on its own output for each further depth: the
-    // executor drafts at any width, and the grammar holds a CUDA draft to
-    // `caps::CUDA_DRAFT_TOKENS`.
+    // executor drafts at any width, and is tested and sized at three.
     mtp_layers: 3,
     output_bytes_per_token: 992,
     memory: MemoryModel::SparseMoe(QWEN4_35B_A3B_DIMS),
@@ -1005,9 +1003,9 @@ pub const MUSE_GLIMMER_DIMS: SharedWindowDims = SharedWindowDims {
 
 /// Muse Glimmer 1.5 30B's numbers on its one GPU.
 pub const MUSE_GLIMMER_15_DENSE_30B: Shape = Shape {
-    // Its drafter's block holds 15 drafts; the grammar holds a CUDA draft to
-    // `caps::CUDA_DRAFT_TOKENS`.
-    mtp_layers: 3,
+    // Its drafter's block holds 15 drafts; past seven a step costs more than the
+    // further drafts save.
+    mtp_layers: 7,
     output_bytes_per_token: 992,
     memory: MemoryModel::SharedWindows(MUSE_GLIMMER_DIMS),
 };
@@ -1040,8 +1038,8 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
         output_bytes_per_token: 992,
         memory: MemoryModel::Pooled(DEEPSEEK_V41_FLASH_DIMS[0]),
     },
-    // `num_nextn_predict_layers`; the drafter has five slots, and the
-    // grammar holds a CUDA draft to `caps::CUDA_DRAFT_TOKENS`.
+    // `num_nextn_predict_layers`; the drafter has five slots, and is
+    // tested and sized at three.
     Shape {
         mtp_layers: 3,
         output_bytes_per_token: 992,
@@ -1193,10 +1191,15 @@ mod tests {
 
     /// What a deployment may ask for, by architecture.
     #[test]
-    fn every_implemented_architecture_drafts_8_on_the_cpu_and_3_on_cuda() {
+    fn every_implemented_architecture_drafts_8_on_the_cpu_and_its_own_width_on_cuda() {
         for arch in Architecture::ALL.into_iter().filter(|a| a.is_implemented()) {
             let widest = [Executor::Cpu, Executor::Cuda].map(|e| arch.max_draft_tokens(e));
-            assert_eq!(widest, [8, 3], "{arch}");
+            let cuda = if arch == Architecture::MuseGlimmer15Dense30B {
+                7
+            } else {
+                3
+            };
+            assert_eq!(widest, [8, cuda], "{arch}");
         }
     }
 
