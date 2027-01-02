@@ -32,7 +32,7 @@ The proxy keeps no conversations, so a tool sends the whole conversation in `inp
 
 Some models take a system message only at the start of a conversation. The proxy gives such a model a later one as a user message, or refuses the request under a key that refuses unknown fields.
 
-**Continuing an answer.** An answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped.
+**Continuing an answer.** An answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped. On Qwen4 and DeepSeek, an answer cut off inside a tool call is reported as incomplete too, but its items leave the half-written call out, and no item has that `status`. Send back the finished items, and the model writes the call again.
 
 **Reasoning.** A tool that lists `reasoning.encrypted_content` in `include` gets each reasoning item's text in that field as well, so it can send the reasoning back later. Despite OpenAI's name for the field, Eidola's value is **encoded, not encrypted**: anyone who has it can read the reasoning. Treat it like the rest of the conversation.
 
