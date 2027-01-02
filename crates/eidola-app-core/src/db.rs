@@ -1351,6 +1351,32 @@ pub async fn issuances_under_key(
     }
 }
 
+/// Whether this profile has asked for an issuance from `account_id` at
+/// `backend_id` that was not abandoned: one answered, or one still waiting
+/// for its answer.
+pub async fn has_issuance(
+    conn: &Connection,
+    backend_id: &str,
+    account_id: &str,
+) -> Result<bool, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT 1 FROM pre_credential \
+             WHERE type = 'issuance' AND abandoned_at IS NULL \
+               AND backend_id = ?2 AND account_id = ?1 LIMIT 1",
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut rows = stmt
+        .query((
+            Value::Text(account_id.to_string()),
+            Value::Text(backend_id.to_string()),
+        ))
+        .await
+        .map_err(AppError::db)?;
+    Ok(rows.next().await.map_err(AppError::db)?.is_some())
+}
+
 /// The credits `backend_id`'s wallet can still spend at `now` from
 /// credentials whose key lets a spend begin until at least `horizon_until`:
 /// every active

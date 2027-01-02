@@ -236,7 +236,7 @@ The app creates an account, records terms acceptance, asks to convert purchased 
 
 - **Who can see it:** The same network observers as Chat, the infrastructure in front of the account service, and the account service itself.
 - **What they see:** On the wire, encrypted traffic metadata, including that the connection goes to the account service rather than the gateway. At the account service: a random account ID (no name or email), your IP address (or a Tor exit's, over Tor), when credits are converted and in what denomination, terms acceptance, and billing requests. Never a prompt.
-- **What protects it:** Ordinary TLS to an address the attested gateway gave the app. Nothing sent here ever touches the inference path, and the app converts credits ahead of need at random intervals in a single standard denomination so conversions don't line up with requests ([Anonymous credits](anonymous-credits.md)).
+- **What protects it:** Ordinary TLS to an address the attested gateway gave the app. Nothing sent here ever touches the inference path, and the app reads the balance and converts credits ahead of need at random intervals, in a few standard sizes never sized to a request, so conversions don't line up with requests ([Anonymous credits](anonymous-credits.md)).
 
 #### Conversion
 

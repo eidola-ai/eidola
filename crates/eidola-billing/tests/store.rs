@@ -1501,3 +1501,180 @@ async fn issuance_pruning_runs_in_bounded_batches_one_session_at_a_time() {
         .await
         .unwrap();
 }
+
+/// A subscription period paid `paid` days ago that ends `ends` days from now.
+fn period(credits: i64, paid: u64, ends: i64) -> Purchase {
+    const DAY: u64 = 86_400;
+    let ends_at = Duration::from_secs(ends.unsigned_abs() * DAY);
+    Purchase {
+        purchased_at: now() - Duration::from_secs(paid * DAY),
+        expires_at: if ends < 0 {
+            now() - ends_at
+        } else {
+            now() + ends_at
+        },
+        kind: PurchaseKind::SubscriptionRenewal,
+        ..purchase("in", credits, 1_000)
+    }
+}
+
+async fn summary(f: &Fixture) -> eidola_billing::balance::BalanceSummary {
+    f.store.balance_summary(f.account).await.unwrap()
+}
+
+/// The 30-day rate of an account holding just these purchases.
+async fn rate(purchases: &[Purchase]) -> i64 {
+    let f = fixture().await;
+    for p in purchases {
+        f.store.record_purchase(f.account, p).await.unwrap();
+    }
+    summary(&f).await.subscription_grant_30d
+}
+
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_subscription_grant_is_its_current_periods_monthly_rate() {
+    // None, and a one-time purchase, which is no subscription.
+    assert_eq!(rate(&[]).await, 0);
+    assert_eq!(rate(&[purchase("cs", 5_000, 500)]).await, 0);
+
+    // A month of any length is the whole grant, also when paid late or read
+    // on its last day.
+    for (paid, ends) in [(0, 28), (10, 20), (0, 31), (30, 1), (0, 5)] {
+        assert_eq!(rate(&[period(10_000, paid, ends)]).await, 10_000);
+    }
+    // Nor does a payment stamped just before its period start add a month.
+    let mut early = period(10_000, 0, 31);
+    early.purchased_at -= Duration::from_secs(3_600);
+    assert_eq!(rate(&[early]).await, 10_000);
+    // Longer periods come to the monthly plan they equal, in either kind of
+    // year and when paid some days late.
+    for (months, paid, ends) in [
+        (2, 0, 59),
+        (2, 0, 62),
+        (3, 0, 89),
+        (3, 0, 92),
+        (6, 0, 181),
+        (6, 0, 184),
+        (12, 0, 365),
+        (12, 200, 166),
+        (12, 0, 345),
+        (24, 0, 731),
+        (36, 0, 1_095),
+    ] {
+        assert_eq!(
+            rate(&[period(10_000 * months, paid, ends)]).await,
+            10_000,
+            "{months} months over {} days",
+            paid as i64 + ends
+        );
+    }
+    // Rounded down.
+    assert_eq!(rate(&[period(10_011, 0, 365)]).await, 834);
+    // The largest grant.
+    assert_eq!(rate(&[period(i64::MAX, 0, 30)]).await, i64::MAX);
+
+    // A period that has ended is not current, and its renewal counts alone.
+    assert_eq!(rate(&[period(10_000, 31, -1)]).await, 0);
+    assert_eq!(
+        rate(&[period(10_000, 40, -10), period(12_000, 10, 20)]).await,
+        12_000
+    );
+    // Subscriptions current at once are summed, each rounded by itself.
+    assert_eq!(
+        rate(&[period(10_000, 3, 27), period(120_011, 3, 362)]).await,
+        20_000
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn conversions_leave_the_subscription_grant_and_refunds_lower_it() {
+    let f = fixture().await;
+    let p = period(10_000, 5, 25);
+    f.store.record_purchase(f.account, &p).await.unwrap();
+    assert_eq!(issue(&f, 4_000, 1).await, "issued");
+    let spent = summary(&f).await;
+    assert_eq!(spent.available, 6_000);
+    assert_eq!(spent.subscription_grant_30d, 10_000);
+    assert_eq!(spent.converted_30d, 4_000);
+
+    // A refund takes back unspent credits; releasing it returns them.
+    let request = refund(&f, &p, RefundAmount::Credits(5_000));
+    f.store.prepare_refund(&request).await.unwrap();
+    assert_eq!(summary(&f).await.subscription_grant_30d, 5_000);
+    f.store.release_refund(request.id).await.unwrap();
+    assert_eq!(summary(&f).await.subscription_grant_30d, 10_000);
+
+    // A chargeback takes what is unspent, and the converted credits stay.
+    f.store
+        .observe_dispute(f.account, &dispute(&p, 1_000, "lost"))
+        .await
+        .unwrap();
+    let disputed = summary(&f).await;
+    assert_eq!(disputed.subscription_grant_30d, 4_000);
+    assert_eq!(disputed.converted_30d, 4_000);
+}
+
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn conversions_are_counted_for_thirty_days_and_remembered_for_good() {
+    let f = fixture().await;
+    let c = f.pool.get().await.unwrap();
+    f.store
+        .record_purchase(f.account, &purchase("cs", 10_000, 1_000))
+        .await
+        .unwrap();
+    // Credits of no purchase, and a debit that is no conversion.
+    for delta in [1_000_i64, -300] {
+        c.execute(
+            "INSERT INTO credit_ledger(account_id,delta,reason) VALUES($1,$2,'manual_adjustment')",
+            &[&f.account, &delta],
+        )
+        .await
+        .unwrap();
+    }
+    let none = summary(&f).await;
+    assert_eq!((none.converted_30d, none.ever_converted), (0, false));
+
+    let converted = async |credits: i64, hours_ago: i32| {
+        c.execute(
+            "INSERT INTO credit_ledger(account_id,delta,reason,credential_key_id,credential_credits,created_at) \
+             VALUES($1,-$2::BIGINT,'credential_issuance',$3,$2,now()-make_interval(hours=>$4))",
+            &[&f.account, &credits, &f.key, &hours_ago],
+        )
+        .await
+        .unwrap();
+        let s = summary(&f).await;
+        (s.converted_30d, s.ever_converted)
+    };
+    assert_eq!(converted(70, 30 * 24 + 1).await, (0, true));
+    assert_eq!(converted(200, 30 * 24 - 1).await, (200, true));
+    // One issuance across two lots is counted whole.
+    assert_eq!(issue(&f, 10_100, 1).await, "issued");
+    assert_eq!(summary(&f).await.converted_30d, 10_300);
+
+    // Another account's conversions are its own.
+    let other = Uuid::new_v4();
+    c.execute(
+        "INSERT INTO account(id,secret_hash) VALUES($1,'test')",
+        &[&other],
+    )
+    .await
+    .unwrap();
+    let other = f.store.balance_summary(other).await.unwrap();
+    assert_eq!((other.converted_30d, other.ever_converted), (0, false));
+
+    // The issuance's row is pruned with its key; the ledger still tells.
+    c.execute("DELETE FROM credential_issuance_allocation", &[])
+        .await
+        .unwrap();
+    c.execute("DELETE FROM credential_issuance", &[])
+        .await
+        .unwrap();
+    let pruned = summary(&f).await;
+    assert_eq!(
+        (pruned.converted_30d, pruned.ever_converted),
+        (10_300, true)
+    );
+}

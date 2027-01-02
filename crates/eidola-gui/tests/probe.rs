@@ -3401,7 +3401,7 @@ fn wallet_pane_probes_cover_refresh(cx: &mut TestAppContext) {
 }
 
 /// The wallet pane's expiry summary: a notice for a meaningful amount within
-/// three days of its deadline, each deadline still ahead with what it holds
+/// seven days of its deadline, each deadline still ahead with what it holds
 /// (change still settling and unanswered conversions said apart), and what
 /// already expired unspent. A pane left open past a deadline is notified by
 /// the store's tick and moves that value from "spend by" to "expired".
@@ -3453,7 +3453,7 @@ fn wallet_pane_shows_expiring_and_expired_value(cx: &mut TestAppContext) {
         "settings/wallet/expiry/notice",
         gpui::Role::Alert,
         &format!(
-            "850,007 credits expire within 3 days, the first on {}. \
+            "850,007 credits expire within 7 days, the first on {}. \
              Credit unspent at its deadline is lost.",
             utc(cx, imminent)
         ),

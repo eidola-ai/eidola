@@ -76,12 +76,12 @@ space-error-model-not-serving = { $model } is unavailable right now: nothing is 
 # Shown in the conversation's recovery notice when a request's worst-case cost
 # is more than this app pays for one request, so that request was refused
 # before it was sent or charged. It is not a balance problem — adding credit
-# does not lift it — so the copy must not point at buying more; a shorter
+# need not lift it — so the copy must not point at buying more; a shorter
 # conversation or a different model is what lets the next press through.
 # TRANSLATORS: the promise is about the one refused request. An earlier step
 # of the same reply (a tool call, an attempt the server refused) may have been
 # sent and charged, so do not say that nothing at all was sent or charged.
-space-error-hold-exceeds-denomination = This reply could cost more than a single request is allowed to hold, so the request was not sent and nothing was charged for it. Adding credit won’t change that — try a shorter conversation or a different model.
+space-error-hold-exceeds-denomination = This reply could cost more than a single request is allowed to hold, so the request was not sent and nothing was charged for it. Adding credit may not change that — try a shorter conversation or a different model.
 # Shown in the conversation's recovery notice when the model this turn would
 # have used runs on this computer but is not one of the models added there
 # (never added, or forgotten since). Says that nothing was sent, and the ways

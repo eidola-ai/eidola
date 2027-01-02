@@ -126,9 +126,27 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 **Why it matters.** If your app converts account credit into a token and spends that token one second later, anyone watching the gateway or database can pair the linked conversion with the unlinked spend that immediately follows — linking that token's first request (and any subsequent turns sharing its prefix-cache key) back to your account.
 
-**Where things stand today.** While the desktop app or headless owner is running, [background buffering](anonymous-credits.md#fixed-denominations-and-buffering-ahead) converts $1.00 tokens ahead of need at random 10–50 minute intervals unrelated to your chat activity. However, your app still falls back to just-in-time conversion when nothing held can pay for a request — on a fresh install, after a week of inactivity, or when your remaining account balance is under $1.00. Standard $1.00 allocations keep this fallback infrequent, and CLI users can pre-allocate tokens manually with `eidola account allocate`.
+**Where things stand today.** While the desktop app or headless owner is running, [background buffering](anonymous-credits.md#fixed-denominations-and-buffering-ahead) converts tokens ahead of need at random 10–50 minute intervals unrelated to your chat activity, and converts a new account's first $2 when it sees that credit has arrived. However, your app still falls back to just-in-time conversion when nothing held can pay for a request — when your first message comes before that first conversion, after four weeks of inactivity, when a request holds more than your wallet has, or when your remaining account balance is under $1. A first message sent moments after your credit arrives is also close in time to that first conversion. Keeping a full token in reserve makes this fallback infrequent, and CLI users can pre-allocate tokens manually with `eidola account allocate`.
+
+A request too large for what your wallet holds also makes your app read your account balance, to learn the size of token it may convert, even when the request is then refused. So the account service can see that a large request was probably attempted around then, though nothing about it.
 
 Running `eidola serve` between CLI invocations gives the headless wallet the same opportunity to buffer. Starting it immediately before a request does not.
+
+### Background balance checks
+
+**Why it matters.** To keep a buffer ready, a running desktop app or headless owner reads your account balance without being asked. Each read is a signed-in request, so the account service sees that your account's app is running, and the address it connects from.
+
+**Where things stand today.** The reads come at the background loop's random times, never because of a request you make. An app in use that holds less than $8 reads about once a day, and after each restart. It reads more often while it is running low, up to every look. An app that isn't in use reads only until your account's first conversion, also about once a day. Over Tor or a proxy, the account service sees that address instead of yours.
+
+**Direction.** The account service could announce credit arriving in a way that needs no polling, but that would tell it when your app is connected.
+
+### Token sizes and the account service
+
+**Why it matters.** Your app converts credit in tokens of $1, $2, $4 or $8, and takes the facts that decide which from the account service: what your subscription grants, what your account converted recently, and whether it has ever converted ([Fixed denominations and buffering ahead](anonymous-credits.md#fixed-denominations-and-buffering-ahead)). The account service is not attested ([above](#the-unattested-account-service)), so it could misreport them to nudge one account into larger or smaller tokens than the rule gives. It also sees the size of every token an account converts, and a request too large for $1 tokens can only have come from an account that converted larger ones. That narrows the crowd such a request hides in, and an account nudged to an unusual size could stand out in it.
+
+**Where things stand today.** Whatever the account service says, the standard size is one of the four public amounts, at most $8. One amount is still open to it: when a request needs a token and the account service reports a smaller balance than the standard size, your app converts that whole balance, whatever the figure. A spend doesn't show the token's amount, unless a later request uses up what is left of it together with another token. All four are issued under one key and a spend shows neither its token's size nor its balance, so a request that fits in $1 tokens keeps the whole crowd. The limit your app puts on a model's output never depends on the size either. A wrong answer about whether an account has converted before can cause an early conversion of two $1 tokens only on a device that has received none.
+
+**Direction.** Larger requests will gain a larger crowd as more accounts convert larger tokens. Tighter upfront holds would let more requests fit in the smallest ones.
 
 ### First sight of an issuer key
 
@@ -153,7 +171,7 @@ Running `eidola serve` between CLI invocations gives the headless wallet the sam
 - **Credit left in a token when its key expires.** Because refund change stays under the spent token's original key so expired credits cannot live forever, any leftover change still unspent when a key's ten-week lifetime ends is lost ([When a key expires](anonymous-credits.md#when-a-key-expires)).
 - **A gateway crash mid-request.** If the gateway crashes between recording a spend's nullifier and writing its final refund, or is stopped before a shutdown can write it, crash recovery returns the rest of your token immediately via the provisional refund, but the single request's upfront hold is lost ([Sealed refunds and crash recovery](anonymous-credits.md#sealed-refunds-and-crash-recovery)).
 
-**Where things stand today.** Small $1.00 allocations, oldest-first spending, two-token draining, and pausing background buffering for idle wallets keep expiring leftovers small. The app shows how much of the wallet must be spent by each deadline, warns a few days before a meaningful amount reaches one, and shows what has already expired unspent. Gateway crashes are rare, and the provisional refund ensures a crash can never wipe out a token's whole balance — only the hold of the one interrupted request.
+**Where things stand today.** Small standard sizes, oldest-first spending, two-token draining, and pausing background buffering for idle wallets keep expiring leftovers small. The app shows how much of the wallet must be spent by each deadline, warns a week before a meaningful amount reaches one, and shows what has already expired unspent. Gateway crashes are rare, and the provisional refund ensures a crash can never wipe out a token's whole balance — only the hold of the one interrupted request.
 
 **Direction.** A cleaner long-term answer would be an unlinkable rollover scheme that migrates expiring change into a new epoch without linking old and new tokens, which we are interested in exploring as the protocol matures.
 

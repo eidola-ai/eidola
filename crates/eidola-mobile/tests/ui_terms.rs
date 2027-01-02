@@ -91,6 +91,9 @@ fn phone(cx: &mut TestAppContext, service: Service) -> Phone {
             BALANCES => ok(json!({
                 "available": 10_000_000,
                 "pools": [],
+                "subscription_grant_30d": 0,
+                "converted_30d": 0,
+                "ever_converted": true,
                 "terms_outstanding": service.outstanding,
                 "terms_upcoming": service.upcoming,
             })),

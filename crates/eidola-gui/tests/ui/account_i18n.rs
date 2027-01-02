@@ -402,7 +402,7 @@ fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
             "settings/wallet/expiry/notice",
             Role::Alert,
             format!(
-                "850\u{a0}000 crédits expirent dans les 3 prochains jours, le premier le {soon}. \
+                "850\u{a0}000 crédits expirent dans les 7 prochains jours, le premier le {soon}. \
                  Le crédit non dépensé à son échéance est perdu."
             ),
         ),

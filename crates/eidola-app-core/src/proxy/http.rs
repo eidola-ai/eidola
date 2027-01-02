@@ -833,11 +833,10 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer<'_> {
             Disclosure::Detail,
         ),
         // **The request, not the funding.** Its worst case is more than the
-        // wallet and one fresh credential of the denomination can pay, so no
-        // balance lets it through and the caller's way out is a smaller
-        // request (a shorter prompt, a lower `max_output_tokens`). The
-        // figures stay home: the denomination is public, the hold is this
-        // profile's.
+        // wallet and one fresh credential of the account's standard size can
+        // pay, so the caller's way out is a smaller request (a shorter
+        // prompt, a lower `max_output_tokens`). The figures stay home: both
+        // the size and the hold are this profile's.
         AppError::HoldExceedsDenomination { .. } => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",

@@ -837,7 +837,7 @@ fn a_new_credential_fills_what_the_wallet_cannot() {
 
 // ---------------------------------------------------------------------------
 // Issuance is never sized to the request (`docs/anonymous-credits.md` →
-// Issuance sizing)
+// Fixed denominations and buffering ahead)
 // ---------------------------------------------------------------------------
 
 /// A prompt whose hold on [`MockConfig::mimo_priced`]'s rates, in
@@ -998,8 +998,9 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         assert_eq!(
             mock.issuance_requests(),
             issuance_requests,
-            "nothing was asked of the account surface"
+            "no conversion was asked for"
         );
+        assert_eq!(mock.balance_reads().len(), 1, "the read that gave its size");
         assert_eq!(mock.issued_amounts(), vec![100_000]);
         assert_eq!(mock.chat_hits(), 0, "nothing was sent");
         assert_eq!(wallet_states(&core), before, "no credential was touched");
@@ -16176,8 +16177,9 @@ fn a_background_credential_is_not_spent_by_the_next_request() {
     });
 }
 
-/// No buffer is kept for a wallet that has not spent: a credential issued for
-/// it would most likely lapse unspent. Nothing is sent to the server at all.
+/// No buffer is kept for a wallet that has not spent, on an account that has
+/// converted before: a credential issued for it would most likely lapse
+/// unspent. No conversion is asked for.
 #[test]
 fn the_provisioner_keeps_no_buffer_for_a_wallet_that_has_not_spent() {
     run(|| {
@@ -16261,6 +16263,652 @@ fn the_provisioner_prefers_a_keys_early_life() {
         spend_from_a_small_credential(&core, 50_000);
         assert!(matches!(provision(&core), ProvisionOutcome::Issued { .. }));
         assert_eq!(mock.issuance_debits(), 2);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Standard sizes: a conversion's amount follows the account's facts
+// ---------------------------------------------------------------------------
+
+/// Facts that make `size` the standard size, with credit to spare.
+fn sized(size: i64) -> MockConfig {
+    MockConfig {
+        balance: 100 * DEFAULT_ALLOCATION_CREDITS,
+        account: chat_harness::AccountKnobs::granted(4 * size),
+        ..mid_epoch()
+    }
+}
+
+fn allocate(core: &AppCore, credits: i64) {
+    core.runtime()
+        .block_on(core.account_allocate("eidola", credits))
+        .expect("an explicit allocation");
+}
+
+fn read_balances(core: &AppCore) {
+    core.runtime()
+        .block_on(core.account_balances("eidola"))
+        .expect("a balance read");
+}
+
+/// Wait until the mock has debited `count` issuances.
+fn until_debited(mock: &MockServer, count: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while mock.issuance_debits() < count {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} of {count} issuances were debited",
+            mock.issuance_debits()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Long enough for a loop that would act at once to have acted.
+fn let_the_loop_act() {
+    std::thread::sleep(std::time::Duration::from_millis(700));
+}
+
+/// **Under the same facts, very different requests convert the same amount**:
+/// a one-word prompt and one holding past a dollar each convert exactly the
+/// account's standard size, and a different fact is what changes it.
+#[test]
+fn a_just_in_time_conversion_is_the_accounts_size_whatever_the_request() {
+    for size in [
+        2 * DEFAULT_ALLOCATION_CREDITS,
+        4 * DEFAULT_ALLOCATION_CREDITS,
+    ] {
+        for prompt in ["hi".to_string(), a_prompt_past_one_denomination()] {
+            run(move || {
+                let (mock, core, _dir) = setup(MockConfig {
+                    mimo_priced: true,
+                    context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
+                    ..sized(size)
+                });
+                with_account(&core);
+                core.runtime()
+                    .block_on(core.chat(prompt, MODEL.into(), None))
+                    .expect("one credential of the size pays it");
+                assert_eq!(mock.issued_amounts(), vec![size]);
+                assert_eq!(mock.hold_mismatches(), 0);
+            });
+        }
+    }
+}
+
+/// A prompt holding about `dollars` at [`MockConfig::mimo_priced`]'s rates in
+/// a window of 32 million tokens: half a credit a byte.
+fn a_prompt_holding(dollars: usize) -> String {
+    "x".repeat(dollars * 2_000_000)
+}
+
+fn a_very_wide_window(config: MockConfig) -> MockConfig {
+    MockConfig {
+        mimo_priced: true,
+        context_length: Some(32_000_000),
+        ..config
+    }
+}
+
+/// **A hold of about $5 is paid by one $8 credential when the facts allow
+/// that size, and otherwise refused with the size they do allow.** The
+/// refusal comes after the balance read that gave the size, with nothing
+/// issued, sent or touched, however large the balance.
+#[test]
+fn a_five_dollar_hold_is_paid_or_refused_by_the_accounts_size() {
+    let d = DEFAULT_ALLOCATION_CREDITS;
+    run(move || {
+        let (mock, core, _dir) = setup(a_very_wide_window(sized(8 * d)));
+        with_account(&core);
+        core.runtime()
+            .block_on(core.chat(a_prompt_holding(5), MODEL.into(), None))
+            .expect("one $8 credential pays it");
+        let hold = mock.chat_charges()[0].expect("a hold") as i64;
+        assert!((5 * d..6 * d).contains(&hold), "{hold}");
+        assert_eq!(mock.issued_amounts(), vec![8 * d]);
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+    for size in [d, 2 * d, 4 * d] {
+        run(move || {
+            let (mock, core, _dir) = setup(a_very_wide_window(sized(size)));
+            with_account(&core);
+            let err = core
+                .runtime()
+                .block_on(core.chat(a_prompt_holding(5), MODEL.into(), None))
+                .expect_err("the account's size does not pay it");
+            match err {
+                AppError::HoldExceedsDenomination { hold, denomination } => {
+                    assert_eq!(denomination, size);
+                    assert!(hold > size, "{hold}");
+                }
+                other => panic!("expected HoldExceedsDenomination, got {other:?}"),
+            }
+            assert_eq!(mock.balance_reads().len(), 1);
+            assert_eq!(mock.issuance_requests(), 0);
+            assert_eq!(mock.chat_hits(), 0);
+        });
+    }
+}
+
+/// A hold past the largest size is refused before the account service is
+/// asked anything.
+#[test]
+fn a_hold_past_the_largest_size_is_refused_without_a_balance_read() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(a_very_wide_window(sized(8 * d)));
+        with_account(&core);
+        let err = core
+            .runtime()
+            .block_on(core.chat(a_prompt_holding(9), MODEL.into(), None))
+            .expect_err("no size pays it");
+        assert!(
+            matches!(err, AppError::HoldExceedsDenomination { denomination, .. } if denomination == 8 * d),
+            "got {err:?}"
+        );
+        assert!(mock.balance_reads().is_empty());
+        assert_eq!(mock.issuance_requests(), 0);
+    });
+}
+
+/// A hold one size could pay and the balance cannot is a shortfall of
+/// balance, not the request's problem.
+#[test]
+fn a_hold_within_the_size_and_past_the_balance_is_a_shortfall() {
+    run(|| {
+        let (mock, core, _dir) = setup(a_very_wide_window(MockConfig {
+            balance: 600_000,
+            ..sized(DEFAULT_ALLOCATION_CREDITS)
+        }));
+        with_account(&core);
+        let err = core
+            .runtime()
+            .block_on(core.chat("x".repeat(1_400_000), MODEL.into(), None))
+            .expect_err("the balance does not cover it");
+        assert!(
+            matches!(err, AppError::InsufficientBalance { available, .. } if available == 600_000),
+            "got {err:?}"
+        );
+        assert_eq!(mock.issuance_requests(), 0);
+    });
+}
+
+/// **The output ceiling a request asks for is the same whatever the account
+/// is.** The gateway sees it, so it must say nothing of the account's size,
+/// its balance or the wallet: a prompt whose ceiling is stepped down to fit
+/// one $1 credential is stepped down the same for an account that converts
+/// $8, and for a wallet already holding plenty.
+#[test]
+fn the_output_ceiling_never_depends_on_the_account_or_the_wallet() {
+    let ceiling = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let d = DEFAULT_ALLOCATION_CREDITS;
+    for (size, held) in [(d, 0), (8 * d, 0), (d, 20 * d), (8 * d, 20 * d)] {
+        let ceiling = ceiling.clone();
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                mimo_priced: true,
+                context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
+                ..sized(size)
+            });
+            with_account(&core);
+            if held > 0 {
+                allocate(&core, held);
+            }
+            // Known before the request is priced, as it is in a running app.
+            read_balances(&core);
+            core.runtime()
+                .block_on(core.chat("x".repeat(1_700_000), MODEL.into(), None))
+                .expect("a turn");
+            let asked = mock.chat_bodies()[0]["max_completion_tokens"]
+                .as_u64()
+                .expect("a ceiling");
+            ceiling.lock().unwrap().push(asked);
+        });
+    }
+    assert_eq!(*ceiling.lock().unwrap(), [32_768; 4]);
+}
+
+/// **The buffer is refilled below one full size**: a wallet holding exactly
+/// one is covered, and one credit less issues, at the account's size. Two
+/// issuances are already under the key, so neither is the pair's second.
+#[test]
+fn the_buffer_is_refilled_just_under_one_size() {
+    let size = 4 * DEFAULT_ALLOCATION_CREDITS;
+    for (short, issues) in [(0, false), (1, true)] {
+        run(move || {
+            let (mock, core, _dir) = setup(sized(size));
+            spend_from_a_small_credential(&core, size / 2);
+            allocate(&core, size / 2 - short);
+            let outcome = provision(&core);
+            if issues {
+                assert!(
+                    matches!(&outcome, ProvisionOutcome::Issued { nonces } if nonces.len() == 1),
+                    "got {outcome:?}"
+                );
+                assert_eq!(
+                    mock.issued_amounts(),
+                    vec![size / 2, size / 2 - short, size]
+                );
+            } else {
+                assert_eq!(outcome, ProvisionOutcome::Covered);
+                assert_eq!(mock.issuance_debits(), 2);
+            }
+            assert_eq!(mock.balance_reads().len(), 1, "one read decides a pass");
+        });
+    }
+}
+
+/// **A covered wallet is not a reason to read the balance again**: once any
+/// read has left the size known, passes ask the account service nothing until
+/// it is too old. A wallet holding the largest size never asks at all.
+#[test]
+fn a_covered_wallet_reads_the_balance_only_when_its_size_is_not_known() {
+    let size = 4 * DEFAULT_ALLOCATION_CREDITS;
+    run(move || {
+        let (mock, core, _dir) = setup(sized(size));
+        spend_from_a_small_credential(&core, size / 2);
+        allocate(&core, size / 2);
+        for _ in 0..3 {
+            assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        }
+        assert_eq!(mock.balance_reads().len(), 1, "the first pass alone read");
+
+        core.test_set_known_size_age(std::time::Duration::ZERO);
+        assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        assert_eq!(mock.balance_reads().len(), 2, "too old: read again");
+    });
+    // The read an account surface makes serves as well.
+    run(move || {
+        let (mock, core, _dir) = setup(sized(size));
+        spend_from_a_small_credential(&core, size / 2);
+        allocate(&core, size / 2);
+        read_balances(&core);
+        assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        assert_eq!(mock.balance_reads().len(), 1);
+    });
+    run(move || {
+        let (mock, core, _dir) = setup(sized(size));
+        spend_from_a_small_credential(&core, size);
+        allocate(&core, size);
+        for _ in 0..3 {
+            assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        }
+        assert!(mock.balance_reads().is_empty(), "covered at every size");
+    });
+}
+
+/// A size known to be larger than it now is does not issue for a wallet the
+/// size now covers: the fresh read decides.
+#[test]
+fn a_fresh_read_decides_an_issuance() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let config = sized(8 * d);
+        let account = config.account.clone();
+        let (mock, core, _dir) = setup(config);
+        spend_from_a_small_credential(&core, d);
+        allocate(&core, d);
+        read_balances(&core);
+        account.set_facts(0, 0);
+        assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        assert_eq!(mock.issuance_debits(), 2);
+        assert_eq!(mock.balance_reads().len(), 2);
+    });
+}
+
+/// **What is held at once stays within three sizes**, at a larger size and in
+/// the worst case: one credit short of the threshold under an epoch just
+/// ended, so the new key's pair is issued on top of it. Later passes add
+/// nothing. The mock refunds every charge in full, so all of it is held.
+#[test]
+fn what_is_held_stays_within_three_of_a_larger_size() {
+    run(|| {
+        let size = 4 * DEFAULT_ALLOCATION_CREDITS;
+        let config = MockConfig {
+            balance: 100 * DEFAULT_ALLOCATION_CREDITS,
+            account: chat_harness::AccountKnobs::granted(4 * size),
+            ..MockConfig::default()
+        };
+        let key_swap = config.key_swap.clone();
+        let deadline = config.key_deadline.clone();
+        let (mock, core, _dir) = setup(config);
+        let (boundary, _) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
+        spend_from_a_small_credential(&core, size - 1);
+        key_swap.swap();
+        sleep_past_unix_secs(boundary);
+        assert!(matches!(provision(&core), ProvisionOutcome::Issued { .. }));
+        for _ in 0..4 {
+            assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        }
+        assert_eq!(mock.issued_amounts(), vec![size - 1, size, size]);
+        let held: i64 = active_balances(&core).iter().sum();
+        assert!(held <= 3 * size, "{held}");
+    });
+}
+
+/// Late in a key's window the next key is waited for while a tenth of the
+/// account's own size is held, and not with a credit less.
+#[test]
+fn the_late_windows_floor_follows_the_size() {
+    let size = 4 * DEFAULT_ALLOCATION_CREDITS;
+    for (held, defers) in [(size / 10, true), (size / 10 - 1, false)] {
+        run(move || {
+            let (window, calendar) =
+                KeyWindow::epoch_ending_at(now_unix_secs() + 3_600, WEEK_SECS as u64);
+            let (_mock, core, _dir) = setup(MockConfig {
+                key_window: Some(window),
+                issuer_calendar: Some(calendar),
+                ..sized(size)
+            });
+            spend_from_a_small_credential(&core, held);
+            let outcome = provision(&core);
+            if defers {
+                assert_eq!(outcome, ProvisionOutcome::Deferred);
+            } else {
+                assert!(
+                    matches!(outcome, ProvisionOutcome::Issued { .. }),
+                    "got {outcome:?}"
+                );
+            }
+        });
+    }
+}
+
+/// An account that has never converted, with `balance` credits just bought.
+fn new_account(balance: i64) -> MockConfig {
+    MockConfig {
+        balance,
+        account: chat_harness::AccountKnobs::new_account(),
+        ..mid_epoch()
+    }
+}
+
+/// **First credit is converted when it is seen, once, as two $1
+/// credentials**, although the wallet has never spent: for a $50 purchase and
+/// for a subscription whose standard size is $4 alike. The account surface's
+/// own read is what shows it; the running loop's next ordinary look is ten
+/// minutes away at least. Later reads convert nothing more, even if the
+/// account service goes on saying the account never converted.
+#[test]
+fn first_credit_is_converted_once_as_two_of_the_smallest_size() {
+    let d = DEFAULT_ALLOCATION_CREDITS;
+    for (grant, truthful) in [(0, true), (20 * d, true), (0, false)] {
+        run(move || {
+            let config = new_account(50 * d);
+            config.account.set_facts(grant, 0);
+            if !truthful {
+                config.account.set_ever_converted(Some(false));
+            }
+            let (mock, core, _dir) = setup(config);
+            with_account(&core);
+            core.start_credential_provisioner();
+            read_balances(&core);
+            until_debited(&mock, 2);
+            for _ in 0..3 {
+                read_balances(&core);
+            }
+            let_the_loop_act();
+            assert_eq!(mock.issued_amounts(), vec![d, d]);
+            assert_eq!(active_credentials(&core), vec![(d, 0), (d, 0)]);
+        });
+    }
+}
+
+/// As many whole $1 credentials as first credit covers, at most two; none for
+/// an account that has converted before, one with less than $1, or one whose
+/// terms are outstanding; and none at all where no loop is running.
+#[test]
+fn first_credit_is_converted_only_where_it_is_due() {
+    let d = DEFAULT_ALLOCATION_CREDITS;
+    let converted_by_a_read = |config: MockConfig, running: bool| {
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        if running {
+            core.start_credential_provisioner();
+        }
+        read_balances(&core);
+        let_the_loop_act();
+        mock.issued_amounts()
+    };
+    run(move || {
+        assert_eq!(converted_by_a_read(new_account(2 * d - 1), true), vec![d]);
+        assert!(converted_by_a_read(new_account(d - 1), true).is_empty());
+        assert!(converted_by_a_read(new_account(50 * d), false).is_empty());
+        let before = new_account(50 * d);
+        before.account.set_ever_converted(Some(true));
+        assert!(converted_by_a_read(before, true).is_empty());
+        let held = new_account(50 * d);
+        held.issuance.require_terms(true);
+        assert!(converted_by_a_read(held, true).is_empty());
+    });
+}
+
+/// An ordinary look finds first credit too, for a process that shows nobody
+/// a balance, but it does not ask at every look: a read that showed none
+/// stands for as long as a known size does.
+#[test]
+fn an_ordinary_look_converts_first_credit() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let config = new_account(0);
+        let account = config.account.clone();
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        for _ in 0..3 {
+            assert_eq!(provision(&core), ProvisionOutcome::Idle);
+        }
+        assert_eq!(mock.balance_reads().len(), 1);
+        account.set_available(50 * d);
+        assert_eq!(provision(&core), ProvisionOutcome::Idle);
+        assert_eq!(mock.balance_reads().len(), 1);
+        core.test_set_known_size_age(std::time::Duration::ZERO);
+        assert!(matches!(provision(&core), ProvisionOutcome::Issued { .. }));
+        assert_eq!(mock.issued_amounts(), vec![d, d]);
+        core.test_set_known_size_age(std::time::Duration::from_secs(60 * 60));
+        let reads = mock.balance_reads().len();
+        assert_eq!(provision(&core), ProvisionOutcome::Covered);
+        assert_eq!(mock.issuance_debits(), 2);
+        assert_eq!(mock.balance_reads().len(), reads, "nothing is read again");
+    });
+}
+
+/// **A first-credit pair interrupted by a lost response is finished** for a
+/// wallet that has never spent: the next look recovers the first credential
+/// and issues the second, and later looks issue nothing. A lone credential
+/// the owner converted is not one of a pair, and is never added to.
+#[test]
+fn an_interrupted_first_credit_pair_is_finished_before_any_spend() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(new_account(50 * d));
+        with_account(&core);
+        mock.issuance_knobs().lose_next(1);
+        core.runtime()
+            .block_on(core.test_provision_once("eidola"))
+            .expect_err("the first issuance's response was lost");
+        assert_eq!(mock.issued_amounts(), vec![d]);
+
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        let outcome = provision(&core);
+        assert!(
+            matches!(&outcome, ProvisionOutcome::Issued { nonces } if nonces.len() == 1),
+            "got {outcome:?}"
+        );
+        assert_eq!(mock.issued_amounts(), vec![d, d]);
+        assert_eq!(active_credentials(&core), vec![(d, 0), (d, 0)]);
+        for _ in 0..2 {
+            provision(&core);
+        }
+        assert_eq!(mock.issuance_debits(), 2);
+    });
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(new_account(50 * d));
+        with_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate("eidola", d))
+            .expect("converted by hand");
+        assert_eq!(provision(&core), ProvisionOutcome::Idle);
+        assert_eq!(mock.issued_amounts(), vec![d]);
+    });
+}
+
+/// Linking an account reads its balance, and shows first credit as any read
+/// the owner makes does.
+#[test]
+fn linking_an_account_converts_its_first_credit() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(new_account(50 * d));
+        core.start_credential_provisioner();
+        core.runtime()
+            .block_on(core.link_verified_account("eidola", "acct-linked".into(), "secret".into()))
+            .expect("linked");
+        until_debited(&mock, 2);
+        let_the_loop_act();
+        assert_eq!(mock.issued_amounts(), vec![d, d]);
+    });
+}
+
+/// **A hold past what the account's size pays is the request's problem even
+/// while the terms gate holds the account**, once a read has left the size
+/// known: accepting the terms would not pay it. One the size could pay gets
+/// the terms.
+#[test]
+fn an_oversized_hold_on_a_held_account_is_refused_for_its_size() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(a_very_wide_window(sized(2 * d)));
+        with_account(&core);
+        mock.issuance_knobs().require_terms(true);
+        read_balances(&core);
+        let refused = |dollars: usize| {
+            core.runtime()
+                .block_on(core.chat(a_prompt_holding(dollars), MODEL.into(), None))
+                .expect_err("not paid")
+        };
+        let err = refused(5);
+        assert!(
+            matches!(err, AppError::HoldExceedsDenomination { denomination, .. } if denomination == 2 * d),
+            "got {err:?}"
+        );
+        let err = refused(1);
+        assert!(
+            matches!(err, AppError::TermsAcceptanceRequired { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(mock.issuance_requests(), 0);
+    });
+}
+
+/// **A failed first conversion is not retried until something new happens**:
+/// one attempt a read, and no more until the next read.
+#[test]
+fn a_failed_first_conversion_waits_for_the_next_read() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(new_account(50 * d));
+        with_account(&core);
+        mock.issuance_knobs().refuse_with(Some(402));
+        core.start_credential_provisioner();
+        for attempt in 1..=2 {
+            read_balances(&core);
+            let_the_loop_act();
+            assert_eq!(mock.issuance_requests(), attempt, "one attempt a read");
+        }
+        mock.issuance_knobs().refuse_with(None);
+        read_balances(&core);
+        until_debited(&mock, 2);
+        let_the_loop_act();
+        assert_eq!(mock.issued_amounts(), vec![d, d]);
+    });
+}
+
+/// **A request's own read never starts a conversion beside its own**: a new
+/// account's first request converts once, just in time, with the loop
+/// running; and a read that shows the account as it was before, whose wake
+/// comes after that, adds nothing.
+#[test]
+fn a_requests_own_read_converts_nothing_beside_it() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let config = new_account(50 * d);
+        config.account.set_ever_converted(Some(false));
+        let (mock, core, _dir) = setup(config);
+        with_account(&core);
+        core.start_credential_provisioner();
+        core.runtime()
+            .block_on(core.chat("hi".into(), MODEL.into(), None))
+            .expect("a turn");
+        let_the_loop_act();
+        assert_eq!(mock.issued_amounts(), vec![d]);
+        read_balances(&core);
+        let_the_loop_act();
+        assert_eq!(mock.issued_amounts(), vec![d]);
+    });
+    // Refused for its size: the read it made wakes nothing either.
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(a_very_wide_window(new_account(50 * d)));
+        with_account(&core);
+        core.start_credential_provisioner();
+        core.runtime()
+            .block_on(core.chat(a_prompt_holding(5), MODEL.into(), None))
+            .expect_err("past the account's size");
+        let_the_loop_act();
+        assert_eq!(mock.balance_reads().len(), 1);
+        assert_eq!(mock.issuance_requests(), 0);
+    });
+}
+
+/// A request made while first credit is being converted waits for it and is
+/// paid from it, converting nothing of its own.
+#[test]
+fn a_request_during_the_first_conversion_is_paid_from_it() {
+    run(|| {
+        let d = DEFAULT_ALLOCATION_CREDITS;
+        let (mock, core, _dir) = setup(MockConfig {
+            balances_delay: std::time::Duration::from_millis(300),
+            ..new_account(50 * d)
+        });
+        with_account(&core);
+        core.start_credential_provisioner();
+        read_balances(&core);
+        // The pass holds the gate once its own read is in.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while mock.balance_reads().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "no pass was woken");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        core.runtime()
+            .block_on(core.chat("hi".into(), MODEL.into(), None))
+            .expect("a turn");
+        let_the_loop_act();
+        assert_eq!(mock.issued_amounts(), vec![d, d]);
+    });
+}
+
+/// An idle wallet reads the balance only to learn whether first credit came:
+/// never once this profile has converted, and no more once a read has said
+/// the account has.
+#[test]
+fn an_idle_wallet_reads_the_balance_only_before_its_first_conversion() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        with_account(&core);
+        allocate(&core, 100_000);
+        for _ in 0..2 {
+            assert_eq!(provision(&core), ProvisionOutcome::Idle);
+        }
+        assert!(mock.balance_reads().is_empty());
+    });
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        with_account(&core);
+        for _ in 0..3 {
+            assert_eq!(provision(&core), ProvisionOutcome::Idle);
+        }
+        assert_eq!(mock.balance_reads().len(), 1);
     });
 }
 
@@ -16454,19 +17102,19 @@ fn a_pending_issuance_is_never_retried_for_another_account() {
     });
 }
 
-/// **What is held stays within the threshold plus two allocations**, even when
+/// **What is held stays within the threshold plus two credentials**, even when
 /// a background issuance's response is lost and every retry of it fails. The
 /// lost issuance may already have been paid for, so it counts toward the
 /// buffer and nothing is issued beside it; without that, each pass whose
 /// recovery failed would convert another allocation. The mock refunds every
 /// charge in full, so everything it ever debited is still held.
 #[test]
-fn what_is_held_stays_within_the_threshold_plus_two_allocations() {
+fn what_is_held_stays_within_the_threshold_plus_two_credentials() {
     run(|| {
         let (mock, core, _dir) = setup(mid_epoch());
         spend_from_a_small_credential(&core, 100_000);
-        let bound = eidola_app_core::PROVISION_THRESHOLD_CREDITS
-            + eidola_app_core::PROVISION_CREDENTIALS_PER_KEY * DEFAULT_ALLOCATION_CREDITS;
+        let bound =
+            (1 + eidola_app_core::PROVISION_CREDENTIALS_PER_KEY) * DEFAULT_ALLOCATION_CREDITS;
 
         mock.issuance_knobs().lose_next(1);
         core.runtime()
@@ -19645,77 +20293,89 @@ fn the_undeclared_resend_never_converts() {
 /// request is cheap to hold while an engine holds its prefix and dear without
 /// it: here the declared request is paid from the wallet's one credential,
 /// the engine refuses the declaration, and the same request undeclared holds
-/// more than that credential and one fresh denomination pay together. The
-/// resend is refused with `HoldExceedsDenomination`, not the retryable
-/// `UncachedRetryUnfunded`, because an attempt free to convert would be
-/// refused too; nothing is asked of the account, no undeclared request is
+/// more than that credential and one fresh one pay together. Where an earlier
+/// balance read left the account's size known, the resend is refused with
+/// `HoldExceedsDenomination`, not the retryable `UncachedRetryUnfunded`,
+/// because an attempt free to convert would be refused too; where it is not
+/// known, the resend does not ask for it. Either way nothing is asked of the account, no undeclared request is
 /// sent, and the wallet has paid the refused declaration's fee and nothing
 /// else.
 #[test]
-fn a_resend_past_what_one_denomination_pays_is_refused_as_the_requests_problem() {
-    run(|| {
-        // A window that holds the whole conversation: a declaration past the
-        // model's window is never made.
-        let (mock, core, _dir) = setup(MockConfig {
-            context_length: Some(4_194_304),
-            ..declaring_config(ChatBehavior::StreamingWithMetadataRefund)
-        });
-        with_account(&core);
-        // One credential that pays the first turn alone.
-        let held = 2_100_000;
-        core.runtime()
-            .block_on(core.account_allocate("eidola", held))
-            .expect("an allocation");
-        let first = turn(&core, &"x".repeat(3_000_000), None, None);
-        let space = first.space_id.clone();
-        assert_eq!(active_balances(&core), vec![held]);
-        let issuances = mock.issuance_requests();
-        mock.refuse_next_declared("cached_prefix_missing");
+fn a_resend_past_what_one_credential_pays_is_refused_as_the_requests_problem() {
+    for known in [true, false] {
+        run(move || a_resend_past_what_one_credential_pays(known));
+    }
+}
 
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
-        let err = core
-            .runtime()
-            .block_on(core.chat_stream_reply(
-                "y".repeat(2_100_000),
-                MODEL.into(),
-                Some(space),
-                None,
-                tx,
-            ))
-            .expect_err("nothing could pay the request undeclared");
-
-        let bodies = mock.chat_bodies();
-        assert_eq!(bodies.len(), 2, "no undeclared request was sent");
-        assert!(declared_prefix(&bodies[1]).is_some());
-        assert_eq!(mock.declared_refusals(), 1);
-        let declared = mock.chat_charges()[1].expect("a hold") as i64;
-        assert!(declared <= held, "declared, the wallet paid it: {declared}");
-        let undeclared = undeclared_hold(&bodies[1]) as i64;
-        let left = held - chat_harness::REQUEST_FEE as i64;
-        assert!(
-            undeclared > left + DEFAULT_ALLOCATION_CREDITS,
-            "undeclared, it is past the credential and one denomination: {undeclared}"
-        );
-        match err {
-            AppError::HoldExceedsDenomination { hold, denomination } => {
-                assert_eq!(hold, undeclared);
-                assert_eq!(denomination, DEFAULT_ALLOCATION_CREDITS);
-            }
-            other => panic!("expected HoldExceedsDenomination, got {other:?}"),
-        }
-        assert_eq!(
-            mock.issuance_requests(),
-            issuances,
-            "nothing was asked of the account"
-        );
-        assert!(spending_credentials(&core).is_empty());
-        assert_eq!(
-            active_balances(&core),
-            vec![left],
-            "the refused declaration cost its fee and nothing else"
-        );
-        assert_eq!(mock.hold_mismatches(), 0);
+fn a_resend_past_what_one_credential_pays(known: bool) {
+    // A window that holds the whole conversation: a declaration past the
+    // model's window is never made.
+    let (mock, core, _dir) = setup(MockConfig {
+        context_length: Some(4_194_304),
+        ..declaring_config(ChatBehavior::StreamingWithMetadataRefund)
     });
+    with_account(&core);
+    // One credential that pays the first turn alone.
+    let held = 2_100_000;
+    core.runtime()
+        .block_on(core.account_allocate("eidola", held))
+        .expect("an allocation");
+    if known {
+        read_balances(&core);
+    }
+    let reads = mock.balance_reads().len();
+    let first = turn(&core, &"x".repeat(3_000_000), None, None);
+    let space = first.space_id.clone();
+    assert_eq!(active_balances(&core), vec![held]);
+    let issuances = mock.issuance_requests();
+    mock.refuse_next_declared("cached_prefix_missing");
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+    let err = core
+        .runtime()
+        .block_on(core.chat_stream_reply(
+            "y".repeat(2_100_000),
+            MODEL.into(),
+            Some(space),
+            None,
+            tx,
+        ))
+        .expect_err("nothing could pay the request undeclared");
+
+    let bodies = mock.chat_bodies();
+    assert_eq!(bodies.len(), 2, "no undeclared request was sent");
+    assert!(declared_prefix(&bodies[1]).is_some());
+    assert_eq!(mock.declared_refusals(), 1);
+    let declared = mock.chat_charges()[1].expect("a hold") as i64;
+    assert!(declared <= held, "declared, the wallet paid it: {declared}");
+    let undeclared = undeclared_hold(&bodies[1]) as i64;
+    let left = held - chat_harness::REQUEST_FEE as i64;
+    assert!(
+        undeclared > left + DEFAULT_ALLOCATION_CREDITS,
+        "undeclared, it is past the credential and one fresh one: {undeclared}"
+    );
+    match err {
+        AppError::UncachedRetryUnfunded => assert!(!known),
+        AppError::HoldExceedsDenomination { hold, denomination } => {
+            assert!(known);
+            assert_eq!(hold, undeclared);
+            assert_eq!(denomination, DEFAULT_ALLOCATION_CREDITS);
+        }
+        other => panic!("expected HoldExceedsDenomination, got {other:?}"),
+    }
+    assert_eq!(
+        mock.issuance_requests(),
+        issuances,
+        "nothing was asked of the account"
+    );
+    assert_eq!(mock.balance_reads().len(), reads, "nor its balance read");
+    assert!(spending_credentials(&core).is_empty());
+    assert_eq!(
+        active_balances(&core),
+        vec![left],
+        "the refused declaration cost its fee and nothing else"
+    );
+    assert_eq!(mock.hold_mismatches(), 0);
 }
 
 // ===========================================================================

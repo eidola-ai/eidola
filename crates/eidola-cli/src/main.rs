@@ -1050,7 +1050,7 @@ fn app_hint(e: &AppError) {
         }
         AppError::HoldExceedsDenomination { .. } => {
             eprintln!(
-                "hint: adding credit will not help — this request could cost more than this \
+                "hint: adding credit may not help — this request could cost more than this \
                  client pays without issuing a credential sized to it; shorten the \
                  conversation or choose another model"
             );
@@ -4498,7 +4498,7 @@ mod tests {
                 "  2030-03-19 18:46 UTC (in 2d): 850000 credits, at least 150000 of them still settling",
                 "  2030-03-26 17:46 UTC (in 9d): 1000000 credits",
                 "    plus 1000000 credits if a conversion awaiting its answer went through",
-                "notice: 850000 credits expire within 3 days, the first at 2030-03-19 18:46 UTC; \
+                "notice: 850000 credits expire within 7 days, the first at 2030-03-19 18:46 UTC; \
                  credit left unspent at its deadline is lost",
                 "expired unspent: 123000 credits, most recently at 2030-03-11 17:46 UTC",
                 "  plus up to 1000000 credits in conversions still unanswered at their deadline",
