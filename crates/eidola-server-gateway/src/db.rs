@@ -14,7 +14,7 @@ use crate::error::ServerError;
 /// The newest schema migration this gateway's queries need
 /// (`crates/eidola-schema/migrations`). Raise it with the first query that
 /// needs a later one. The gateway is not ready on a database without it.
-pub const SCHEMA_MIGRATION: i64 = 3;
+pub const SCHEMA_MIGRATION: i64 = 5;
 
 /// Check a connection out of `pool` (`eidola_postgres::checkout`: bounded and
 /// timed).
@@ -198,13 +198,15 @@ impl From<ServerError> for MintError {
 
 /// Insert a new issuer key within a serializable transaction to prevent races.
 ///
-/// The `check` callback receives, inside the transaction, every key whose
-/// `issue_from` is one of `issue_froms` (the epochs the caller needs), and
+/// The `check` callback receives, inside the transaction, every key of
+/// `domain_separator` whose `issue_from` is one of `issue_froms` (the epochs
+/// the caller needs), and
 /// returns `Ok(Some(key))` to insert or `Ok(None)` to skip. This ensures the
 /// "is a new key needed?" check and the insert are atomic, and a race lost to
 /// another instance is [`MintError::LostRace`].
 pub async fn insert_issuer_key_checked<F>(
     pool: &Pool,
+    domain_separator: &str,
     issue_froms: &[SystemTime],
     check: F,
 ) -> Result<Option<IssuerKeyRow>, MintError>
@@ -225,8 +227,8 @@ where
         .query(
             "SELECT id, private_key_enc, public_key, domain_separator, \
                     issue_from, issue_until, accept_until \
-             FROM issuer_key WHERE issue_from = ANY($1)",
-            &[&issue_froms],
+             FROM issuer_key WHERE domain_separator = $1 AND issue_from = ANY($2)",
+            &[&domain_separator, &issue_froms],
         )
         .await
         .map_err(MintError::during("query issuer_keys by epoch"))?;
@@ -264,9 +266,12 @@ where
     Ok(Some(key))
 }
 
-/// Retrieve all issuer keys that are still accepted (accept_until > now()),
-/// plus any future keys (issue_from > now()). Ordered by issue_from ASC.
-pub async fn get_valid_issuer_keys(pool: &Pool) -> Result<Vec<IssuerKeyRow>, ServerError> {
+/// Retrieve `domain_separator`'s issuer keys that are still accepted
+/// (accept_until > now()), future ones included. Ordered by issue_from ASC.
+pub async fn get_valid_issuer_keys(
+    pool: &Pool,
+    domain_separator: &str,
+) -> Result<Vec<IssuerKeyRow>, ServerError> {
     in_span(
         tracing::info_span!(
             "db.get_valid_issuer_keys",
@@ -279,9 +284,9 @@ pub async fn get_valid_issuer_keys(pool: &Pool) -> Result<Vec<IssuerKeyRow>, Ser
                 .query(
                     "SELECT id, private_key_enc, public_key, domain_separator, \
                     issue_from, issue_until, accept_until \
-             FROM issuer_key WHERE accept_until > now() \
+             FROM issuer_key WHERE domain_separator = $1 AND accept_until > now() \
              ORDER BY issue_from ASC",
-                    &[],
+                    &[&domain_separator],
                 )
                 .await
                 .map_err(|e| {

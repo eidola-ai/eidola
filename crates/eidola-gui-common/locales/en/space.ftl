@@ -161,17 +161,18 @@ space-highlight-picker-ordinal = ({ $n })
 # "Payment key" is deliberately plain: the reader needs to know the app
 # protected them, not the protocol's vocabulary.
 space-error-issuer-key-off-calendar = Eidola’s server offered a payment key that doesn’t follow the public key schedule, so this app didn’t use it. Nothing was sent and nothing was charged, and the credits you already hold still work.
-# The same notice when the server offered a different payment key for this
-# week from the one this app already saw. An honest server has one per week,
-# and a second one is what a server singling a reader out would show, so the
-# app refuses it until the next week's key. Retrying now will not help, which
-# is what the last sentence is for.
-space-error-issuer-key-second-for-epoch = Eidola’s server offered a different payment key this week from the one this app already has. An honest server uses one key per week, so this app won’t take new credits under it until next week’s key. Nothing was sent and nothing was charged, and the credits you already hold still work.
+# The same notice when the server offered a different payment key for a period
+# of the public key schedule from the one this app already saw for it. An
+# honest server has one per period, and a second one is what a server singling
+# a reader out would show, so the app refuses new credits for as long as the
+# server lists it. Retrying now will not help, which is what the last sentence
+# is for.
+space-error-issuer-key-second-for-epoch = Eidola’s server offered a different payment key from the one this app already has for the same period. An honest server uses one key per period, so this app won’t take new credits until the server’s keys match again. Nothing was sent and nothing was charged, and the credits you already hold still work.
 # The same notice when the server offered one payment key for two different
-# weeks. An honest server has a distinct key every week, and a key reused
-# across weeks would let the server swap another key in unnoticed later, so
+# periods. An honest server has a distinct key for each, and a key reused
+# across periods would let the server swap another key in unnoticed later, so
 # the app refuses it.
-space-error-issuer-key-reused = Eidola’s server offered the same payment key for two different weeks, which an honest server never does, so this app didn’t use it. Nothing was sent and nothing was charged, and the credits you already hold still work.
+space-error-issuer-key-reused = Eidola’s server offered the same payment key for two different periods, which an honest server never does, so this app didn’t use it. Nothing was sent and nothing was charged, and the credits you already hold still work.
 
 # Shown when Eidola's engine no longer held what this conversation's earlier
 # replies left in it, and the credits this app already holds cannot pay to

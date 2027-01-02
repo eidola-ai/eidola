@@ -2501,7 +2501,7 @@ mod driver {
             has_account_secret: has_account,
             account_id: has_account.then(|| "00000000-0000-7000-8000-000000000111".into()),
             account_secret: has_account.then(|| "driver-account-secret".into()),
-            domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+            domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
             appearance: eidola_app_core::config::AppearanceSetting::System,
             time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
             light_character: eidola_app_core::config::LightCharacter::Neutral,
@@ -3390,7 +3390,7 @@ mod driver {
                 eidola_gui::stores::GatewayAccount {
                     account_id: None,
                     account_secret: None,
-                    domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+                    domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
                 },
             );
         });
