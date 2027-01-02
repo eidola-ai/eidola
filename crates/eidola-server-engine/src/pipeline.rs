@@ -254,15 +254,13 @@ pub fn prepare_checked(
             }
         }
         Codec::Text { tokenizer, prompt } => {
-            if raw.is_some() {
-                return Err(NOT_TAKEN);
-            }
             let (prompt, output) = match prompt {
+                TextPrompt::DeepSeek => {
+                    render_deepseek(messages, tools, parse_tools, continuation, raw, thinks)?
+                }
+                _ if raw.is_some() => return Err(NOT_TAKEN),
                 TextPrompt::Mimo(template) => {
                     render_mimo(template, messages, tools, parse_tools, continuation, thinks)?
-                }
-                TextPrompt::DeepSeek => {
-                    render_deepseek(messages, tools, parse_tools, continuation, thinks)?
                 }
                 TextPrompt::Qwen(template) => {
                     render_qwen(template, messages, tools, parse_tools, continuation, thinks)?
@@ -480,14 +478,17 @@ pub fn deepseek_options(thinks: Option<Thinks>) -> Result<EncodeOptions, ApiErro
 /// format does not answer, and a continuation of a message that does not directly follow
 /// a message the format answers, so the prompt ends with the encoder's own generation
 /// header, followed for a continuation by the final message's data (and in thinking mode
-/// the `</think>` before a continued answer) and nothing else of the encoder's; one that
-/// does not is a failure here, never sent to the engine. The thinking setting renders on a
-/// continuation too: it picks the header, so it must be the one the answer began under.
+/// the `</think>` before a continued answer) and nothing else of the encoder's, unless it
+/// goes on in the raw text of an `unfinished` block of calls, which the encoder itself
+/// writes only after that header; one that does not is a failure here, never sent to the
+/// engine. The thinking setting renders on a continuation too: it picks the header, so it
+/// must be the one the answer began under.
 fn render_deepseek(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
     continuation: Option<ContinueField>,
+    unfinished: Option<&str>,
     thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
@@ -501,6 +502,12 @@ fn render_deepseek(
         ..deepseek_options(thinks)?
     };
     let input = ChatInput { messages, tools };
+    if let Some(raw) = unfinished {
+        let prompt = deepseek::encode_unfinished(&input, options, raw).map_err(invalid)?;
+        let output = OutputConfig::deepseek_v4_1(options.thinking, schemas);
+        let answer = ContinueField::Content.field();
+        return Ok((prompt, output.continuing_in(Some(answer))));
+    }
     let prompt = deepseek::encode(&input, options).map_err(invalid)?;
     let header = [
         deepseek::ASSISTANT_TOKEN,
@@ -735,9 +742,19 @@ pub fn render_answer(
             };
             RenderedAnswer::Qwen4(prompt.map_err(invalid)?)
         }
-        Codec::Text { .. } if unfinished.is_some() => return Err(NOT_TAKEN),
         Codec::Text { prompt, .. } => RenderedAnswer::Text(
             match prompt {
+                TextPrompt::DeepSeek => {
+                    let options = EncodeOptions {
+                        continue_final_message: continuing,
+                        ..deepseek_options(thinks)?
+                    };
+                    match unfinished {
+                        Some(raw) => deepseek::encode_unfinished(&input, options, raw),
+                        None => deepseek::encode(&input, options),
+                    }
+                }
+                _ if unfinished.is_some() => return Err(NOT_TAKEN),
                 TextPrompt::Mimo(template) => {
                     input.normalize_tool_call_arguments().map_err(invalid)?;
                     let options = RenderOptions {
@@ -746,13 +763,6 @@ pub fn render_answer(
                         continue_final_message: continuing,
                     };
                     template.render_prompt(&input, options)
-                }
-                TextPrompt::DeepSeek => {
-                    let options = EncodeOptions {
-                        continue_final_message: continuing,
-                        ..deepseek_options(thinks)?
-                    };
-                    deepseek::encode(&input, options)
                 }
                 TextPrompt::Qwen(template) => {
                     let options = qwen::RenderOptions {
@@ -845,7 +855,7 @@ struct TextReading {
     detok: Detokenizer,
     stop: StopMatcher,
     parser: OutputParser,
-    /// Bytes of text the detokenizer has given out.
+    /// Bytes of text the detokenizer has given out, after the raw text it goes on from.
     decoded: usize,
     /// Counts the tokens spent reasoning, placed by the text each completed.
     reasoning: ReasoningTokens,
@@ -901,10 +911,14 @@ impl Decoder {
 
     /// The answer goes on from `resumed`, which is read before anything new.
     pub fn resuming(mut self, resumed: Option<Resumed>) -> Self {
-        if let Some(Resumed { raw, after_calls }) = resumed
-            && let Reading::Qwen4(qwen4) = &mut self.reading
-        {
-            self.opening = qwen4.parser.resume(&raw, after_calls);
+        if let Some(Resumed { raw, after_calls }) = resumed {
+            self.opening = match &mut self.reading {
+                Reading::Text(text) => {
+                    text.decoded = raw.len();
+                    text.parser.resume(&raw, after_calls)
+                }
+                Reading::Qwen4(qwen4) => qwen4.parser.resume(&raw, after_calls),
+            };
         }
         self
     }
@@ -1001,13 +1015,11 @@ impl Reading {
             Reading::Qwen4(qwen4) => qwen4.parser.resumes_exactly(),
         }
     }
-}
 
-impl Reading {
     /// After an ending at a length: what was begun and not given out.
     fn unfinished(&self) -> Option<&str> {
         match self {
-            Reading::Text(_) => None,
+            Reading::Text(text) => text.parser.unfinished(),
             Reading::Qwen4(qwen4) => qwen4.parser.unfinished(),
         }
     }

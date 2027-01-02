@@ -33,6 +33,14 @@ impl Prompt {
         }
     }
 
+    /// The prompt, which from byte `from` on is an unfinished call's raw text.
+    pub(crate) fn ending_in(self, from: usize) -> Prompt {
+        Prompt {
+            unfinished: Some(from),
+            ..self
+        }
+    }
+
     /// The range of an unfinished call's raw text, with which the prompt then ends.
     pub(crate) fn raw(&self) -> Option<Range<usize>> {
         self.unfinished.map(|from| from..self.text.len())
