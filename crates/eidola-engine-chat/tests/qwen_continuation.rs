@@ -238,7 +238,7 @@ impl Request {
             match slot {
                 Slot::Reasoning => turn.reasoning = Some(lengths),
                 Slot::Content => turn.content = Some(lengths),
-                Slot::Call(_) => panic!("a call in a continued answer"),
+                Slot::Call(_) | Slot::Unfinished => panic!("a call in a continued answer"),
             }
         }
         let answers = self.messages.iter().filter(|m| m["role"] == "assistant");

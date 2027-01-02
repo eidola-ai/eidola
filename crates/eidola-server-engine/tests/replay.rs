@@ -72,10 +72,12 @@ struct Checkable {
 fn read(model: &Arc<LoadedModel>, asked: &Value, sampled: &[u32]) -> Option<Checkable> {
     let (prepared, answer) = prepare(model, asked).unwrap();
     let prompt = prepared.request.prompt;
-    let mut decoder = Decoder::new(model.clone(), prepared.output, Vec::new(), "c".into());
+    let mut decoder = Decoder::new(model.clone(), prepared.output, Vec::new(), "c".into())
+        .resuming(prepared.resumed);
     let mut checked = Checked::new(model, answer, &prompt).unwrap();
     checked.sampled(sampled);
     let (mut answer, mut events) = (Answer::default(), Vec::new());
+    answer.push(decoder.opening(), &mut events);
     let mut sent_back = SentBack::Ended;
     for (at, id) in sampled.iter().enumerate() {
         let ends = (at + 1 == sampled.len()).then(|| {
@@ -85,8 +87,7 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, sampled: &[u32]) -> Option<Chec
                 FinishReason::Length
             }
         });
-        let step = decoder.push(&[*id], ends).unwrap();
-        answer.push(step.delta, &mut events);
+        let step = (answer.read(&mut decoder, &[*id], ends, &mut events)).unwrap();
         if at + 1 < sampled.len() && step.finish.is_some() {
             return None;
         }
@@ -146,8 +147,11 @@ fn next(asked: &Value, items: &[Item], replay: Option<&Replay>) -> Value {
 fn continuing(asked: &Value, items: &[Item], replay: Option<&Replay>) -> Value {
     let mut next = next(asked, items, replay);
     let input = next["input"].as_array_mut().unwrap();
-    input.pop();
-    input.last_mut().unwrap()["status"] = "incomplete".into();
+    let asked = asked["input"].as_array().unwrap().len();
+    input.truncate(asked + items.len());
+    if !matches!(items.last(), Some(Item::Unfinished { .. })) {
+        input.last_mut().unwrap()["status"] = "incomplete".into();
+    }
     next
 }
 
@@ -375,6 +379,95 @@ fn a_given_replay_is_the_sampled_ids() {
                 check(&edits).map(|_| ())
             })
             .unwrap();
+    }
+}
+
+/// **So does the `replay` of an answer that went on from an unfinished item**, of the
+/// whole turn: cut after every token in and around its calls, and gone on with to its end
+/// or cut again, its items sent back with what both answers said of their lengths are the
+/// ids sampled.
+#[test]
+fn a_replay_covers_an_answer_that_went_on_from_a_call() {
+    for dev in MODELS {
+        let model = dev.loaded();
+        if !model.codec().format().continues_unfinished() {
+            continue;
+        }
+        let asked = asked();
+        let canonical = canonical(&model, &asked, "So.", "Let me look.");
+        let prompt = prepare(&model, &asked).unwrap().0.request.prompt;
+        let text_of = |ids: &[u32]| -> Vec<u8> {
+            let bytes = ids.iter().flat_map(|id| bytes_of(&model, *id).unwrap().0);
+            bytes.collect()
+        };
+        let (mut ended, mut cut_again, mut with_lengths) = (0, 0, 0);
+        // Canonical, and with every other token of its text as its bytes.
+        for split in [false, true] {
+            let mut sampled = Vec::new();
+            for (at, id) in canonical.iter().enumerate() {
+                match bytes_of(&model, *id).unwrap() {
+                    (bytes, false) if split && at % 2 == 0 => {
+                        sampled.extend(bytes.iter().map(|b| ordinary(&model, &[*b]).unwrap()));
+                    }
+                    _ => sampled.push(*id),
+                }
+            }
+            for cut in 1..sampled.len() {
+                let first = read(&model, &asked, &sampled[..cut]).unwrap();
+                if !matches!(first.items.last(), Some(Item::Unfinished { .. }))
+                    || first.sent_back != SentBack::ToContinue
+                {
+                    continue;
+                }
+                let replay = first
+                    .checked
+                    .replay(&model, first.items.clone(), first.sent_back, &|| false)
+                    .expect("one that continues replays");
+                with_lengths += usize::from(replay.tokens.last().unwrap().is_some());
+                let next = continuing(&asked, &first.items, Some(&replay));
+                let held = [&prompt[..], &sampled[..cut]].concat();
+                assert_eq!(prepare(&model, &next).unwrap().0.request.prompt, held);
+
+                // Each of the turn's items before the unfinished one, as it was sent.
+                let before = &next["input"].as_array().unwrap()[1..first.items.len()];
+                for to in [(cut + 1 + sampled.len()) / 2, sampled.len()] {
+                    let second = read(&model, &next, &sampled[cut..to]).unwrap();
+                    let replay = second.checked.replay(
+                        &model,
+                        second.items.clone(),
+                        second.sent_back,
+                        &|| false,
+                    );
+                    let continued = second.sent_back == SentBack::ToContinue;
+                    let Some(replay) = replay else {
+                        assert!(!continued, "{}: cut at {cut}, then {to}", dev.id);
+                        continue;
+                    };
+                    let mut turn = asked.clone();
+                    (turn["input"].as_array_mut().unwrap()).extend(before.iter().cloned());
+                    let whole = if continued {
+                        cut_again += 1;
+                        continuing(&turn, &second.items, Some(&replay))
+                    } else {
+                        ended += 1;
+                        self::next(&turn, &second.items, Some(&replay))
+                    };
+                    let whole = prepare(&model, &whole).unwrap().0.request.prompt;
+                    let held = [&prompt[..], &sampled[..to]].concat();
+                    assert!(text_of(&whole).starts_with(&text_of(&held)));
+                    assert!(whole.starts_with(&held), "{}: {cut}, then {to}", dev.id);
+                }
+            }
+        }
+        eprintln!(
+            "{}: {ended} ended, {cut_again} cut again, {with_lengths} lengths",
+            dev.id
+        );
+        assert!(
+            ended > 20 && cut_again > 20 && with_lengths > 20,
+            "{}",
+            dev.id
+        );
     }
 }
 

@@ -839,9 +839,9 @@ pub(crate) mod tests {
     }
 
     /// **A request that ends with an unfinished item is refused before any spend**
-    /// for every model the gateway serves, and so is one with an unfinished item
-    /// elsewhere or with a member it does not have: none reaches the checks of its
-    /// credential, which would itself be refused.
+    /// for every model whose format takes none back, and for all of them so is one with
+    /// an unfinished item elsewhere or with a member it does not have: none reaches the
+    /// checks of its credential, which would itself be refused.
     #[tokio::test]
     async fn an_unfinished_item_is_refused_before_any_spend() {
         let state = crate::credentials::tests::unreachable_state(Default::default());
@@ -863,7 +863,17 @@ pub(crate) mod tests {
         };
         for row in crate::models::MODEL_CATALOG {
             let model = format!("sha256:{}", row.sha256);
-            for input in [format!("{asks},{raw}"), format!("{asks},{raw},{asks}")] {
+            let last = format!("{asks},{raw}");
+            let taken = row.architecture.prompt_format().continues_unfinished();
+            if taken {
+                let served = ask(model.clone(), last.clone()).await.unwrap_err();
+                assert!(matches!(served, ServerError::Unauthorized { .. }));
+            }
+            for input in [
+                (!taken).then_some(last),
+                Some(format!("{asks},{raw},{asks}")),
+            ] {
+                let Some(input) = input else { continue };
                 let refused = ask(model.clone(), input).await.unwrap_err();
                 assert!(
                     matches!(&refused, ServerError::BadRequest { message } if message.contains("unfinished")),

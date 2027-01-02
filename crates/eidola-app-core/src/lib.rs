@@ -29034,12 +29034,16 @@ mod tests {
                 "{format:?}: {err}"
             );
         }
-        // No format goes on from an unfinished item yet.
+        // Only some formats go on from an unfinished item.
         let raw = json!({"type": "unfinished", "content": "<tool_call>"});
         let unfinished = build(json!([says("user", "hi"), raw]), Value::Null);
         for format in PromptFormat::ALL {
-            let err = preflight_eidola_prompt(format, &unfinished)
-                .expect_err("no format continues an unfinished item");
+            let checked = preflight_eidola_prompt(format, &unfinished);
+            if format.continues_unfinished() {
+                checked.expect("an unfinished item the format takes back");
+                continue;
+            }
+            let err = checked.expect_err("the format takes none back");
             assert!(err.to_string().contains("input[1]"), "{format:?}: {err}");
         }
 

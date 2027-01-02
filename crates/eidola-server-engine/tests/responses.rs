@@ -218,7 +218,7 @@ impl Answer {
                             json!({"type": "message", "role": "assistant", "content": ""})
                         }
                         StartedItem::Reasoning => json!({"type": "reasoning", "content": ""}),
-                        StartedItem::Unfinished => panic!("no format gives one out yet"),
+                        StartedItem::Unfinished => json!({"type": "unfinished", "content": ""}),
                         StartedItem::FunctionCall { call_id, name, .. } => {
                             json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": ""})
                         }
@@ -527,7 +527,9 @@ async fn an_answer_says_once_that_it_can_no_longer_be_continued() {
         let calls = said(&model, &asked, &answer_items(true));
         let answer = node.says(&calls, &asked).await;
         assert_eq!(answer.items.len(), 3, "{}: {answer:?}", dev.id);
-        assert_eq!(answer.severed, Some(2), "{}: {answer:?}", dev.id);
+        // Its call, where the format does not take one back.
+        let calls = (!model.codec().format().continues_unfinished()).then_some(2);
+        assert_eq!(answer.severed, calls, "{}: {answer:?}", dev.id);
         asked["reasoning_effort"] = "none".into();
         let answer = node.says(&plainly(&model), &asked).await;
         assert_eq!(answer.status, Status::Completed);
@@ -676,7 +678,7 @@ async fn a_continued_item_is_the_first_output_item() {
             let (Some(_), Some(last)) = (&first.replay, first.items.last()) else {
                 continue;
             };
-            if last["type"] == "function_call" {
+            if last["type"] == "function_call" || last["type"] == "unfinished" {
                 continue;
             }
             let mut next = asked.clone();
@@ -728,10 +730,11 @@ async fn a_continued_item_is_the_first_output_item() {
 struct Kept(Vec<Value>);
 
 impl Kept {
-    /// Joins what `answer` gave of it, whose first item goes on from the last one kept.
+    /// Joins what `answer` gave of it, whose first item goes on from the last one kept, or
+    /// takes its place where that is unfinished.
     fn join(&mut self, answer: &Answer) {
         let mut given = answer.sent_back();
-        if let Some(begun) = self.0.pop() {
+        if let Some(begun) = self.0.pop().filter(|begun| begun["type"] != "unfinished") {
             assert_eq!(begun["type"], given[0]["type"]);
             let text = |item: &Value| item["content"].as_str().unwrap().to_string();
             given[0]["content"] = (text(&begun) + &text(&given[0])).into();
@@ -743,7 +746,10 @@ impl Kept {
     fn going_on(&self, asked: &Value, max: usize) -> Value {
         let mut next = asked.clone();
         let mut items = self.0.clone();
-        items.last_mut().expect("something to continue")["status"] = "incomplete".into();
+        let last = items.last_mut().expect("something to continue");
+        if last["type"] != "unfinished" {
+            last["status"] = "incomplete".into();
+        }
         next["input"].as_array_mut().unwrap().extend(items);
         next["max_output_tokens"] = max.into();
         next
@@ -855,7 +861,9 @@ async fn a_cut_answer_goes_on_from_the_ids_it_had() {
 }
 
 /// **An answer cut before any text was given out does not continue**, whatever its
-/// setting: what it held back is not in what is sent back. Sent back all the same, as an
+/// setting: what it held back is not in what is sent back. One that has ended its
+/// reasoning or begun a call has an unfinished item to say so, where its format takes one
+/// back, and goes on from that. Sent back all the same, as an
 /// empty reasoning, it is the prompt it was given to where that opened the reasoning;
 /// where it did not, as Qwen3.5's with no setting, the request is for a reasoning, and it
 /// opens one.
@@ -894,7 +902,10 @@ async fn an_answer_cut_before_any_text_does_not_continue() {
                         }
                         empty += 1;
                         let case = format!("{} {effort:?} {text:?} cut {cut}", dev.id);
-                        assert_eq!(answer.continuable, Some(false), "{case}");
+                        let unfinished = !answer.items.is_empty();
+                        let takes = format.continues_unfinished();
+                        assert!(takes || !unfinished, "{case}: {answer:?}");
+                        assert_eq!(answer.continuable, Some(unfinished), "{case}");
                     }
                 }
             }
@@ -917,6 +928,122 @@ async fn an_answer_cut_before_any_text_does_not_continue() {
         }
         eprintln!("{}: {empty} cuts gave nothing out", dev.id);
         assert!(empty > 0 || !qwen3, "{}", dev.id);
+    }
+}
+
+/// **An answer cut in a call, before it or after it goes on from exactly the ids it had**,
+/// in every format that takes an unfinished item back: cut after each id of two calls and
+/// the text before them, sampled canonically and not, and cut again once it has gone on.
+/// What was begun is the last item and no text of the answer's; put together the answer is
+/// the one that was not cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_call_goes_on_from_the_ids_it_had() {
+    let takes = |dev: &&DevModel| dev.loaded().codec().format().continues_unfinished();
+    futures_util::future::join_all(MODELS.into_iter().filter(takes).map(|dev| async move {
+        let model = dev.loaded();
+        let node = scripted(dev, Duration::ZERO, 1).await;
+        let asked = request(dev, vec![message("user", "What of the weather?")]);
+        let (start, _) = prepared(&model, &asked);
+        let mut turn = answer_items(true);
+        turn.push(json!({"type": "function_call", "call_id": "c1", "name": "weather", "arguments": "{\"city\": \"a <tool_call> b </｜DSML｜ c\"}"}));
+        let canonical = said(&model, &asked, &turn);
+        let called = |items: &[Value]| -> Vec<Value> {
+            let calls = items.iter().filter(|item| item["type"] == "function_call");
+            calls.map(|call| json!([call["name"], call["arguments"]])).collect()
+        };
+        let (mut unfinished, mut empty, mut lengths) = (0, 0, 0);
+        for every in [usize::MAX, 3] {
+            let ids = in_bytes(&model, &canonical, |at| at % every == 1);
+            let mut uncut = Kept::default();
+            uncut.join(&node.says(&ids, &asked).await);
+            assert_eq!(called(&uncut.0).len(), 2);
+            for cut in 1..ids.len() {
+                let case = format!("{} {every} cut {cut}", dev.id);
+                let (mut kept, mut at, mut next) = (Kept::default(), 0, asked.clone());
+                for more in [cut, 5] {
+                    if at + more >= ids.len() {
+                        break;
+                    }
+                    next["max_output_tokens"] = more.into();
+                    let part = node.says(&ids[at..], &next).await;
+                    let (last, before) = part.items.split_last().expect("something");
+                    assert!(before.iter().all(|item| item["type"] != "unfinished"));
+                    for item in part.items.iter().filter(|item| item["type"] == "message") {
+                        let text = item["content"].as_str().unwrap();
+                        assert!(!text.contains('<'), "{case}: {text}");
+                    }
+                    if last["type"] == "unfinished" {
+                        unfinished += 1;
+                        empty += usize::from(last["content"] == "");
+                        let call = |item: &Value| item["type"] == "message" && item["phase"] != "commentary";
+                        assert!(!before.iter().any(call), "{case}: {part:?}");
+                    }
+                    if part.continuable != Some(true) {
+                        // Half a character, and nothing else of this answer.
+                        let bytes: Vec<u8> = (ids[..at + more].iter())
+                            .flat_map(|id| token_of(&model, *id).0)
+                            .collect();
+                        assert!(String::from_utf8(bytes).is_err(), "{case}: {part:?}");
+                        break;
+                    }
+                    let replay = part.replay.as_ref().expect("it replays");
+                    lengths += usize::from(last["type"] == "unfinished" && replay.last().unwrap().is_some());
+                    kept.join(&part);
+                    at += more;
+                    next = kept.going_on(&asked, 2000);
+                    let held = [&start[..], &ids[..at]].concat();
+                    assert_eq!(prepared(&model, &next).0, held, "{case}");
+                }
+                if at == 0 {
+                    continue;
+                }
+                next["max_output_tokens"] = 2000.into();
+                let rest = node.says(&ids[at..], &next).await;
+                assert_eq!(rest.status, Status::Completed, "{case}");
+                assert!(rest.replay.is_some(), "{case}: {rest:?}");
+                kept.join(&rest);
+                assert_eq!(called(&kept.0), called(&uncut.0), "{case}");
+                for kind in ["reasoning", "message"] {
+                    assert_eq!(kept.text(kind), uncut.text(kind), "{case}");
+                }
+                // The next request holds the whole turn as it was sampled.
+                let mut after = asked.clone();
+                let input = after["input"].as_array_mut().unwrap();
+                input.extend(kept.0.clone());
+                for call in kept.0.iter().filter(|item| item["type"] == "function_call") {
+                    input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "sun"}));
+                }
+                let held = [&start[..], &ids[..]].concat();
+                assert!(prompt(&model, &after).starts_with(&held), "{case}");
+            }
+        }
+        eprintln!("{}: {unfinished} unfinished, {empty} empty, {lengths} with lengths", dev.id);
+        assert!(unfinished > 60 && empty > 2 && lengths > 20, "{}", dev.id);
+    }))
+    .await;
+}
+
+/// An unfinished item that is no beginning of a call is text, which the answer starts with:
+/// its first item is what the item became, whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_item_that_is_text_comes_back_as_text() {
+    let takes = |dev: &&DevModel| dev.loaded().codec().format().continues_unfinished();
+    for dev in MODELS.into_iter().filter(takes) {
+        let model = dev.loaded();
+        let node = scripted(dev, Duration::ZERO, 1).await;
+        let mut asked = request(dev, vec![message("user", "Where?")]);
+        let unfinished = json!({"type": "unfinished", "content": "No call, "});
+        asked["input"].as_array_mut().unwrap().push(unfinished);
+        let ids = [spelled(&model, "but words."), plainly(&model)].concat();
+        let answer = node.says(&ids, &asked).await;
+        let first = &answer.items[0];
+        assert_eq!(first["type"], "message", "{}: {answer:?}", dev.id);
+        let text = first["content"].as_str().unwrap();
+        assert!(
+            text.starts_with("No call, but words."),
+            "{}: {text}",
+            dev.id
+        );
     }
 }
 
@@ -1037,7 +1164,12 @@ fn continuing(asked: &Value, answer: &Answer) -> Value {
         let text = |item: &Value| item["content"].as_str().unwrap().to_string();
         items[0]["content"] = (text(&begun) + &text(&items[0])).into();
     }
-    items.last_mut().expect("something to continue")["status"] = "incomplete".into();
+    // One that is unfinished is replaced, and sent back as it is.
+    input.pop_if(|item| item["type"] == "unfinished");
+    let last = items.last_mut().expect("something to continue");
+    if last["type"] != "unfinished" {
+        last["status"] = "incomplete".into();
+    }
     input.extend(items);
     next
 }
@@ -1071,7 +1203,8 @@ impl Node {
             pipeline::prepare(model, &SaltDeriver::new(), self.window, 1, request).unwrap();
         let (bound, limit) = (prepared.window_bound, prepared.request.max_tokens);
         let mut decoder = Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into())
-            .window_bound(bound);
+            .window_bound(bound)
+            .resuming(prepared.resumed);
         let (last, before) = ids[..generated as usize].split_last().unwrap();
         for id in before {
             let step = decoder.push(&[*id], None).unwrap();
@@ -1493,9 +1626,9 @@ async fn what_is_not_an_items_request_is_refused() {
     assert_eq!(node.stats().submitted, 0);
 }
 
-/// **A request that ends with an unfinished item is refused by every format a node
-/// serves**, before it reaches the engine, and so is one anywhere else or with a member
-/// the type does not have.
+/// **A request that ends with an unfinished item is refused before it reaches the engine
+/// by every format that takes none back**, and by all of them so is one anywhere else or
+/// with a member the type does not have.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unfinished_item_is_refused_before_the_engine() {
     for dev in MODELS {
@@ -1504,14 +1637,15 @@ async fn an_unfinished_item_is_refused_before_the_engine() {
         let mut marked = raw.clone();
         marked["status"] = "incomplete".into();
         let asks = message("user", "Hi");
-        for (input, needle) in [
-            (
-                vec![asks.clone(), raw.clone()],
-                "cannot continue an unfinished item",
-            ),
+        let taken = dev.loaded().codec().format().continues_unfinished();
+        let refused = (
+            vec![asks.clone(), raw.clone()],
+            "cannot continue an unfinished item",
+        );
+        for (input, needle) in [(!taken).then_some(refused)].into_iter().flatten().chain([
             (vec![asks.clone(), raw, asks.clone()], "unfinished"),
             (vec![asks, marked], "status"),
-        ] {
+        ]) {
             let sent = node.respond(&request(dev, input)).send().await.unwrap();
             let status = sent.status().as_u16();
             let refusal: Value = sent.json().await.unwrap();

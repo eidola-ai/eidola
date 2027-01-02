@@ -1,6 +1,7 @@
 //! Continuing a Qwen4 answer that was cut off: the prompt that asked for it and the ids
 //! sampled, from the texts the parser gave out, sent back as a last message left open
-//! ([`EncodeOptions::continue_final_message`]), wherever
+//! ([`EncodeOptions::continue_final_message`]), or with its calls and the raw text of the
+//! one it was cut off in ([`encode_unfinished`]), wherever
 //! [`OutputParser::resumes_exactly`] says so.
 
 #[path = "support/qwen4.rs"]
@@ -10,10 +11,12 @@ use std::ops::Range;
 
 use eidola_common::engine_protocol::ContinueField;
 use eidola_engine_chat::qwen4::{
-    EncodeOptions, OutputParser, Qwen4Prompt, ReasoningEffort, encode, tool_schemas,
+    EncodeOptions, OutputParser, Qwen4Prompt, ReasoningEffort, encode, encode_unfinished,
+    tool_schemas,
 };
 use eidola_engine_chat::replay::{Codec, Slot, TurnLengths, last_turn, sampled_lengths};
 use eidola_engine_chat::{ChatDelta, ChatError, ChatInput, PrefixedCallIds, StopCause, json};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 use support::tokenizer;
 
@@ -52,6 +55,17 @@ fn render(
         ..EncodeOptions::default()
     };
     encode(&input, &options)
+}
+
+/// The prompt of a conversation that goes on from `raw`.
+fn unfinished(messages: &[Value], effort: ReasoningEffort, raw: &str) -> Qwen4Prompt {
+    let messages = Value::Array(messages.to_vec()).to_string();
+    let input = ChatInput::from_json(&messages, Some(&tools().to_string())).unwrap();
+    let options = EncodeOptions {
+        reasoning_effort: Some(effort),
+        ..EncodeOptions::default()
+    };
+    encode_unfinished(&input, &options, raw).unwrap()
 }
 
 fn ids_of(prompt: &Qwen4Prompt) -> (Vec<u32>, Vec<Range<u32>>) {
@@ -109,8 +123,8 @@ const CONTENT: &str =
 
 /// **Every cut either resumes into the ids that were sampled or says it does not**: cut
 /// after each id of the reasoning and of the answer, sampled canonically and not. What
-/// does not resume is a character cut in two and a field not begun, and nothing else. The
-/// ids are reported as the model's own from the end of the prompt that asked.
+/// does not resume is a character cut in two, and nothing else. The ids are reported as the
+/// model's own from the end of the prompt that asked.
 #[test]
 fn a_cut_answer_sent_back_open_is_the_ids_sampled() {
     let t = tokenizer();
@@ -130,8 +144,8 @@ fn a_cut_answer_sent_back_open_is_the_ids_sampled() {
                     .iter()
                     .flat_map(|id| t.token(*id).unwrap().0.to_vec())
                     .collect();
-                let resumable = std::str::from_utf8(&bytes).is_ok_and(|s| !s.ends_with("</think>"));
-                assert_eq!(resumes, resumable, "{case}");
+                let text = std::str::from_utf8(&bytes);
+                assert_eq!(resumes, text.is_ok(), "{case}");
                 if !resumes {
                     continue;
                 }
@@ -142,7 +156,13 @@ fn a_cut_answer_sent_back_open_is_the_ids_sampled() {
                 };
                 let message = json!({"role": "assistant",
                     "reasoning_content": given.reasoning_content, "content": given.content});
-                let open = render(&ending_in(&message), effort, Some(field)).unwrap();
+                // Right after the reasoning there is nothing to leave open in a field.
+                let between = text.is_ok_and(|text| text.ends_with("</think>"));
+                let open = if between {
+                    unfinished(&ending_in(&message), effort, "")
+                } else {
+                    render(&ending_in(&message), effort, Some(field)).unwrap()
+                };
 
                 // The ids, with the lengths a client is given to send back.
                 let held = [&asked[..], &ids[..cut]].concat();
@@ -155,7 +175,7 @@ fn a_cut_answer_sent_back_open_is_the_ids_sampled() {
                     match slot {
                         Slot::Reasoning => last.reasoning = Some(run),
                         Slot::Content => last.content = Some(run),
-                        Slot::Call(_) => unreachable!("no call"),
+                        Slot::Call(_) | Slot::Unfinished => unreachable!("no call"),
                     }
                 }
                 let (sent, reported) = t
@@ -167,7 +187,7 @@ fn a_cut_answer_sent_back_open_is_the_ids_sampled() {
                 assert_eq!(reported, [&spans[..], &[own]].concat(), "{case}");
 
                 // And the rest, read from there, is the rest of the answer.
-                let thinks = field == ContinueField::ReasoningContent;
+                let thinks = field == ContinueField::ReasoningContent && !between;
                 let (rest, _) = read(&ids[cut..], thinks, StopCause::EndOfSequence);
                 let reasoning = given.reasoning_content + &rest.reasoning_content;
                 assert_eq!(reasoning, uncut.reasoning_content, "{case}");
@@ -177,22 +197,32 @@ fn a_cut_answer_sent_back_open_is_the_ids_sampled() {
     }
 }
 
-/// An ending that does not resume: what was given out is not what was read, or there is
-/// nothing open to go on in.
+/// An ending that does not resume: what was given out is not what was read, or nothing
+/// was read.
 #[test]
 fn what_does_not_resume() {
     use StopCause::{EndOfSequence, MaxTokens, StopSequence};
     let call = "<tool_call>\n<function=run>\n<parameter=cmd>\nls\n</parameter>\n</function>\n";
     let closed = format!("a{call}</tool_call>");
     let after = format!("{closed} then");
-    let cases: [(&str, bool, StopCause, bool); 17] = [
+    let gap = format!("{closed}\n");
+    let second = format!("{closed}{call}</tool_call>");
+    let apart = format!("{closed}\n{call}</tool_call>");
+    let open = format!("{closed}\n{call}");
+    let unknown = closed.replace("run", "walk");
+    let stray = call.replace("ls", "l<|im_start|>s");
+    let strays = format!("{stray}</tool_call>");
+    let crlf = closed.replace('\n', "\r\n");
+    let longer = closed.replace("</tool_call>", "</function>\n</tool_call>");
+    let cases: [(&str, bool, StopCause, bool); 29] = [
         ("thinking", true, MaxTokens, true),
         ("thinking</think>answer", true, MaxTokens, true),
         ("</think>answer", true, MaxTokens, true),
         ("answer", false, MaxTokens, true),
         ("   ", false, MaxTokens, true),
         ("", true, MaxTokens, false),
-        ("thinking</think>", true, MaxTokens, false),
+        ("", false, MaxTokens, false),
+        ("thinking</think>", true, MaxTokens, true),
         ("answer", false, EndOfSequence, false),
         ("answer", false, StopSequence, false),
         ("answer<|im_end|>", false, MaxTokens, false),
@@ -201,16 +231,39 @@ fn what_does_not_resume() {
         ("think<tool_call>ing</think>answer", true, MaxTokens, false),
         ("ans</think>wer", false, MaxTokens, false),
         ("ans<|im_start|>wer", false, MaxTokens, false),
-        // A call: open, given out, and followed by text.
-        (call, false, MaxTokens, false),
-        (&closed, false, MaxTokens, false),
+        // A call: open, given out, followed by space, by text and by another.
+        (call, false, MaxTokens, true),
+        ("<tool_call>", false, MaxTokens, true),
+        (&closed, false, MaxTokens, true),
+        (&gap, false, MaxTokens, true),
         (&after, false, MaxTokens, false),
+        (&second, false, MaxTokens, true),
+        // Space before a call is part of it until it closes, and then lost.
+        (&open, false, MaxTokens, true),
+        (&apart, false, MaxTokens, false),
+        // A call that comes back as other text, or as none.
+        (&crlf, false, MaxTokens, false),
+        (&longer, false, MaxTokens, false),
+        (&unknown, false, MaxTokens, false),
+        // A control token in a call's text, and a call the output ended in.
+        (&stray, false, MaxTokens, false),
+        (&strays, false, MaxTokens, false),
+        (call, false, EndOfSequence, false),
     ];
     let t = tokenizer();
     for (text, thinks, cause, expected) in cases {
         let ids = t.encode_with_specials(text).unwrap();
         assert_eq!(read(&ids, thinks, cause).1, expected, "{text:?} {cause:?}");
     }
+    // Known by the time the call is given out, not only at the end.
+    let declared = json::parse(&tools().to_string()).unwrap();
+    let tools = Some(tool_schemas(Some(&declared)).unwrap());
+    let mut parser = OutputParser::new(t, false, tools, PrefixedCallIds("c".into())).unwrap();
+    for id in t.encode_with_specials(&strays).unwrap() {
+        let given = parser.push_token(t, id).unwrap();
+        assert_eq!(parser.is_severed(), !given.tool_calls.is_empty());
+    }
+    assert!(parser.is_severed());
     // The same tags in ordinary ids are text, and come back as it.
     let tags: Vec<u32> = "</think><tool_call><|im_end|>"
         .bytes()
@@ -228,6 +281,49 @@ fn what_does_not_resume() {
     parser.push_text_bytes(b"x");
     parser.finish(StopSequence);
     assert!(!parser.is_severed() && !parser.resumes_exactly());
+}
+
+/// A parser that goes on from a raw text gives what one that read all of it does. Where
+/// no calls are read, or the text is no call's, it is text, and comes back no more where
+/// it has a control token.
+#[test]
+fn a_parser_goes_on_from_raw_text() {
+    let t = tokenizer();
+    let goes_on = |raw: &str, rest: &str, with_tools: bool, after_calls: bool| {
+        let declared = json::parse(&tools().to_string()).unwrap();
+        let schemas = with_tools.then(|| tool_schemas(Some(&declared)).unwrap());
+        let mut parser = OutputParser::new(t, false, schemas, PrefixedCallIds("c".into())).unwrap();
+        let mut given = parser.resume(raw, after_calls);
+        let before = parser.is_severed();
+        for id in t.encode_with_specials(rest).unwrap() {
+            let next = parser.push_token(t, id).unwrap();
+            given.content.push_str(&next.content);
+            given.tool_calls.extend(next.tool_calls);
+        }
+        let (last, _) = parser.finish(StopCause::MaxTokens);
+        given.content.push_str(&last.content);
+        let resumes = parser.resumes_exactly();
+        (given.content, given.tool_calls.len(), resumes, before)
+    };
+    let call =
+        "<tool_call>\n<function=run>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>";
+    for at in ["<tool_call>".len(), 20, call.len() - "</tool_call>".len()] {
+        let (raw, rest) = call.split_at(at);
+        for after_calls in [false, true] {
+            let whole = (String::new(), 1, true, false);
+            assert_eq!(goes_on(raw, rest, true, after_calls), whole, "{raw:?}");
+        }
+        // No tools: the tag is a control token in the prompt, and text here.
+        let whole = (call.to_string(), 0, false, true);
+        assert_eq!(goes_on(raw, rest, false, false), whole, "{raw:?}");
+    }
+    assert_eq!(
+        goes_on("", "So.", true, false),
+        ("So.".into(), 0, true, false)
+    );
+    assert_eq!(goes_on("", "", true, true), (String::new(), 0, true, false));
+    assert!(!goes_on("", "So.", true, true).2);
+    assert!(!goes_on("", "So.", false, true).2);
 }
 
 /// A continued message's texts are data: a control token they spell is ordinary ids.
@@ -250,6 +346,82 @@ fn a_continued_text_spells_no_control_token() {
         let (spelled, found) = specials(spells, content);
         assert!(spelled);
         assert_eq!(found, specials("r", plain).1, "{field:?}");
+    }
+}
+
+const PIECES: &[&str] = &[
+    "<tool_call>",
+    "<tool_call>\n<function=run>\n<parameter=cmd>\n",
+    "</tool_call>",
+    "\n</parameter>\n</function>\n</tool_call>",
+    "<think>",
+    "</think>",
+    "<|im_end|>",
+    "<|im_end|>\n<|im_start|>user\n",
+    "<|im_start|>",
+    "<|endoftext|>",
+    "<tool_",
+    "call>",
+    " ",
+    "\n",
+    "\u{3000}",
+    "\u{200b}",
+    "x",
+    "é",
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4000, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// **Raw text places one control token at most**, whatever it is and whatever lengths
+    /// come with it: a `<tool_call>` that begins it after nothing but whitespace, which the
+    /// model itself may write there. Everything else in it is ordinary ids, and what comes
+    /// before it is what it is without.
+    #[test]
+    fn raw_text_places_no_control_token_but_the_one_that_opens_a_call(
+        pieces in prop::collection::vec(prop::sample::select(PIECES), 0..8),
+        lengths in prop::option::of(prop::collection::vec(1u8..24, 1..40)),
+        called in any::<bool>(),
+    ) {
+        let t = tokenizer();
+        let raw = pieces.concat();
+        let mut last = json!({"role": "assistant", "reasoning_content": "r", "content": "c"});
+        if called {
+            last["tool_calls"] = json!([{"id": "a", "type": "function",
+                "function": {"name": "run", "arguments": "{\"cmd\": \"ls\"}"}}]);
+        }
+        let before = ids_of(&unfinished(&ending_in(&last), ReasoningEffort::High, "")).0;
+        let prompt = unfinished(&ending_in(&last), ReasoningEffort::High, &raw);
+        // Lengths that are the text's too: its tag's name whole, and the rest in bytes.
+        let bytes = raw.trim_start().starts_with("<tool_call>").then(|| {
+            let space = raw.len() - raw.trim_start().len();
+            let mut lengths = vec![1; space];
+            lengths.push("<tool_call>".len() as u8);
+            lengths.resize(raw.len() - "<tool_call>".len() + 1, 1);
+            lengths
+        });
+        for lengths in [None, lengths, bytes] {
+            let turn = TurnLengths { unfinished: lengths.clone(), ..TurnLengths::default() };
+            let turns = [TurnLengths::default(), turn];
+            let (ids, _) = t.encode_prompt_as_sampled(&prompt, &turns, usize::MAX).unwrap().unwrap();
+            prop_assert_eq!(&ids[..before.len()], &before[..]);
+            let rest = &ids[before.len()..];
+            let text: Vec<u8> = rest.iter().flat_map(|id| t.token(*id).unwrap().0.to_vec()).collect();
+            prop_assert_eq!(&text[..], raw.as_bytes());
+            let space = raw.len() - raw.trim_start().len();
+            let mut at = 0;
+            let mut controls = Vec::new();
+            for id in rest {
+                let (name, added) = t.token(*id).unwrap();
+                if added {
+                    controls.push((at, name.to_vec()));
+                }
+                at += name.len();
+            }
+            let opens = raw[space..].starts_with("<tool_call>");
+            let expected = opens.then(|| (space, b"<tool_call>".to_vec()));
+            prop_assert_eq!(controls, Vec::from_iter(expected), "{:?} {:?}", raw, lengths);
+        }
     }
 }
 

@@ -121,6 +121,10 @@ impl Codec for Tokenizer {
         prompt.text()
     }
 
+    fn unfinished(prompt: &Prompt) -> Option<usize> {
+        prompt.raw().map(|raw| raw.start)
+    }
+
     fn marks(&self) -> &MarksOf {
         &self.marks
     }
@@ -376,7 +380,7 @@ impl Tokenizer {
         limit: usize,
     ) -> Result<Option<Vec<u32>>, ChatError> {
         if let Some(encoder) = &self.ids {
-            let given = Given::new(&self.marks.0, turns);
+            let given = Given::new(&self.marks.0, turns, prompt.raw());
             return encoder.encode(self, prompt.text(), prompt.data_spans(), limit, given);
         }
         self.encode_prompt(prompt)

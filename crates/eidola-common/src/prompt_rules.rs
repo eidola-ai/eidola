@@ -89,11 +89,11 @@ impl PromptFormat {
     /// the node before it renders.
     pub const fn continues_unfinished(self) -> bool {
         match self {
+            PromptFormat::Qwen4 => true,
             PromptFormat::MimoV26
             | PromptFormat::DeepSeekV41
             | PromptFormat::Qwen38
-            | PromptFormat::Qwen35
-            | PromptFormat::Qwen4 => false,
+            | PromptFormat::Qwen35 => false,
         }
     }
 
@@ -247,7 +247,9 @@ pub struct Conversation<'a, J> {
     /// The final message's field a continuation extends
     /// ([`crate::engine_protocol::check_continuation`]), or `None`.
     pub continuation: Option<ContinueField>,
-    /// The request ends with an unfinished item, which is in no message.
+    /// The request ends with an unfinished item, which is in no message. It goes on
+    /// from the last one where that is an assistant's, and is the first of its turn
+    /// after any other.
     pub unfinished: bool,
 }
 

@@ -9,7 +9,12 @@
 //!
 //! An answer that can be continued is checked as it is sent back to be, its last item
 //! open-ended ([`SentBack`]): a format may write a message that ended otherwise than the
-//! model wrote it.
+//! model wrote it. So is one whose last item is unfinished, which is never sent back any
+//! other way.
+//!
+//! An answer that went on from an unfinished item is checked with the items of its turn
+//! before that one, which a later request has too: they must come back as well, in the
+//! lengths this request sent them with.
 //!
 //! **The check is never in the way.** It starts once the engine has finished the request,
 //! whose seat and KV are then another's, and runs on the blocking pool, at most
@@ -33,13 +38,13 @@ use std::time::Duration;
 
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::items::events::Replay;
-use eidola_common::items::{Content, Item};
+use eidola_common::items::{Content, Item, TokenLengths};
 use eidola_engine_chat::json::Json;
 use eidola_engine_chat::replay::{Codec, Lengths, Slot, last_turn, sampled_lengths};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
-use crate::items::{AnswerOf, chat_messages, chat_tools, item_lengths, slots};
+use crate::items::{AnswerOf, chat_messages, chat_tools, item_lengths, nothing_said, slots};
 use crate::model::{Codec as ModelCodec, LoadedModel};
 use crate::pipeline::{self, RenderedAnswer};
 use crate::worker::Permit;
@@ -72,7 +77,7 @@ impl SentBack {
     /// answer whose last item no request continues.
     fn continuation(self, items: &[Item]) -> Result<Option<ContinueField>, NotContinued> {
         match (self, items.last()) {
-            (SentBack::Ended, _) => Ok(None),
+            (_, Some(Item::Unfinished { .. })) | (SentBack::Ended, _) => Ok(None),
             (SentBack::ToContinue, Some(Item::Message { .. })) => Ok(Some(ContinueField::Content)),
             (SentBack::ToContinue, Some(Item::Reasoning { .. })) => {
                 Ok(Some(ContinueField::ReasoningContent))
@@ -133,16 +138,35 @@ impl Checked {
         if text > CHECKED_BYTES_PER_TOKEN * (turn.len() + 1024) {
             return None;
         }
-        // A continued message's reasoning is not among them: it is the prompt's, which is
-        // not compared.
-        let slots = slots(&items)?;
         let continuation = sent_back.continuation(&items).ok()?;
+        // A continued message's reasoning is not among them: it is the prompt's, which is
+        // not compared. All of a turn with an unfinished item is.
+        let (mut items, before, prompt) = match request.before {
+            Some(mut turn) => {
+                let count = turn.len();
+                turn.extend(items);
+                (turn, count, 0)
+            }
+            None => (items, 0, prompt),
+        };
+        let slots = slots(&items);
         let mut messages = chat_messages(&items);
-        drop(items);
+        let unfinished = match items.pop_if(|item| matches!(item, Item::Unfinished { .. })) {
+            Some(Item::Unfinished { content, .. }) => Some(content),
+            _ => None,
+        };
+        if unfinished.is_some() && messages.is_empty() {
+            messages.push(nothing_said());
+        }
         // More than one message is an order no prompt format writes as one turn.
         if messages.len() != 1 {
             return None;
         }
+        let sent: Vec<Option<TokenLengths>> = items[..before.min(items.len())]
+            .iter()
+            .map(|item| item.tokens().cloned())
+            .collect();
+        drop(items);
         let question = Json::Object(vec![
             ("role".to_string(), Json::Str("user".to_string())),
             ("content".to_string(), Json::Str("q".to_string())),
@@ -158,6 +182,7 @@ impl Checked {
             tools,
             request.reasoning_effort,
             continuation,
+            unfinished.as_deref(),
         )
         .ok()?;
         let lengths = match (model.codec(), rendered) {
@@ -169,8 +194,14 @@ impl Checked {
             }
             _ => None,
         }?;
+        let mut tokens = item_lengths(&slots, lengths)?;
+        // Nothing tells the client of lengths its own items lack.
+        let differs = |(sent, found): (&Option<_>, &Option<_>)| found.is_some() && sent != found;
+        if sent.iter().zip(&tokens).any(differs) {
+            return None;
+        }
         Some(Replay {
-            tokens: item_lengths(&slots, lengths)?,
+            tokens: tokens.split_off(before),
         })
     }
 }

@@ -16,6 +16,13 @@
 //! both. Which text a run holds follows from the added token before it ([`Mark`]).
 //! DeepSeek writes a call in many runs, and its calls have no lengths.
 //!
+//! # Raw text
+//!
+//! A prompt that ends in the raw text of an unfinished call has one list of lengths for
+//! all of it, its added tokens included, each as long as its name. Where no added token
+//! comes between it and the message's text, its first run is the end of that text's, and
+//! that text's lengths cover the run: its own begin with its first added token.
+//!
 //! # Lengths never change a text
 //!
 //! They are used only where they add up to the run and every piece is an ordinary
@@ -33,6 +40,8 @@ pub enum Slot {
     Content,
     /// The call at this index.
     Call(usize),
+    /// The raw text the prompt ends in.
+    Unfinished,
 }
 
 /// The token lengths of one run, in bytes. No token is longer than a byte can say
@@ -54,6 +63,8 @@ pub struct TurnLengths {
     pub content: Option<Lengths>,
     /// By the call's index; a call past the end has none.
     pub calls: Vec<Option<Lengths>>,
+    /// Of the raw text after the last message, its added tokens included.
+    pub unfinished: Option<Lengths>,
 }
 
 /// They say how a text was split, so only how many there are is printed.
@@ -61,6 +72,7 @@ impl std::fmt::Debug for TurnLengths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let given = self.reasoning.is_some() as usize
             + self.content.is_some() as usize
+            + self.unfinished.is_some() as usize
             + self.calls.iter().flatten().count();
         write!(f, "TurnLengths(<{given}>)")
     }
@@ -68,7 +80,10 @@ impl std::fmt::Debug for TurnLengths {
 
 impl TurnLengths {
     pub fn is_empty(&self) -> bool {
-        self.reasoning.is_none() && self.content.is_none() && self.calls.iter().all(Option::is_none)
+        self.reasoning.is_none()
+            && self.content.is_none()
+            && self.unfinished.is_none()
+            && self.calls.iter().all(Option::is_none)
     }
 
     fn get(&self, slot: Slot) -> Option<&[u8]> {
@@ -76,6 +91,7 @@ impl TurnLengths {
             Slot::Reasoning => self.reasoning.as_deref(),
             Slot::Content => self.content.as_deref(),
             Slot::Call(call) => self.calls.get(call)?.as_deref(),
+            Slot::Unfinished => self.unfinished.as_deref(),
         }
     }
 }
@@ -221,35 +237,94 @@ impl<'m> Walk<'m> {
 pub(crate) struct Given<'a> {
     walk: Walk<'a>,
     turns: &'a [TurnLengths],
+    raw: Option<Raw<'a>>,
+}
+
+/// The lengths of the raw text a prompt ends in, as its pieces use them up.
+struct Raw<'a> {
+    /// Where it is in the prompt.
+    text: Range<usize>,
+    /// Those of what has not been reached; `None` where there are none, or they are not
+    /// the text's.
+    left: Option<&'a [u8]>,
+    begun: bool,
+}
+
+impl<'a> Raw<'a> {
+    /// The lengths of the next piece, at `at`, if they end where it does.
+    fn take(&mut self, at: &Range<usize>) -> Option<&'a [u8]> {
+        let left = self.left.take()?;
+        let sum = |lengths: &[u8]| lengths.iter().map(|l| usize::from(*l)).sum::<usize>();
+        if !std::mem::replace(&mut self.begun, true) && sum(left) != self.text.end - at.start {
+            return None;
+        }
+        let mut reached = 0;
+        let pieces = (left.iter())
+            .take_while(|length| {
+                let inside = reached < at.len();
+                reached += usize::from(**length);
+                inside
+            })
+            .count();
+        let (piece, after) = left.split_at(pieces);
+        if sum(piece) != at.len() {
+            return None;
+        }
+        self.left = Some(after);
+        Some(piece)
+    }
 }
 
 impl<'a> Given<'a> {
-    /// `None` where no message has any: the prompt is then encoded as its text alone.
-    pub(crate) fn new(marks: &'a Marks, turns: &'a [TurnLengths]) -> Option<Given<'a>> {
+    /// For a prompt whose `raw` is an unfinished call's. `None` where no message has any:
+    /// the prompt is then encoded as its text alone.
+    pub(crate) fn new(
+        marks: &'a Marks,
+        turns: &'a [TurnLengths],
+        raw: Option<Range<usize>>,
+    ) -> Option<Given<'a>> {
         turns.iter().any(|turn| !turn.is_empty()).then(|| Given {
             walk: Walk::new(marks),
             turns,
+            raw: raw.map(|text| Raw {
+                text,
+                left: turns.last().and_then(|turn| turn.get(Slot::Unfinished)),
+                begun: false,
+            }),
         })
     }
 
-    pub(crate) fn added(&mut self, id: u32) {
+    /// The added token `id`, at `at` in the prompt.
+    pub(crate) fn added(&mut self, id: u32, at: Range<usize>) {
         self.walk.added(id);
+        if let Some(raw) = self.raw.as_mut().filter(|raw| raw.text.start <= at.start) {
+            // One length, or the rest are not this text's.
+            if raw.take(&at).is_some_and(|lengths| lengths.len() != 1) {
+                raw.left = None;
+            }
+        }
     }
 
-    /// Gives `push` the ids of the run `text` and answers `true`, if lengths were given
-    /// for it that are its tokens'. On `false` what was given is not the run's.
+    /// Gives `push` the ids of the run `text`, at `at` in the prompt, and answers `true`,
+    /// if lengths were given for it that are its tokens'. On `false` what was given is not
+    /// the run's.
     ///
     /// Every piece is looked up, however few ids `push` keeps: whether the lengths are
     /// the run's does not depend on a limit.
     pub(crate) fn run(
         &mut self,
         text: &str,
+        at: Range<usize>,
         token: impl Fn(&[u8]) -> Option<u32>,
         push: impl FnMut(u32),
     ) -> bool {
-        self.walk
-            .run(text)
-            .and_then(|(turn, slot)| self.turns.get(turn)?.get(slot))
+        let held = self.walk.run(text);
+        if let Some(raw) = self.raw.as_mut().filter(|raw| raw.text.start <= at.start) {
+            return raw
+                .take(&at)
+                .is_some_and(|lengths| split(text.as_bytes(), lengths, token, push));
+        }
+        held.and_then(|(turn, slot)| self.turns.get(turn)?.get(slot))
             .is_some_and(|lengths| split(text.as_bytes(), lengths, token, push))
     }
 }
@@ -295,6 +370,9 @@ pub trait Codec {
     fn token(&self, id: u32) -> Option<(&[u8], bool)>;
     #[doc(hidden)]
     fn text(prompt: &Self::Prompt) -> &str;
+    /// Where the raw text of an unfinished call starts in it, if it ends in one.
+    #[doc(hidden)]
+    fn unfinished(prompt: &Self::Prompt) -> Option<usize>;
     #[doc(hidden)]
     fn marks(&self) -> &MarksOf;
 }
@@ -393,6 +471,16 @@ fn named_assistant<C: Codec>(codec: &C, ids: &[u32]) -> Option<usize> {
     left.is_empty().then_some(ids.len())
 }
 
+/// An added token of a rendered turn, and the run after it.
+struct Expected {
+    id: u32,
+    /// It is in the raw text the prompt ends in.
+    raw: bool,
+    run: Range<usize>,
+    /// What the run holds.
+    slot: Option<Slot>,
+}
+
 /// Whether the last turn of `rendered`, a conversation that ends with an answer sent
 /// back, begins with exactly `turn`: the ids of the turn as the answer was generated,
 /// from the one that opens it ([`last_turn`]) through the last one sampled, the first
@@ -422,36 +510,63 @@ pub fn sampled_lengths<C: Codec>(
     };
     // The rendered turn: each added token, and the run after it with what it holds.
     let mut walk = Walk::new(marks);
-    let mut expected: Vec<(u32, Range<usize>, Option<Slot>)> = Vec::new();
-    for piece in &pieces[start..] {
+    let mut expected: Vec<Expected> = Vec::new();
+    let raw = C::unfinished(rendered).unwrap_or(text.len());
+    // Where each piece starts in the text.
+    let mut from = 0;
+    for (n, piece) in pieces.iter().enumerate() {
+        let raw = from >= raw;
+        from = match piece {
+            Piece::Added(id) => from + codec.token(*id).map_or(0, |(name, _)| name.len()),
+            Piece::Run(range) => range.end,
+        };
+        if n < start {
+            continue;
+        }
         match piece {
             Piece::Added(id) => {
                 walk.added(*id);
-                expected.push((*id, 0..0, None));
+                expected.push(Expected {
+                    id: *id,
+                    raw,
+                    run: 0..0,
+                    slot: None,
+                });
             }
             Piece::Run(range) => {
                 let held = walk.run(&text[range.clone()]).map(|(_, slot)| slot);
                 if let Some(last) = expected.last_mut() {
-                    (last.1, last.2) = (range.clone(), held);
+                    last.run = range.clone();
+                    last.slot = if raw { Some(Slot::Unfinished) } else { held };
                 }
             }
         }
     }
 
     let mut lengths = Vec::new();
+    // The raw text's, and whether it takes them to encode to what was sampled.
+    let (mut raw_sizes, mut raw_differs) = (Vec::new(), false);
     let mut expected = expected.into_iter();
     let mut at = 0;
     while at < turn.len() {
         if cancelled() {
             return Ok(None);
         }
-        let Some((_, true)) = codec.token(turn[at]) else {
+        let Some((name, true)) = codec.token(turn[at]) else {
             return Ok(None);
         };
-        let Some((id, range, slot)) = expected.next().filter(|(id, ..)| *id == turn[at]) else {
+        let Some(Expected {
+            raw,
+            run: range,
+            slot,
+            ..
+        }) = expected.next().filter(|expected| expected.id == turn[at])
+        else {
             return Ok(None);
         };
-        debug_assert_eq!(id, turn[at]);
+        if raw {
+            raw_sizes.push(name.len());
+        }
         let from = at + 1;
         let run = &text[range.clone()];
         // The run's bytes yet to be sampled; `None` once one differs.
@@ -482,6 +597,9 @@ pub fn sampled_lengths<C: Codec>(
         } else {
             codec.encode_run(rendered, range.clone())?
         };
+        if slot == Some(Slot::Unfinished) {
+            raw_sizes.extend(&sizes);
+        }
         if encoded == sampled {
             continue;
         }
@@ -496,7 +614,17 @@ pub fn sampled_lengths<C: Codec>(
         if !split(run.as_bytes(), &sizes, token, |id| read_back.push(id)) || read_back != sampled {
             return Ok(None);
         }
-        lengths.push((slot, sizes));
+        if slot == Slot::Unfinished {
+            raw_differs = true;
+        } else {
+            lengths.push((slot, sizes));
+        }
+    }
+    if raw_differs {
+        let Some(sizes) = run_lengths(raw_sizes) else {
+            return Ok(None);
+        };
+        lengths.push((Slot::Unfinished, sizes));
     }
     Ok(Some(lengths))
 }
