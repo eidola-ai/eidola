@@ -357,6 +357,16 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         if continuable {
             assert_eq!(read, had, "cut at {cut}: {}", case());
             seen.continuable += 1;
+            // And it goes on as it would have: nothing was half read.
+            if cut < ids.len() {
+                let again = say(model, &next, &ids[cut..], finish);
+                assert_eq!(
+                    told(kept(&next, &again.events)),
+                    told(kept(asked, &whole.events)),
+                    "gone on with when cut at {cut}: {}",
+                    case()
+                );
+            }
         }
     }
 
@@ -482,6 +492,9 @@ fn written(dev: &DevModel) {
             }
         }
     }
+    // A stop sequence that begins inside a control token's name.
+    let asked = request(dev, Some("none"), Some("start|>"));
+    hold(&model, &asked, &text("A <|im_start|>B"), 0, &mut seen);
     eprintln!("{}: {seen:?}", dev.id);
     assert!(seen.warned > 20 && seen.warned_at_end > 5, "{seen:?}");
     assert!(seen.continuable > 200, "{seen:?}");
@@ -647,6 +660,26 @@ fn an_answer_to_text_that_does_not_come_back_says_so_at_once() {
         let at_once = composes.then_some(0);
         assert_eq!(said.warning(), at_once, "{}: {:?}", dev.id, said.events);
         assert_eq!(said.continuable, Some(!composes), "{}", dev.id);
+    }
+}
+
+/// A token whose text is given out but for an end that is held: the event is between the
+/// two when a length ends the answer there.
+#[test]
+fn the_event_is_between_a_last_token_and_what_it_left_held() {
+    for dev in [&MIMO, &DEEPSEEK, &QWEN, &QWEN35] {
+        let model = dev.loaded();
+        let asked = request(dev, Some("none"), None);
+        let held = tagged(&model, " <");
+        assert_eq!(held.len(), 1, "{}", dev.id);
+        let ids = [tagged(&model, "Let me look."), held].concat();
+        let said = say(&model, &asked, &ids, Finish::Length);
+        let text = |events: &[Event]| told(kept(&asked, events))[0].2.clone();
+        assert_eq!(
+            text(&said.events[..said.warning().unwrap()]),
+            "Let me look. "
+        );
+        assert_eq!(text(&said.events), "Let me look. <");
     }
 }
 
