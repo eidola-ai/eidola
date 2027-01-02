@@ -211,6 +211,7 @@ fn turn_lengths(lengths: Vec<(Slot, Lengths)>) -> TurnLengths {
         match slot {
             Slot::Reasoning => turn.reasoning = Some(lengths),
             Slot::Content => turn.content = Some(lengths),
+            Slot::Unfinished => turn.unfinished = Some(lengths),
             Slot::Call(call) => {
                 turn.calls.resize(turn.calls.len().max(call + 1), None);
                 turn.calls[call] = Some(lengths);
@@ -341,6 +342,7 @@ fn holds<F: Format>(format: F) {
             }),
             content: Some(vec![1]),
             calls: vec![Some(vec![255, 255]); 3],
+            unfinished: None,
         };
         let ignored = format.encode(&rendered, &[wrong], usize::MAX).unwrap();
         prop_assert_eq!(decoded(codec, &ignored), decoded(codec, &canonical));

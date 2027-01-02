@@ -103,11 +103,21 @@ impl IntoDecoding for OutputConfig {
     }
 }
 
+/// The raw text of an unfinished item, whose answer starts by reading it
+/// ([`Decoder::resuming`]).
+pub struct Resumed {
+    pub raw: String,
+    /// The turn already has a finished call.
+    pub after_calls: bool,
+}
+
 /// The engine request for `req`, plus what the output side needs.
 pub struct Prepared {
     pub request: Request,
     pub prompt_tokens: u32,
     pub output: Decoding,
+    /// What the prompt ends in the raw text of, for the decoder to go on from.
+    pub resumed: Option<Resumed>,
     /// The request's stop sequences, for every decoding.
     pub stop: Vec<String>,
     /// The completion limit is the room left in the context window rather than the
@@ -144,7 +154,7 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
         messages: req.messages.as_array().unwrap_or_default(),
         tools: req.tools.as_ref(),
         continuation: req.continuation,
-        unfinished: req.unfinished,
+        unfinished: req.unfinished.is_some(),
     };
     let format = model.codec().format();
     prompt_rules::check(format, &conversation)
@@ -186,6 +196,7 @@ pub fn prepare_checked(
         stop,
         cache_key,
         continuation,
+        unfinished,
         cached_prefix,
         turns,
         ..
@@ -205,7 +216,18 @@ pub fn prepare_checked(
     };
     drop(cache_key);
 
-    let resumes = resumes_from(model.codec().format(), &messages, continuation, thinks);
+    // An unfinished item follows the reasoning, as the content does.
+    let within = continuation.or(unfinished.as_ref().map(|_| ContinueField::Content));
+    let resumes = resumes_from(model.codec().format(), &messages, within, thinks);
+    let after_calls = messages
+        .as_array()
+        .and_then(|all| all.last())
+        .is_some_and(|m| {
+            m.get("tool_calls")
+                .and_then(Json::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+        });
+    let raw = unfinished.as_deref();
 
     // Only the template's own text becomes control tokens: one spelled by the
     // request's data is encoded as the text it is.
@@ -215,11 +237,12 @@ pub fn prepare_checked(
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.codec() {
         Codec::Qwen4(tokenizer) => {
-            let (prompt, tools) = render_qwen4(messages, tools, parse_tools, continuation, thinks)?;
+            let (prompt, tools) =
+                render_qwen4(messages, tools, parse_tools, continuation, raw, thinks)?;
             let output = Decoding::Qwen4 {
                 tokenizer: tokenizer.clone(),
                 // A continued answer's prompt has closed its reasoning.
-                thinks: prompt.effort().thinks() && continuation != Some(ContinueField::Content),
+                thinks: prompt.effort().thinks() && within != Some(ContinueField::Content),
                 tools,
             };
             match tokenizer
@@ -231,6 +254,9 @@ pub fn prepare_checked(
             }
         }
         Codec::Text { tokenizer, prompt } => {
+            if raw.is_some() {
+                return Err(NOT_TAKEN);
+            }
             let (prompt, output) = match prompt {
                 TextPrompt::Mimo(template) => {
                     render_mimo(template, messages, tools, parse_tools, continuation, thinks)?
@@ -291,6 +317,7 @@ pub fn prepare_checked(
         },
         prompt_tokens,
         output,
+        resumed: unfinished.map(|raw| Resumed { raw, after_calls }),
         stop,
         window_bound,
         declared: cached_prefix.is_some(),
@@ -636,7 +663,8 @@ pub fn qwen4_options(thinks: Option<Thinks>) -> Result<qwen4::EncodeOptions, Api
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
 /// opening a new assistant turn, or for a continuation ending inside the final message, at
-/// the field it continues, its texts as they were sent; with the schemas its output's calls
+/// the field it continues or after it in the raw text of an `unfinished` call, its texts as
+/// they were sent; with the schemas its output's calls
 /// are parsed by. The thinking setting renders on a continuation too, in the first system
 /// turn, so it must be the one the answer began under.
 fn render_qwen4(
@@ -644,6 +672,7 @@ fn render_qwen4(
     tools: Option<Json>,
     parse_tools: bool,
     continuation: Option<ContinueField>,
+    unfinished: Option<&str>,
     thinks: Option<Thinks>,
 ) -> Result<(qwen4::Qwen4Prompt, Option<ToolSchemas>), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
@@ -657,7 +686,11 @@ fn render_qwen4(
         continue_final_message: continuation,
         ..qwen4_options(thinks)?
     };
-    let prompt = qwen4::encode(&input, &options).map_err(invalid)?;
+    let prompt = match unfinished {
+        Some(raw) => qwen4::encode_unfinished(&input, &options, raw),
+        None => qwen4::encode(&input, &options),
+    }
+    .map_err(invalid)?;
     Ok((prompt, schemas))
 }
 
@@ -669,14 +702,16 @@ pub enum RenderedAnswer {
 
 /// Renders `messages`, which end with an answer, as a prompt of `model`'s that holds the
 /// answer does, with the same `tools` and thinking setting: as an earlier turn, nothing
-/// after it; or, with a `continuation`, as the last, open at the end of that field, which is
-/// what [`prepare`] renders for a request that continues it.
+/// after it; or, with a `continuation`, as the last, open at the end of that field, or with
+/// the raw text of an `unfinished` item after it, which is what [`prepare`] renders for a
+/// request that continues it.
 pub fn render_answer(
     model: &LoadedModel,
     messages: Json,
     tools: Option<Json>,
     reasoning_effort: Option<ReasoningEffort>,
     continuation: Option<ContinueField>,
+    unfinished: Option<&str>,
 ) -> Result<RenderedAnswer, ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let thinking = Thinking {
@@ -694,8 +729,13 @@ pub fn render_answer(
                 continue_final_message: continuation,
                 ..qwen4_options(thinks)?
             };
-            RenderedAnswer::Qwen4(qwen4::encode(&input, &options).map_err(invalid)?)
+            let prompt = match unfinished {
+                Some(raw) => qwen4::encode_unfinished(&input, &options, raw),
+                None => qwen4::encode(&input, &options),
+            };
+            RenderedAnswer::Qwen4(prompt.map_err(invalid)?)
         }
+        Codec::Text { .. } if unfinished.is_some() => return Err(NOT_TAKEN),
         Codec::Text { prompt, .. } => RenderedAnswer::Text(
             match prompt {
                 TextPrompt::Mimo(template) => {
@@ -759,6 +799,10 @@ pub struct Step {
     /// On a `length` finish, the same but for whether there is room to continue: true
     /// exactly when no step has said `not_continuable`.
     pub resumes: bool,
+    /// On a `length` finish, what the model had begun after everything given out: an
+    /// unfinished item's raw text, to be given out last. Empty only where the item makes
+    /// the answer continuable.
+    pub unfinished: Option<String>,
     /// On a `length` finish, the room is what ran out: the context window's
     /// ([`Prepared::window_bound`]) or the node's KV memory.
     pub out_of_room: bool,
@@ -771,6 +815,8 @@ pub struct Decoder {
     window_bound: bool,
     /// A step has said [`Step::not_continuable`].
     severed: bool,
+    /// What the raw text it goes on from gave out ([`Self::resuming`]).
+    opening: ChatDelta,
     reading: Reading,
 }
 
@@ -805,6 +851,7 @@ struct TextReading {
     reasoning: ReasoningTokens,
 }
 
+const NOT_TAKEN: ApiError = ApiError::Internal("the format takes no unfinished item");
 const UNKNOWN_TOKEN: ApiError = ApiError::Internal("the engine produced an unknown token");
 
 impl Decoder {
@@ -847,8 +894,25 @@ impl Decoder {
             done: false,
             window_bound: false,
             severed: false,
+            opening: ChatDelta::default(),
             reading,
         }
+    }
+
+    /// The answer goes on from `resumed`, which is read before anything new.
+    pub fn resuming(mut self, resumed: Option<Resumed>) -> Self {
+        if let Some(Resumed { raw, after_calls }) = resumed
+            && let Reading::Qwen4(qwen4) = &mut self.reading
+        {
+            self.opening = qwen4.parser.resume(&raw, after_calls);
+        }
+        self
+    }
+
+    /// What the answer starts with, before its first step: of an unfinished item that is
+    /// no beginning of a call, the text it is.
+    pub fn opening(&mut self) -> ChatDelta {
+        std::mem::take(&mut self.opening)
     }
 
     /// Whether the engine's limit for this request is the context window's room
@@ -911,6 +975,11 @@ impl Decoder {
             step.resumes = self.reading.resumes_exactly();
             step.out_of_room = self.window_bound || finish == Some(EngineFinish::KvExhausted);
             step.continuable = Some(step.resumes && !step.out_of_room);
+            step.unfinished = self
+                .reading
+                .unfinished()
+                .filter(|raw| !raw.is_empty() || step.continuable == Some(true))
+                .map(str::to_string);
         }
         self.done = step.finish.is_some();
         Ok(step)
@@ -930,6 +999,16 @@ impl Reading {
         match self {
             Reading::Text(text) => text.parser.resumes_exactly(),
             Reading::Qwen4(qwen4) => qwen4.parser.resumes_exactly(),
+        }
+    }
+}
+
+impl Reading {
+    /// After an ending at a length: what was begun and not given out.
+    fn unfinished(&self) -> Option<&str> {
+        match self {
+            Reading::Text(_) => None,
+            Reading::Qwen4(qwen4) => qwen4.parser.unfinished(),
         }
     }
 }

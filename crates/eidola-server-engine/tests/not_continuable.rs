@@ -2,7 +2,8 @@
 //! in every format and at every event, with no `response.done` to say so: sent back, it is
 //! the prompt and the tokens the model had sampled by then, and the answer that goes on is
 //! the one that was not cut. And an answer a length ended without that event is
-//! `continuable`, where there is room.
+//! `continuable`, where there is room. In a format that takes an unfinished item back, all
+//! of it goes back: a call half written as that item, and a finished one as the call it is.
 //!
 //! Held over written cases and over random output made to break it: tags as tokens and
 //! spelled, whole and in pieces; calls, and blocks that are none; control tokens where none
@@ -78,7 +79,8 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, reads: &[(&[u32], Option<Finish
     let (request, mut answer_of) =
         items::parse_request(body.as_bytes(), asked["model"].as_str().unwrap()).unwrap();
     let prepared = pipeline::prepare(model, &SaltDeriver::new(), WINDOW, 1, request).unwrap();
-    let mut decoder = Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into());
+    let mut decoder = Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into())
+        .resuming(prepared.resumed);
     let mut events = Vec::new();
     if decoder.starts_severed() {
         events.push(Event::NotContinuable);
@@ -87,6 +89,7 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, reads: &[(&[u32], Option<Finish
         Some(item) => Answer::continuing(item, &mut events),
         None => Answer::default(),
     };
+    answer.push(decoder.opening(), &mut events);
     let (mut continuable, mut flushed) = (None, false);
     for (ids, finish) in reads {
         let given = events.len();
@@ -106,13 +109,25 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, reads: &[(&[u32], Option<Finish
     }
 }
 
+fn takes_unfinished(dev: &str) -> bool {
+    let dev = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4]
+        .into_iter()
+        .find(|known| known.id == dev)
+        .unwrap();
+    dev.loaded().codec().format().continues_unfinished()
+}
+
 /// The items a client has of the answer to `asked` after `events`, each as it is sent
-/// back, those the request sent of it first. One that has only started is not kept.
+/// back, those the request sent of it first. One that has only started is not kept, nor
+/// is a call that has not ended.
 fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
-    // All but the user's message, the last going on with the answer's first.
+    // All but the user's message, the last going on with the answer's first or, unfinished,
+    // replaced by it.
     let mut items = asked["input"].as_array().unwrap()[1..].to_vec();
-    let base = items.len().saturating_sub(1);
-    let resumes = usize::from(!items.is_empty());
+    let replaced = items.pop_if(|item| item["type"] == "unfinished");
+    let resumes = usize::from(replaced.is_none() && !items.is_empty());
+    let base = items.len() - resumes;
+    let mut ended = items.len();
     for event in events {
         match event {
             Event::ItemStarted { index, item } => {
@@ -127,7 +142,7 @@ fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
                     StartedItem::FunctionCall { call_id, name, .. } => {
                         json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": ""})
                     }
-                    StartedItem::Unfinished => panic!("no format gives one out"),
+                    StartedItem::Unfinished => json!({"type": "unfinished", "content": ""}),
                 });
             }
             Event::ItemDelta { index, delta, .. } => {
@@ -139,13 +154,24 @@ fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
                 };
                 item[name] = (item[name].as_str().unwrap().to_string() + delta).into();
             }
+            Event::ItemDone { index, .. } => {
+                assert_eq!(base + *index as usize + 1, items.len());
+                ended = items.len();
+            }
             _ => {}
         }
     }
     for item in &mut items {
         item.as_object_mut().unwrap().remove("status");
     }
-    items.pop_if(|item| item["content"] == "");
+    let whole = |item: &Value| item["type"] == "function_call" || item["type"] == "unfinished";
+    if ended < items.len() {
+        items.pop_if(|item| whole(item) || item["content"] == "");
+    }
+    // Until something has taken its place.
+    if items.len() == base {
+        items.extend(replaced);
+    }
     items
 }
 
@@ -154,7 +180,13 @@ fn resuming(asked: &Value, mut items: Vec<Value>) -> Value {
     let Some(last) = items.last_mut() else {
         return asked.clone();
     };
-    last["status"] = "incomplete".into();
+    match last["type"].as_str().unwrap() {
+        "unfinished" => {}
+        "function_call" if takes_unfinished(asked["model"].as_str().unwrap()) => {
+            items.push(json!({"type": "unfinished", "content": ""}));
+        }
+        _ => last["status"] = "incomplete".into(),
+    }
     let mut next = asked.clone();
     let input = next["input"].as_array_mut().unwrap();
     input.truncate(1);
@@ -162,14 +194,32 @@ fn resuming(asked: &Value, mut items: Vec<Value>) -> Value {
     next
 }
 
-/// What an answer's items say, but for the ids of its calls.
+/// What an answer's items say, but for the ids of its calls. Neighbouring messages are
+/// one: what an unfinished item became is an item of its own, though it be text.
 fn told(items: Vec<Value>) -> Vec<(String, String, String)> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
-    let told = items.iter().map(|item| {
+    let mut told: Vec<(String, String, String)> = Vec::new();
+    for item in &items {
         let said = text(&item["content"]) + &text(&item["arguments"]);
-        (text(&item["type"]), text(&item["name"]), said)
-    });
-    told.collect()
+        match told.last_mut() {
+            Some((kind, _, before)) if kind == "message" && item["type"] == "message" => {
+                before.push_str(&said);
+            }
+            _ => told.push((text(&item["type"]), text(&item["name"]), said)),
+        }
+    }
+    told
+}
+
+/// [`told`] of a whole answer to `asked`, which has taken the place of the unfinished item
+/// `asked` ends with though it be nothing.
+fn told_whole(asked: &Value, whole: &Said) -> Vec<(String, String, String)> {
+    let mut items = kept(asked, &whole.events);
+    let begun = |event: &Event| matches!(event, Event::ItemStarted { .. });
+    if !whole.events.iter().any(begun) {
+        items.pop_if(|item| item["type"] == "unfinished");
+    }
+    told(items)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -233,7 +283,12 @@ fn request(dev: &DevModel, effort: Option<&str>, stop: Option<&str>) -> Value {
         "tools": [{
             "type": "function",
             "name": "weather",
-            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            "parameters": {"type": "object", "properties": {
+                "city": {"type": "string"},
+                "days": {"type": "number"},
+                "units": {"type": "object"},
+                "brief": {"type": "boolean"},
+            }},
         }],
     });
     if let Some(effort) = effort {
@@ -339,8 +394,8 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         }
         let again = say(model, &next, rest, finish);
         assert_eq!(
-            told(kept(&next, &again.events)),
-            told(kept(asked, &whole.events)),
+            told_whole(&next, &again),
+            told_whole(asked, &whole),
             "resumed at event {at}, token {tokens}: {}",
             case()
         );
@@ -377,8 +432,8 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
             if cut < ids.len() {
                 let again = say(model, &next, &ids[cut..], finish);
                 assert_eq!(
-                    told(kept(&next, &again.events)),
-                    told(kept(asked, &whole.events)),
+                    told_whole(&next, &again),
+                    told_whole(asked, &whole),
                     "gone on with when cut at {cut}: {}",
                     case()
                 );
@@ -395,7 +450,8 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         seen.warned += 1;
     }
     // Nor does it say so of an answer that could be: what it went on to give out is not
-    // what was sampled, or is in a block, or was held when it ended.
+    // what was sampled, or was held when it ended, or is in a block where a format takes
+    // none back.
     if asked.get("stop").is_some() || whole.flushed {
         return;
     }
@@ -405,7 +461,7 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         _ => "<tool_call>",
     };
     let block = |item: &Value| item["type"] == "function_call" || item.to_string().contains(open);
-    let lost = items.iter().any(block)
+    let lost = (items.iter().any(block) && !takes_unfinished(asked["model"].as_str().unwrap()))
         || prompt(model, &resuming(asked, items)).map(|ids| read_as(model, &ids))
             != Ok(sampled.clone());
     assert!(lost, "a needless event {warning}: {}", case());
@@ -428,6 +484,32 @@ fn call(format: PromptFormat, name: &str, city: &str) -> String {
             "<tool_call>\n<function={name}>\n<parameter=city>\n{city}\n</parameter>\n</function>\n</tool_call>"
         ),
     }
+}
+
+/// Values of a call's parameters that are no strings: written as a prompt writes them, and
+/// not.
+const VALUES: [(&str, &str, bool); 9] = [
+    ("days", "3", true),
+    ("days", "1.5", true),
+    ("units", "{\"t\": \"°C\", \"v\": [1, null]}", true),
+    ("days", "1.50", false),
+    ("days", "1e3", false),
+    ("units", "{\"t\":\"C\"}", false),
+    ("units", "{\n  \"t\": \"C\"\n}", false),
+    ("units", "{\"t\": \"\\u00b0C\"}", false),
+    ("brief", "True", false),
+];
+
+/// A call of `weather` with one parameter that is no string.
+fn valued(format: PromptFormat, key: &str, value: &str) -> String {
+    let (name, ours) = match format {
+        PromptFormat::DeepSeekV41 => (
+            "name=\"city\" string=\"true\"",
+            "name=\"KEY\" string=\"false\"",
+        ),
+        _ => ("parameter=city", "parameter=KEY"),
+    };
+    call(format, "weather", value).replace(name, &ours.replace("KEY", key))
 }
 
 /// What a new answer that thinks opens with.
@@ -493,8 +575,15 @@ fn written(dev: &DevModel) {
         [text("A "), bytes(image), text(" B")].concat(),
         [text("A "), bytes(&image[..9]), text(" B")].concat(),
     ];
+    let valued: Vec<Vec<u32>> = (VALUES.iter())
+        .map(|(key, value, _)| text(&format!("A.\n{}", valued(format, key, value))))
+        .collect();
     let mut seen = Seen::default();
-    for (effort, answers) in [("high", &thought[..]), ("none", &plain[..])] {
+    for (effort, answers) in [
+        ("high", &thought[..]),
+        ("none", &plain[..]),
+        ("none", &valued),
+    ] {
         for stop in [None, Some("über\n quick"), Some("B")] {
             let asked = request(dev, Some(effort), stop);
             for ids in answers {
@@ -572,7 +661,7 @@ fn hostile(model: &LoadedModel, random: &mut Random, thinks: bool) -> Vec<u32> {
             let from = random.below(bytes.len());
             bytes[from..from + 1 + random.below(bytes.len() - from)].to_vec()
         };
-        let piece = match random.below(16) {
+        let piece = match random.below(18) {
             0..6 => tagged(model, random.of(&WORDS)),
             6 => tagged(model, random.of(&TAGS)),
             7 | 8 => spelled(model, random.of(&TAGS).as_bytes()),
@@ -585,6 +674,18 @@ fn hostile(model: &LoadedModel, random: &mut Random, thinks: bool) -> Vec<u32> {
                 spelled(model, call.as_bytes())
             }
             14 if thinks && at > 0 => tagged(model, "</think>"),
+            16 | 17 => {
+                let (key, value, _) = VALUES[random.below(VALUES.len())];
+                let text = valued(format, key, value);
+                // Whole, or as far as the last of its tokens that is kept.
+                let ids = tagged(model, &text);
+                let kept = if random.below(2) == 0 {
+                    ids.len()
+                } else {
+                    1 + random.below(ids.len())
+                };
+                ids[..kept].to_vec()
+            }
             _ => tagged(model, " word and"),
         };
         ids.extend(piece);
@@ -710,6 +811,7 @@ fn the_event_is_just_before_what_makes_it_true() {
         let format = model.codec().format();
         let asked = request(dev, Some("none"), None);
         let sunny = tagged(&model, &call(format, "weather", "Oslo"));
+        let compact = tagged(&model, &valued(format, "days", "1e3"));
         let half = match format {
             PromptFormat::DeepSeekV41 => "<｜DSML｜ ca",
             _ => "</tool_ca",
@@ -722,7 +824,8 @@ fn the_event_is_just_before_what_makes_it_true() {
         };
         let stray = spelled(&model, &[0xff]);
         let mut cases = vec![
-            (sunny, true),
+            (sunny, !format.continues_unfinished()),
+            (compact, true),
             (stray, true),
             (tagged(&model, " more"), false),
         ];
@@ -739,11 +842,8 @@ fn the_event_is_just_before_what_makes_it_true() {
             );
             let before = kept(&asked, &said.events[..said.resumable()]);
             let text = before[0]["content"].as_str().unwrap();
-            let all = if warns {
-                "Let me look."
-            } else {
-                "Let me look. more"
-            };
+            let all = told(kept(&asked, &said.events))[0].2.clone();
+            let all = if warns { "Let me look." } else { &all };
             assert_eq!(text, all, "{}: {:?}", dev.id, said.events);
         }
     }

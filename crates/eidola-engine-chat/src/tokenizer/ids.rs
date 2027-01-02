@@ -164,20 +164,25 @@ impl IdsEncoder {
             capacity_limit: text.len().min(limit),
             block_size: 4,
         };
+        // Where the next piece starts.
+        let mut from = 0;
         let whole = self.split_added(owner, text, data, |piece| match piece {
             Piece::Added(id) => {
+                let name = owner.token_bytes(id).map_or(0, <[u8]>::len);
                 if let Some(given) = &mut given {
-                    given.added(id);
+                    given.added(id, from..from + name);
                 }
+                from += name;
                 Ok(output.push(id))
             }
             Piece::Run(range) => {
-                let text = &text[range];
+                from = range.end;
+                let text = &text[range.clone()];
                 let before = output.ids.len();
                 // Past the limit an id is counted by none: `Output` keeps no more.
                 let sampled = given.as_mut().is_some_and(|given| {
                     let token = |piece: &[u8]| owner.ordinary_token(piece);
-                    given.run(text, token, |id| {
+                    given.run(text, range, token, |id| {
                         output.push(id);
                     })
                 });

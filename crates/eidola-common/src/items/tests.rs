@@ -872,10 +872,11 @@ fn a_refusal_names_the_item() {
     assert_eq!(refusal.unwrap_err().param, "tools[0]");
 }
 
-/// No format takes a request that ends with an unfinished item yet, whatever it
-/// says and whatever comes before it. It is in no message, and a refusal names it.
+/// Only some formats take a request that ends with an unfinished item, and they take it
+/// whatever it says and wherever in the turn it is. It is in no message, and a refusal
+/// names it.
 #[test]
-fn an_unfinished_item_is_refused_by_every_format() {
+fn an_unfinished_item_is_taken_or_refused_by_format() {
     for before in [
         json!([user("q")]),
         json!([user("q"), reasoning("r")]),
@@ -887,8 +888,12 @@ fn an_unfinished_item_is_refused_by_every_format() {
             input.extend(items(json!([unfinished(text)])));
             assert_eq!(chat_messages(&input), chat_messages(&without));
             for format in PromptFormat::ALL {
-                assert!(!format.continues_unfinished());
-                let refusal = check_prompt(format, &input, None, None).unwrap_err();
+                let checked = check_prompt(format, &input, None, None);
+                if format.continues_unfinished() {
+                    assert_eq!(checked, Ok(()), "{format:?}");
+                    continue;
+                }
+                let refusal = checked.unwrap_err();
                 let last = without.len();
                 assert_eq!(refusal.param, format!("input[{last}]"), "{format:?}");
                 assert!(refusal.reason.contains("unfinished"), "{format:?}");
