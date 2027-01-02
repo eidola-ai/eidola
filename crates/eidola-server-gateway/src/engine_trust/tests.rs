@@ -1198,8 +1198,8 @@ fn every_variable_the_node_requires_is_checked() {
         (env::KERNELS_DIR, "kernels"),
         (env::CUDA_GRAPHS, "yes"),
         (env::GPU_CC, "optional"),
-        // Past MiMo-V2.6-Flash's three MTP layers, the cuda executor's bound.
-        (env::DRAFT_TOKENS, "4"),
+        // Past what any architecture drafts with the cuda executor.
+        (env::DRAFT_TOKENS, "8"),
         (env::MAX_MODEL_LEN, "-1"),
         (env::MAX_SEQS, "0"),
         (env::MAX_BATCHED_TOKENS, "many"),
@@ -1222,6 +1222,18 @@ fn every_variable_the_node_requires_is_checked() {
             &format!("the node would refuse this env: configuration refused: {name}"),
         );
     }
+
+    // Within that, but past MiMo-V2.6-Flash's own three.
+    let drafts = text
+        .lines()
+        .find(|l| l.contains("- ENGINE_DRAFT_TOKENS:"))
+        .unwrap();
+    let mut tree = Tree::fixture();
+    tree.edit_config(drafts, "      - ENGINE_DRAFT_TOKENS: \"4\"");
+    refused(
+        &tree,
+        "MimoV26Flash drafts at most 3 with the cuda executor",
+    );
 
     // The cpu executor's block count is refused with cuda, not ignored.
     let mut tree = Tree::fixture();
