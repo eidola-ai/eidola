@@ -14,7 +14,7 @@ use super::answer::WholeAnswer;
 use super::contract::RequestRefusal;
 use super::http::ErrorAnswer;
 use super::request::ProxyRequest;
-use super::{messages, responses};
+use super::{chat, messages, responses};
 
 /// An API a caller may speak.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,8 @@ pub(crate) enum Api {
     Responses,
     /// Anthropic's Messages API, at `/v1/messages`.
     Messages,
+    /// OpenAI's Chat Completions API, at `/v1/chat/completions`.
+    Chat,
 }
 
 impl Api {
@@ -31,17 +33,19 @@ impl Api {
         match path {
             "/v1/responses" => Some(Api::Responses),
             "/v1/messages" => Some(Api::Messages),
+            "/v1/chat/completions" => Some(Api::Chat),
             _ => None,
         }
     }
 
-    /// The API a request for `path` is answered in, its failures too: OpenAI's
-    /// where the path is neither's.
+    /// The API a request for `path` is answered in, its failures too: the
+    /// Responses API's, which every OpenAI error is like, where the path is no
+    /// API's.
     pub(crate) fn spoken_at(path: &str) -> Api {
         if path == "/v1/messages" || path.starts_with("/v1/messages/") {
             Api::Messages
         } else {
-            Api::Responses
+            Api::at(path).unwrap_or(Api::Responses)
         }
     }
 
@@ -49,6 +53,7 @@ impl Api {
         match self {
             Api::Responses => responses::read(body),
             Api::Messages => messages::read(body),
+            Api::Chat => chat::read(body),
         }
     }
 
@@ -56,7 +61,7 @@ impl Api {
     /// header. **Read here and never forwarded**, as a body's is.
     pub(crate) fn cache_name(self, headers: &HeaderMap) -> Option<String> {
         match self {
-            Api::Responses => None,
+            Api::Responses | Api::Chat => None,
             Api::Messages => {
                 let session = headers.get(messages::SESSION_HEADER)?.to_str().ok()?;
                 (!session.is_empty()).then(|| session.to_string())
@@ -69,6 +74,13 @@ impl Api {
         match self {
             Api::Responses => (error.status, openai_error(error)),
             Api::Messages => messages::error(error),
+            Api::Chat => {
+                let mut document = openai_error(error);
+                if let Some(message) = too_long(error) {
+                    document["error"]["message"] = message.into();
+                }
+                (error.status, document)
+            }
         }
     }
 
@@ -80,6 +92,18 @@ impl Api {
             && status.is_client_error()
             && !matches!(status.as_u16(), 408 | 409 | 429)
     }
+}
+
+/// What a conversation that does not fit is refused with: **the words agents
+/// look for** before they shorten one by themselves, Claude Code, pi and OpenClaw
+/// among them. One whose cost is more than a request may hold is said so too,
+/// since a shorter conversation mends it.
+pub(crate) fn too_long(answer: &ErrorAnswer<'_>) -> Option<String> {
+    matches!(
+        answer.code,
+        Some("context_length_exceeded" | "request_too_large")
+    )
+    .then(|| format!("prompt is too long: {}", answer.message))
 }
 
 /// The OpenAI error document: `{"error": {...}}`, with `param` where the
@@ -101,6 +125,7 @@ fn openai_error(answer: &ErrorAnswer<'_>) -> Value {
 pub(crate) enum Reply {
     Responses(responses::Reply),
     Messages(messages::Reply),
+    Chat(chat::Reply),
 }
 
 impl Default for Reply {
@@ -116,6 +141,7 @@ impl Reply {
         match self {
             Reply::Responses(_) => responses::member(member),
             Reply::Messages(_) => messages::member(member),
+            Reply::Chat(_) => chat::member(member),
         }
     }
 
@@ -124,6 +150,7 @@ impl Reply {
         match self {
             Reply::Responses(reply) => Box::new(responses::Writer::new(reply, model)),
             Reply::Messages(reply) => Box::new(messages::Writer::new(reply, model)),
+            Reply::Chat(reply) => Box::new(chat::Writer::new(reply, model)),
         }
     }
 }

@@ -147,7 +147,7 @@ fn a_key_is_taken_from_either_header() {
 }
 
 /// The answer of a turn with one tool call, whose arguments are `arguments`.
-fn tool_turn(arguments: &str) -> chat_harness::items::Script {
+pub fn tool_turn(arguments: &str) -> chat_harness::items::Script {
     chat_harness::items::Script {
         items: vec![
             json!({"type": "reasoning", "content": "Hm.\n", "tokens": "BB"}),

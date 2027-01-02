@@ -1,6 +1,6 @@
 //! What the proxy will send, judged before anything is spent.
 //!
-//! A caller's body is read by the module for its API ([`super::responses`]),
+//! A caller's body is read by the module for its API ([`super::api`]),
 //! which refuses what no route honors and notes what it left out. What is built
 //! of it for an Eidola route is then held to the request type the gateway and
 //! its nodes read ([`eidola_common::items`]), its subset, its model's prompt

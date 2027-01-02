@@ -2,10 +2,10 @@
 //! Eidola-served models through, in the API each already speaks.
 //!
 //! One module reads and writes each API a tool may speak ([`responses`] is
-//! OpenAI's Responses API, [`messages`] Anthropic's Messages API), all through
-//! one door ([`api`]): it turns the tool's body into a [`request::ProxyRequest`],
-//! whose conversation is [`eidola_common::items`], and the answer's events into
-//! the API's own. Everything between knows items only: [`contract`] holds a
+//! OpenAI's Responses API, [`chat`] its older Chat Completions API and
+//! [`messages`] Anthropic's Messages API), all through one door ([`api`]): it
+//! turns the tool's body into a [`request::ProxyRequest`], whose conversation is
+//! [`eidola_common::items`], and the answer's events into the API's own. Everything between knows items only: [`contract`] holds a
 //! request to what its route takes, [`route`] sends it and pays for it, and
 //! [`answer`] reads every route's answer as items.
 //!
@@ -82,6 +82,7 @@
 
 mod answer;
 mod api;
+mod chat;
 pub mod contract;
 pub mod http;
 pub mod listener;

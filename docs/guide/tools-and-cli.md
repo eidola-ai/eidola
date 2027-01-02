@@ -6,7 +6,7 @@ Eidola is not limited to its own chat window. You can connect coding editors, wr
 
 Many third-party apps — code editors, terminal assistants, browser extensions, and custom scripts — let you plug in a model provider by entering a base URL and an API key.
 
-Eidola's **local inference proxy** is such a provider, right on your own computer (`http://127.0.0.1:11437` by default), for tools that speak OpenAI's **Responses API** or Anthropic's **Messages API**. Requests sent through the proxy go through Eidola's normal privacy pipeline:
+Eidola's **local inference proxy** is such a provider, right on your own computer (`http://127.0.0.1:11437` by default), for tools that speak OpenAI's **Responses** or **Chat Completions API** or Anthropic's **Messages API**. Requests sent through the proxy go through Eidola's normal privacy pipeline:
 
 - Hosted requests still verify hardware attestation on every connection and pay with your anonymous credit tokens.
 - Requests are logged in your local **Record** so you can audit attestations and spending.
@@ -23,20 +23,29 @@ Open **Settings → Proxy** in the desktop app:
 
 ### What the proxy answers
 
-Tools ask for answers with `POST /v1/responses` (OpenAI's Responses API) or `POST /v1/messages` (Anthropic's Messages API), streamed or whole. OpenAI's older Chat Completions API (`/v1/chat/completions`) is not served: in a tool that offers both, choose Responses. The key goes in `Authorization: Bearer` or in `x-api-key`.
+Tools ask for answers with `POST /v1/responses` (OpenAI's Responses API), `POST /v1/chat/completions` (its older Chat Completions API) or `POST /v1/messages` (Anthropic's Messages API), streamed or whole. In a tool that offers both of OpenAI's, choose Responses: it says more about an answer, as [described below](#chat-completions). The key goes in `Authorization: Bearer` or in `x-api-key`.
 
 The proxy keeps no conversations, so a tool sends the whole conversation each time, as tools that set `store` to `false` do. It reads text messages, reasoning, and function tools with their calls and results. What a request asks for beyond that is handled in one of two ways:
 
-- **Refused, whatever the key's setting:** anything that would change the answer and that the proxy cannot do. Examples are a stored conversation (`store: true`, `previous_response_id`), a required output format, and penalties. The `400` error names the field: in `param`, or in the message on `/v1/messages`. Spelling out a default, such as `store: false`, is accepted.
+- **Refused, whatever the key's setting:** anything that would change the answer and that the proxy cannot do. Examples are a conversation kept by the server (`store: true` or `previous_response_id` on `/v1/responses`), a required output format, and penalties. The `400` error names the field: in `param`, or in the message on `/v1/messages`. Spelling out a default, such as `store: false`, is accepted.
 - **Left out:** what a model can answer without, such as a hosted tool like `web_search`, or a field the API does not have. Turn on **Refuse unknown fields** for a key, or run `eidola proxy key fields <id> strict`, to have such a request refused instead.
 
-**Images and files.** The models are shown only text. `/v1/responses` refuses a request with an image or a file. On `/v1/messages` a short note takes its place, which tells the model that something was there and cannot be shown, so a conversation with a screenshot in it can go on. A key that refuses unknown fields refuses it there too.
+**Images and files.** The models are shown only text. `/v1/responses` refuses a request with an image or a file. On the other two a short note takes its place, which tells the model that something was there and cannot be shown, so a conversation with a screenshot in it can go on. A key that refuses unknown fields refuses it there too.
 
 Some models take a system message only at the start of a conversation. The proxy gives such a model a later one as a user message, or refuses the request under a key that refuses unknown fields.
 
-**Continuing an answer.** On `/v1/responses`, an answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped. On `/v1/messages`, a conversation that ends with an assistant message is continued from there.
+**Continuing an answer.** On `/v1/responses`, an answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped. On `/v1/messages`, a conversation that ends with an assistant message is continued from there. On `/v1/chat/completions`, it is where the request sets vLLM's `continue_final_message`. Both answer with only what is new.
 
-**Reasoning.** A tool that lists `reasoning.encrypted_content` in `include` gets each reasoning item's text in that field as well, so it can send the reasoning back later. On `/v1/messages`, each `thinking` block's `signature` holds its text in the same way, even where the tool asked for the thinking itself to be left out. Despite the names of these fields, Eidola's value is **encoded, not encrypted**: anyone who has it can read the reasoning. Treat it like the rest of the conversation. Reasoning that another provider signed or encrypted is left out.
+**Reasoning.** A tool that lists `reasoning.encrypted_content` in `include` gets each reasoning item's text in that field as well, so it can send the reasoning back later. On `/v1/messages`, each `thinking` block's `signature` holds its text in the same way, even where the tool asked for the thinking itself to be left out. Despite the names of these fields, Eidola's value is **encoded, not encrypted**: anyone who has it can read the reasoning. Treat it like the rest of the conversation. Reasoning that another provider signed or encrypted is left out. On `/v1/chat/completions` the reasoning is plain text in `reasoning_content`, and a tool sends it back there.
+
+### Chat Completions
+
+Agents such as pi, goose, Hermes and OpenClaw can use this API. In it a message has one piece of reasoning, one text and one list of tool calls, with no order between them. Two things follow:
+
+- **An answer that goes back and forth**, with text between two pieces of reasoning for example, is given with each kind joined together. Streamed, it arrives in order. Once the tool sends it back, the order is gone, so the model sees its earlier answer slightly changed, and the cached part of the conversation ends before that answer.
+- **A tool must send `reasoning_content` back** for a model to see its earlier reasoning. Some do so only for models they know.
+
+`max_completion_tokens` and the older `max_tokens` both limit the answer, and a streamed answer ends with its token counts where `stream_options.include_usage` asks for them. What would change the answer and cannot be done is refused: several answers (`n`), a JSON `response_format`, `logprobs`, and the `functions` that came before `tools`.
 
 ### Claude Code
 
@@ -101,7 +110,7 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 
 ### Errors from a model's server
 
-When a model's server refuses a request, the proxy answers with the server's status and an error in the shape of the API the tool used. In OpenAI's, `code` names a problem with the request itself, such as `context_length_exceeded` when a conversation no longer fits the model, so a tool can shorten it and try again. It is `null` when the server gave no code, and when the refusal concerns something the proxy handles for the tool, such as paying for the request or the backend's own API key. On `/v1/messages`, a conversation that no longer fits is a `400` whose message begins `prompt is too long`.
+When a model's server refuses a request, the proxy answers with the server's status and an error in the shape of the API the tool used. In OpenAI's, `code` names a problem with the request itself, such as `context_length_exceeded` when a conversation no longer fits the model, so a tool can shorten it and try again. It is `null` when the server gave no code, and when the refusal concerns something the proxy handles for the tool, such as paying for the request or the backend's own API key. On `/v1/messages` and `/v1/chat/completions`, a conversation that no longer fits is a `400` whose message begins `prompt is too long`, which agents look for.
 
 ### Reasoning effort
 
@@ -115,11 +124,13 @@ Eidola's hosted models reason before they answer at a level you can set per requ
 | MiMo-V2.6 | off | on | on | on | on | on | on |
 | Qwen3.5 | off | on | on | on | on | on | off |
 
+On `/v1/chat/completions` the level is `reasoning_effort`. `enable_thinking`, which Qwen's and vLLM's servers read, on its own or in `chat_template_kwargs`, turns reasoning off (`none`) or on (`high`, where no level is given).
+
 On `/v1/messages` the level is `output_config.effort`, whose `max` is asked as `xhigh`, and `thinking` of type `disabled` is `none`. A `thinking` budget only chooses a level where no effort is given: it is not a limit.
 
 MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. DeepSeek's levels are its own release's reading of OpenAI's. Any other value is refused. Reasoning is generated output: it is charged as output tokens and counts toward `max_output_tokens`.
 
-On an external OpenAI-compatible backend, the proxy sends the effort as you wrote it, and that backend decides what it means. On an on-device model it cannot say what the model's template does with a level: `/v1/responses` refuses one, and `/v1/messages`, whose tools send one with every request, leaves it out unless the key refuses unknown fields.
+On an external OpenAI-compatible backend, the proxy sends the effort as you wrote it, and that backend decides what it means. On an on-device model it cannot say what the model's template does with a level: `/v1/responses` refuses one, and the other two, whose tools often send one with every request, leave it out unless the key refuses unknown fields.
 
 ### Top-k and min-p sampling
 

@@ -418,21 +418,12 @@ async fn answer(
         (&Method::POST, path) if Api::at(path) == Some(api) => {
             inference_response(core, api, request, caller, shutdown, tenancy).await
         }
-        // Where most tools first look: told where to go instead.
-        (_, "/v1/chat/completions") => error_response(
-            api,
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "Eidola's local proxy does not serve chat completions: set the tool to use the \
-             Responses API (/v1/responses) or the Messages API (/v1/messages).",
-            None,
-        ),
         _ => error_response(
             api,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "Eidola's local proxy serves model listing, the Responses API and the Messages API \
-             only.",
+            "Eidola's local proxy serves model listing and the Responses, Chat Completions and \
+             Messages APIs only.",
             None,
         ),
     }

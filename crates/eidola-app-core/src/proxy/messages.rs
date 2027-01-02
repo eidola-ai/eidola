@@ -45,7 +45,7 @@
 //! Which `stop_sequences` ended an answer is not known: it ends as `end_turn`.
 
 use eidola_common::items::events::{Event, StartedItem, Usage};
-use eidola_common::items::{Content, Incomplete, Item, Part, Phase, Role, Tool};
+use eidola_common::items::{Content, Incomplete, Item, Part, Role, Tool};
 use eidola_common::prompt_rules::ReasoningEffort;
 use hyper::StatusCode;
 use serde_json::{Map, Value, json};
@@ -55,7 +55,8 @@ use super::api;
 use super::contract::{RequestRefusal, says_nothing};
 use super::http::ErrorAnswer;
 use super::reading::{
-    Read, Reading, Rule, Unseen, content_of, is_integer, part, said, seal, system, unseal,
+    Read, Reading, Rule, Unseen, content_of, is_integer, object_of, part, place_phases, said, seal,
+    system, text, unseal,
 };
 use super::request::ProxyRequest;
 
@@ -236,28 +237,6 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
         paths: reading.paths,
         reply: api::Reply::Messages(reply),
     })
-}
-
-/// Give each message of the assistant's the phase the engine that wrote it
-/// gave it: `commentary` where a call comes right after it, and `final_answer`
-/// anywhere else. The API loses it, and a prompt that is to repeat what was
-/// generated needs it.
-fn place_phases(items: &mut [Item]) {
-    for i in 0..items.len() {
-        let called = matches!(items.get(i + 1), Some(Item::FunctionCall { .. }));
-        if let Item::Message {
-            role: Role::Assistant,
-            phase,
-            ..
-        } = &mut items[i]
-        {
-            *phase = Some(if called {
-                Phase::Commentary
-            } else {
-                Phase::FinalAnswer
-            });
-        }
-    }
 }
 
 const NOT_THE_CALLERS: &str = "this proxy runs no tools of its own, and offers a model only \
@@ -780,42 +759,18 @@ fn blocks<'a>(at: &str, content: &'a Value) -> Read<std::borrow::Cow<'a, [Value]
     }
 }
 
-fn object_of<'a>(at: &str, value: &'a Value) -> Read<&'a Map<String, Value>> {
-    value
-        .as_object()
-        .ok_or_else(|| RequestRefusal::invalid(at, "this must be an object"))
-}
-
-fn text(at: &str, object: &Map<String, Value>, member: &str) -> Read<String> {
-    object
-        .get(member)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            RequestRefusal::invalid(
-                format!("{at}.{member}"),
-                format!("`{member}` must be a string"),
-            )
-        })
-}
-
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
 /// A failure as the API says it: its status and its document.
 ///
-/// **A conversation that does not fit is said as Anthropic says it**, `prompt
-/// is too long`, which is what Claude Code looks for before it shortens one by
-/// itself. So is one whose cost is more than a request may hold, which a
-/// shorter conversation mends too.
+/// A conversation that does not fit is a `400` ([`api::too_long`]), as
+/// Anthropic has it.
 pub(crate) fn error(answer: &ErrorAnswer<'_>) -> (StatusCode, Value) {
-    let (status, message) = match answer.code {
-        Some("context_length_exceeded" | "request_too_large") => (
-            StatusCode::BAD_REQUEST,
-            format!("prompt is too long: {}", answer.message),
-        ),
-        _ => (answer.status, answer.message.clone()),
+    let (status, message) = match api::too_long(answer) {
+        Some(message) => (StatusCode::BAD_REQUEST, message),
+        None => (answer.status, answer.message.clone()),
     };
     let kind = match status.as_u16() {
         401 => "authentication_error",

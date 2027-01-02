@@ -46,13 +46,9 @@ use serde_json::{Map, Value, json};
 
 use super::answer::WholeAnswer;
 use super::api;
-use super::contract::{
-    RequestRefusal, null, null_or_false, null_or_one, null_or_zero, says_nothing,
-};
+use super::contract::{RequestRefusal, null, null_or_false, says_nothing};
 use super::http::ErrorAnswer;
-use super::reading::{
-    Read, Reading, Rule, content_of, is_integer, part, said, seal, system, unseal,
-};
+use super::reading::{Read, Reading, Rule, content_of, part, said, sampling, seal, system, unseal};
 use super::request::ProxyRequest;
 
 const SEALED_REASONING: &str = "reasoning.encrypted_content";
@@ -83,20 +79,10 @@ const READ: &[&str] = &[
     "client_metadata",
 ];
 
-/// The sampling members, each passed on as it came.
-const SAMPLING: &[Rule] = &[
-    ("temperature", Value::is_number, "a number"),
-    ("top_p", Value::is_number, "a number"),
-    ("top_k", is_integer, "an integer"),
-    ("min_p", Value::is_number, "a number"),
-    ("seed", is_integer, "an integer"),
-    ("stop", is_stop, "a string or a list of strings"),
-];
-
 /// Members that would change the answer if they were honored, which no route
-/// does: the values that change nothing, and how to say them. Any other value is
-/// refused under any key. The chat completions API's own members are among them,
-/// so a cap or a setting sent by its other name is not taken for none.
+/// does, besides those of every API ([`super::reading::NOT_HONORED`]). The chat
+/// completions API's own members are among them, so a cap or a setting sent by
+/// its other name is not taken for none.
 const NOT_HONORED: &[Rule] = &[
     ("store", null_or_false, "false"),
     ("background", null_or_false, "false"),
@@ -110,10 +96,6 @@ const NOT_HONORED: &[Rule] = &[
     ("truncation", no_truncation, r#""disabled""#),
     ("context_management", says_nothing, "null"),
     ("max_tool_calls", null, "null"),
-    ("top_logprobs", null_or_zero, "0"),
-    ("presence_penalty", null_or_zero, "0"),
-    ("frequency_penalty", null_or_zero, "0"),
-    ("repetition_penalty", null_or_one, "1"),
     ("messages", null, "`input`"),
     ("max_tokens", null, "`max_output_tokens`"),
     ("max_completion_tokens", null, "`max_output_tokens`"),
@@ -122,35 +104,13 @@ const NOT_HONORED: &[Rule] = &[
     ("chat_template_kwargs", says_nothing, "`reasoning.effort`"),
     ("thinking", null, "`reasoning.effort`"),
     ("response_format", null, "null"),
-    ("functions", says_nothing, "`tools`"),
-    ("function_call", null, "`tool_choice`"),
-    ("verbosity", null, "null"),
-    ("n", null_or_one, "1"),
-    ("best_of", null_or_one, "1"),
-    ("logprobs", null_or_false, "false"),
-    ("logit_bias", says_nothing, "an empty object"),
-    ("min_tokens", null_or_zero, "0"),
-    ("ignore_eos", null_or_false, "false"),
-    ("stop_token_ids", says_nothing, "an empty list"),
     ("modalities", null, "null"),
-    ("audio", null, "null"),
-    ("prediction", null, "null"),
-    ("guided_json", null, "null"),
-    ("guided_regex", null, "null"),
-    ("guided_choice", null, "null"),
-    ("guided_grammar", null, "null"),
-    ("structured_outputs", null, "null"),
-    ("json_schema", null, "null"),
-    ("grammar", null, "null"),
+    ("function_call", null, "`tool_choice`"),
 ];
 
 fn no_truncation(v: &Value) -> bool {
     v.is_null() || v == "disabled"
 }
-fn is_stop(v: &Value) -> bool {
-    v.is_string() || v.as_array().is_some_and(|s| s.iter().all(Value::is_string))
-}
-
 /// What the answer to a request is written by.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reply {
@@ -183,22 +143,7 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
         .as_object()
         .ok_or_else(|| invalid("", "the request body must be a JSON object"))?;
     let mut reading = Reading::<Reply>::default();
-    for (name, value) in object {
-        if READ.contains(&name.as_str()) {
-            continue;
-        }
-        match NOT_HONORED.iter().find(|(known, ..)| known == name) {
-            Some((_, neutral, _)) if neutral(value) => {}
-            Some((_, _, instead)) => {
-                return Err(RequestRefusal::unsupported(
-                    name.as_str(),
-                    format!("this proxy cannot honor `{name}`: leave it out, or send {instead}"),
-                ));
-            }
-            None if says_nothing(value) => {}
-            None => reading.leave(|| RequestRefusal::unknown("", name)),
-        }
-    }
+    reading.members(object, READ, NOT_HONORED)?;
     let given = |name: &str| object.get(name).filter(|value| !value.is_null());
     let typed = |name: &str, ok: fn(&Value) -> bool, what: &str| match given(name) {
         Some(value) if !ok(value) => Err(RequestRefusal::invalid(
@@ -273,12 +218,7 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
             )),
         })
         .transpose()?;
-    let mut sampling = Map::new();
-    for (name, ok, what) in SAMPLING {
-        if let Some(value) = typed(name, *ok, what)? {
-            sampling.insert(name.to_string(), value.clone());
-        }
-    }
+    let sampling = sampling(object)?;
     let reasoning = typed("reasoning", Value::is_object, "an object")?;
     let reasoning_effort = reading.reasoning_settings(reasoning)?;
     reading.text_settings(typed("text", Value::is_object, "an object")?)?;
