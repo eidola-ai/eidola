@@ -39,6 +39,14 @@
 //! message that opens a turn (a user turn, or a system message after the
 //! first, with no `task`) can be continued; anything else is refused.
 //!
+//! # Going on in an unfinished block of calls
+//!
+//! [`encode_unfinished`] does the same for a turn cut off in a block of calls or after
+//! one: the prompt that opened the turn, the last message's texts verbatim, the
+//! `</think>` between them, its calls where it has any, and then the raw text that was
+//! cut off, in which only the control tokens that
+//! [`call_controls`](super::output::call_controls) places are the format's own.
+//!
 //! # Accepted input
 //!
 //! The reference is Python over untyped dicts, and prints Python's own
@@ -61,6 +69,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
+use super::output::call_controls;
 use super::{
     ASSISTANT_TOKEN, BOS_TOKEN, CALLS_CLOSE, CALLS_OPEN, CALLS_SEPARATOR, EOS_TOKEN,
     IMAGE_PLACEHOLDER, INVOKE_CLOSE, INVOKE_OPEN, LATEST_REMINDER_TOKEN, PARAMETER_CLOSE,
@@ -193,20 +202,43 @@ pub fn encode(input: &ChatInput, options: EncodeOptions) -> Result<Prompt, ChatE
         None => None,
         Some(field) => Some(continued_message(&messages, field, options.thinking)?),
     };
-    let last_user = last_user_index(&messages);
+    encode_ending(&messages, options, continued, None)
+}
+
+/// [`encode`] for a turn that goes on from the raw text of a block of calls, or of what
+/// followed one: the last message is the turn's, of whatever it gave out, and the prompt
+/// ends with `raw` after it (module docs).
+/// [`EncodeOptions::continue_final_message`] is not read.
+pub fn encode_unfinished(
+    input: &ChatInput,
+    options: EncodeOptions,
+    raw: &str,
+) -> Result<Prompt, ChatError> {
+    let messages = conversation(input)?;
+    let last = opened_message(&messages)?;
+    encode_ending(
+        &messages,
+        options,
+        Some((last, ContinuedField::Content)),
+        Some(raw),
+    )
+}
+
+/// Renders `messages`, the last of them only up to the field it is `continued` in, and
+/// then `raw`.
+fn encode_ending(
+    messages: &[Message<'_>],
+    options: EncodeOptions,
+    continued: Option<(&Message<'_>, ContinuedField)>,
+    raw: Option<&str>,
+) -> Result<Prompt, ChatError> {
+    let last_user = last_user_index(messages);
     let drop_thinking = options.drop_thinking && !messages.iter().any(|m| !m.tools.is_empty());
     let mut out = Writer::default();
     out.own(BOS_TOKEN);
     let rendered = messages.len() - usize::from(continued.is_some());
     for index in 0..rendered {
-        render_message(
-            &mut out,
-            &messages,
-            index,
-            last_user,
-            drop_thinking,
-            options,
-        );
+        render_message(&mut out, messages, index, last_user, drop_thinking, options);
     }
     if let Some((message, field)) = continued {
         // The message before it opened the turn this message is in: its
@@ -240,6 +272,24 @@ pub fn encode(input: &ChatInput, options: EncodeOptions) -> Result<Prompt, ChatE
                 out.own(THINK_END);
             }
             out.data(&message.content);
+            render_calls(&mut out, &message.calls);
+        }
+        if let Some(raw) = raw {
+            let from = out.text.len();
+            let controls = if message.calls.is_empty() {
+                call_controls(raw)
+            } else {
+                // The format writes one block a turn.
+                Vec::new()
+            };
+            let mut at = 0;
+            for control in controls {
+                out.data(&raw[at..control.start]);
+                out.own(&raw[control.clone()]);
+                at = control.end;
+            }
+            out.data(&raw[at..]);
+            return Ok(Prompt::from_parts(out.text, out.data).ending_in(from));
         }
     }
     Ok(Prompt::from_parts(out.text, out.data))
@@ -268,6 +318,19 @@ fn continued_message<'m, 'a>(
         "reasoning_content" => ContinuedField::Reasoning,
         _ => return refuse("the field must be \"content\" or \"reasoning_content\""),
     };
+    let last = opened_message(messages)?;
+    if !last.calls.is_empty() {
+        return refuse("the last message must be an assistant's, without tool calls");
+    }
+    if field == ContinuedField::Reasoning && !(thinking && last.content.is_empty()) {
+        return refuse("continuing the reasoning needs thinking mode and no content");
+    }
+    Ok((last, field))
+}
+
+/// The last message, an assistant's right after a message that opens a turn.
+fn opened_message<'m, 'a>(messages: &'m [Message<'a>]) -> Result<&'m Message<'a>, ChatError> {
+    let refuse = |why: &str| Err(invalid(format!("continue_final_message: {why}")));
     let [.., before, last] = messages else {
         return refuse("the continued message must follow a user or later system message");
     };
@@ -279,13 +342,10 @@ fn continued_message<'m, 'a>(
     if !opens_a_turn || before.task.is_some() {
         return refuse("the continued message must follow a user or later system message");
     }
-    if last.role != Role::Assistant || !last.calls.is_empty() || last.task.is_some() {
+    if last.role != Role::Assistant || last.task.is_some() {
         return refuse("the last message must be an assistant's, without tool calls");
     }
-    if field == ContinuedField::Reasoning && !(thinking && last.content.is_empty()) {
-        return refuse("continuing the reasoning needs thinking mode and no content");
-    }
-    Ok((last, field))
+    Ok(last)
 }
 
 /// The tools a request declares, under the names the model calls them by
@@ -306,13 +366,36 @@ struct Writer {
     data: Vec<Range<usize>>,
 }
 
-impl Writer {
-    /// Appends the format's own text.
+/// What calls are written to.
+trait Out {
+    /// Takes the format's own text.
+    fn own(&mut self, text: &str);
+
+    /// Takes text the request supplied.
+    fn data(&mut self, text: &str);
+}
+
+/// Takes what a text begins with off it, for as long as it does.
+struct Compared<'a> {
+    /// What is left of the text; `None` once it went on otherwise.
+    left: Option<&'a str>,
+}
+
+impl Out for Compared<'_> {
+    fn own(&mut self, text: &str) {
+        self.left = self.left.and_then(|left| left.strip_prefix(text));
+    }
+
+    fn data(&mut self, text: &str) {
+        self.own(text);
+    }
+}
+
+impl Out for Writer {
     fn own(&mut self, text: &str) {
         self.text.push_str(text);
     }
 
-    /// Appends text the request supplied.
     fn data(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -1015,16 +1098,7 @@ fn render_message(
                 out.own(THINK_END);
             }
             out.data(&message.content);
-            if !message.calls.is_empty() {
-                out.own(CALLS_SEPARATOR);
-                out.own(CALLS_OPEN);
-                for call in &message.calls {
-                    out.own("\n");
-                    render_call(out, call);
-                }
-                out.own("\n");
-                out.own(CALLS_CLOSE);
-            }
+            render_calls(out, &message.calls);
             if !message.without_eos {
                 out.own(EOS_TOKEN);
             }
@@ -1076,8 +1150,68 @@ fn render_tools(out: &mut Writer, tools: &[Json]) {
     out.own(TOOLS_TAIL);
 }
 
+/// An assistant's calls after its answer, if it has any.
+fn render_calls(out: &mut Writer, calls: &[Call<'_>]) {
+    if calls.is_empty() {
+        return;
+    }
+    open_calls(out);
+    for call in calls {
+        out.own("\n");
+        render_call(out, call);
+    }
+    close_calls(out);
+}
+
+fn open_calls(out: &mut impl Out) {
+    out.own(CALLS_SEPARATOR);
+    out.own(CALLS_OPEN);
+}
+
+fn close_calls(out: &mut impl Out) {
+    out.own("\n");
+    out.own(CALLS_CLOSE);
+}
+
+/// Whether an assistant's `(name, arguments)` calls are written as `raw` after its answer.
+/// It is held against `raw` as it is written: a block can be nearly all of an answer, and
+/// what reading one may hold is reserved.
+pub(super) fn written_as(calls: &mut [(String, String)], raw: &str) -> bool {
+    let mut out = Compared { left: Some(raw) };
+    open_calls(&mut out);
+    for (name, arguments) in calls {
+        // Lent to the value the encoder reads, not copied.
+        let mut sent = Json::Object(vec![(
+            "function".to_string(),
+            Json::Object(vec![
+                ("name".to_string(), Json::Str(std::mem::take(name))),
+                (
+                    "arguments".to_string(),
+                    Json::Str(std::mem::take(arguments)),
+                ),
+            ]),
+        )]);
+        match parse_call(&sent, "tool_calls") {
+            Ok(call) => {
+                out.own("\n");
+                render_call(&mut out, &call);
+            }
+            Err(_) => out.left = None,
+        }
+        if let Json::Object(call) = &mut sent
+            && let Json::Object(function) = &mut call[0].1
+            && let [(_, Json::Str(sent_name)), (_, Json::Str(sent_arguments))] = &mut function[..]
+        {
+            *name = std::mem::take(sent_name);
+            *arguments = std::mem::take(sent_arguments);
+        }
+    }
+    close_calls(&mut out);
+    out.left == Some("")
+}
+
 /// One `<｜DSML｜ invoke>` element.
-fn render_call(out: &mut Writer, call: &Call<'_>) {
+fn render_call(out: &mut impl Out, call: &Call<'_>) {
     out.own(INVOKE_OPEN);
     out.own(" name=\"");
     out.data(&call.name);

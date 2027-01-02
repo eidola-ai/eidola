@@ -18,13 +18,32 @@ use crate::json::{self, Json};
 pub struct Prompt {
     text: String,
     data: Vec<Range<usize>>,
+    /// Where the raw text of an unfinished call starts.
+    unfinished: Option<usize>,
 }
 
 impl Prompt {
     /// A prompt from its text and data spans (ascending, disjoint, non-empty,
     /// on character boundaries).
     pub(crate) fn from_parts(text: String, data: Vec<Range<usize>>) -> Prompt {
-        Prompt { text, data }
+        Prompt {
+            text,
+            data,
+            unfinished: None,
+        }
+    }
+
+    /// The prompt, which from byte `from` on is an unfinished call's raw text.
+    pub(crate) fn ending_in(self, from: usize) -> Prompt {
+        Prompt {
+            unfinished: Some(from),
+            ..self
+        }
+    }
+
+    /// The range of an unfinished call's raw text, with which the prompt then ends.
+    pub(crate) fn raw(&self) -> Option<Range<usize>> {
+        self.unfinished.map(|from| from..self.text.len())
     }
 
     /// The prompt text, byte-identical to the reference rendering's.

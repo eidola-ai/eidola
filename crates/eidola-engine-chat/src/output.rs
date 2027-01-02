@@ -21,7 +21,9 @@
 //!
 //! A response cut off by `length` keeps the calls already completed; a call
 //! whose closing tag never arrived is given out as content (see
-//! [`crate::tool_call::xml`] and [`crate::deepseek::output`]).
+//! [`crate::tool_call::xml`] and [`crate::deepseek::output`]), but for
+//! DeepSeek-V4.1's, whose block is kept apart as raw text that a later request goes
+//! on from ([`OutputParser::unfinished`]).
 
 use std::ops::Range;
 
@@ -32,12 +34,12 @@ use unicode_normalization_alignments::{
 
 use crate::args::ToolSchemas;
 use crate::deepseek::IMAGE_PLACEHOLDER;
-use crate::deepseek::output::{DsmlParser, ReasoningSplitter};
+use crate::deepseek::output::{Cut, DsmlParser, ReasoningSplitter, call_controls};
 use crate::error::ChatError;
 use crate::reasoning::{ReasoningDelta, ReasoningExtent, ReasoningParser};
 use crate::tokenizer::{Detokenizer, Tokenizer};
 use crate::tool_call::xml::{Markup, ToolCallParser};
-use crate::tool_call::{CallIdSource, ToolCall, ToolCallDelta, partial_suffix};
+use crate::tool_call::{CallBlock, CallIdSource, ToolCall, ToolCallDelta, partial_suffix};
 
 /// Why the engine stopped generating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +338,14 @@ impl Tools {
             Tools::DeepSeek(parser) => parser.finish(),
         }
     }
+
+    /// [`DsmlParser::cut`]; `None` for the formats that take no raw text back.
+    fn cut(&mut self) -> Option<Cut> {
+        match self {
+            Tools::Xml(_) => None,
+            Tools::DeepSeek(parser) => parser.cut(),
+        }
+    }
 }
 
 /// What of a response has been given out, and whether a request that sends it back
@@ -362,6 +372,11 @@ struct GivenOut {
     severed: bool,
     /// The output has ended where a resumed parse would begin.
     whole: bool,
+    /// The turn has calls that were given out before this output.
+    after_calls: bool,
+    /// In a format that takes the raw text of its calls back, where in the text fed the
+    /// model sampled an added token since the last block of calls; kept until severed.
+    in_calls: Option<Vec<Range<usize>>>,
 }
 
 /// One of a response's texts, as far as it was given out.
@@ -453,7 +468,26 @@ impl GivenOut {
             added: None,
             severed,
             whole: false,
+            after_calls: false,
+            in_calls: matches!(format, Format::DeepSeek { .. }).then(Vec::new),
         }
+    }
+
+    /// Notes that the text fed has `block`, whose own positions are from `from` on, and
+    /// that it is given out as calls or as raw text: whether it comes back with the
+    /// control tokens that were sampled in it, after what was given out before it.
+    fn take_block(&mut self, at: &Reasoning, from: usize, block: &CallBlock) {
+        let sampled = match (&self.added, &mut self.in_calls) {
+            (Some(_), Some(sampled)) => {
+                let later = sampled.partition_point(|token| token.start < from + block.at.end);
+                let inside = sampled.drain(..later);
+                let first = from + block.at.start;
+                let inside = inside.filter(|token| token.start >= first);
+                inside.eq((block.controls.iter()).map(|at| from + at.start..from + at.end))
+            }
+            _ => true,
+        };
+        self.severed |= !sampled || !self.answers(at);
     }
 
     /// Where the reasoning given out ends in the text fed, `opened` tags before it.
@@ -492,7 +526,8 @@ impl GivenOut {
         }
         if !content.is_empty() {
             let sent_back = self.content.take(content);
-            self.severed |= !sent_back || !self.answers(at);
+            // No format writes text after a turn's calls.
+            self.severed |= !sent_back || !self.answers(at) || self.after_calls;
         }
     }
 
@@ -537,6 +572,10 @@ pub struct OutputParser {
     /// Bytes of text fed in.
     fed: usize,
     given: GivenOut,
+    /// The reasoning has ended, before the output or in it.
+    opened: bool,
+    /// [`OutputParser::unfinished`].
+    unfinished: Option<String>,
 }
 
 impl std::fmt::Debug for OutputParser {
@@ -586,7 +625,27 @@ impl OutputParser {
             tool_calls_emitted: false,
             fed: 0,
             given: GivenOut::of(&format, thinking),
+            opened: false,
+            unfinished: None,
         }
+    }
+
+    /// Reads the raw text an earlier output was cut off in ([`Self::unfinished`]), which
+    /// this one goes on from, before anything else. Answers what that text gives out by
+    /// itself: nothing where it is the beginning of a block of calls. `after_calls` where
+    /// the turn already has one. The configuration is the one that continues the answer
+    /// ([`OutputConfig::continuing_in`]).
+    pub fn resume(&mut self, raw: &str, after_calls: bool) -> ChatDelta {
+        self.opened = true;
+        self.given.after_calls = after_calls;
+        if !after_calls {
+            for at in call_controls(raw) {
+                self.added_token(at);
+            }
+        } else if let Some(Tools::DeepSeek(parser)) = &mut self.tools {
+            parser.resume_after_calls();
+        }
+        self.push_text(raw)
     }
 
     /// [`Self::new`], for a caller that feeds text and says where in it the model
@@ -603,7 +662,10 @@ impl OutputParser {
     pub fn added_token(&mut self, at: Range<usize>) {
         let added = self.given.added.get_or_insert_default();
         if added.len() < MAX_TRACKED_ADDED {
-            added.push(at);
+            added.push(at.clone());
+        }
+        if let Some(in_calls) = self.given.in_calls.as_mut().filter(|_| !self.given.severed) {
+            in_calls.push(at);
         }
     }
 
@@ -634,13 +696,17 @@ impl OutputParser {
     /// prompt, nothing dropped and nothing added, so that a resumed parse of the rest
     /// splits exactly as an uninterrupted one would. Each of these makes it false:
     ///
-    /// - a tool call, or a tool-call block begun;
+    /// - a tool call, or a tool-call block begun; but for DeepSeek-V4.1, where the calls
+    ///   and the raw text after them ([`Self::unfinished`]) are sent back too, a block the
+    ///   encoder writes otherwise, or with other control tokens than were sampled, one of
+    ///   no calls, one that is none, and anything but whitespace after a block;
     /// - a token skipped by `push_token`, and lossy UTF-8 anywhere (invalid bytes
     ///   mid-stream or a final character left incomplete);
     /// - nothing given out at all;
     /// - a repeated or (MiMo's, which no prompt writes) missing `<think>`, except
     ///   DeepSeek's repeated one, which is text; reasoning ended by a tool-call block
-    ///   instead of `</think>`, and a `</think>` with no answer after it;
+    ///   instead of `</think>`, and, but for DeepSeek-V4.1, a `</think>` with no answer
+    ///   after it;
     /// - an ending inside a possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`): its
     ///   text is byte-exact, but a resumed parser would not know it is mid-delimiter;
     /// - DeepSeek reasoning or content that spells its image placeholder (its encoder
@@ -662,7 +728,15 @@ impl OutputParser {
     /// The model reads the same text and the same control tokens, not
     /// necessarily the same ids (and a prefix cache keyed by ids may miss).
     pub fn resumes_exactly(&self) -> bool {
-        self.given.whole && !self.given.severed
+        (self.given.whole || self.unfinished.is_some()) && !self.given.severed
+    }
+
+    /// After [`Self::finish`]: the raw text read after everything given out, where the
+    /// output was cut off in a block of calls, after one, or right after the reasoning;
+    /// empty where nothing was. `None` for an output that ended any other way, and in a
+    /// format that takes no such text back.
+    pub fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_deref()
     }
 
     /// How far into the text fed ([`Self::push_text`]) the reasoning reaches,
@@ -712,6 +786,11 @@ impl OutputParser {
             &parsed.content,
             parsed.past_block,
         );
+        if let ReasoningExtent::Ended(from) = self.reasoning.extent() {
+            for block in &parsed.blocks {
+                self.given.take_block(&self.reasoning, from, block);
+            }
+        }
         ChatDelta {
             reasoning_content: split.reasoning,
             content: parsed.content,
@@ -728,6 +807,13 @@ impl OutputParser {
             self.sever();
         }
         let mut delta = self.push_text(&tail);
+        if cause == StopCause::MaxTokens
+            && let Some(cut) = self.cut()
+        {
+            delta.content.push_str(&cut.content);
+            self.unfinished = Some(cut.raw);
+            return (delta, finish_reason(cause, self.tool_calls_emitted));
+        }
         let held = self.reasoning.finish().reasoning;
         let mut whole = self.given.ends_whole(&self.reasoning);
         // What a splitter held back is a possible partial delimiter (`</thi`,
@@ -747,6 +833,29 @@ impl OutputParser {
         // Of an output cut off, what was sampled and not given out is lost for good.
         self.given.severed |= cause == StopCause::MaxTokens && !whole;
         (delta, finish_reason(cause, self.tool_calls_emitted))
+    }
+}
+
+impl OutputParser {
+    /// What an output that is cut off now was cut off in, where its format takes that
+    /// back as raw text: a block of calls, what followed one, or nothing yet after the
+    /// reasoning.
+    fn cut(&mut self) -> Option<Cut> {
+        self.given.in_calls.as_ref()?;
+        let ReasoningExtent::Ended(from) = self.reasoning.extent() else {
+            return None;
+        };
+        let cut = match self.tools.as_mut().and_then(Tools::cut) {
+            Some(cut) => cut,
+            None if self.fed == from && (self.opened || self.given.opens.is_some()) => {
+                Cut::default()
+            }
+            None => return None,
+        };
+        // Text before a block that is given out only now follows one that was not calls.
+        self.given.severed |= !cut.content.is_empty();
+        self.given.take_block(&self.reasoning, from, &cut.block);
+        Some(cut)
     }
 }
 
@@ -1242,7 +1351,7 @@ mod tests {
             // A `<think>` is text: the prompt opened the reasoning.
             assert!(ends(true, tools, "<think>twice"));
             // A `</think>` with no answer after it, and nothing said at all.
-            assert!(!ends(true, tools, "done</think>"));
+            assert!(ends(true, tools, "done</think>"));
             assert!(!ends(true, tools, ""));
             assert!(!ends(false, tools, ""));
             // Inside a delimiter written out of ordinary tokens.
@@ -1250,9 +1359,10 @@ mod tests {
             // In chat mode, `</think>` is answer text.
             assert!(ends(false, tools, "a</think>b"));
         }
-        // With tools, a possible calls block is held back, and one begun is past.
-        assert!(!ends(false, true, "Hi\n\n<｜DSML｜ ca"));
-        assert!(!ends(false, true, "Hi <｜DSML｜ calls>"));
+        // With tools, a possible calls block is held back, until it has a control token.
+        assert!(!ends(false, true, "Hi\n\n<"));
+        assert!(ends(false, true, "Hi\n\n<｜DSML｜ ca"));
+        assert!(ends(false, true, "Hi <｜DSML｜ calls>"));
         assert!(!ends(true, true, "plan\n\n<｜DSML｜ calls>"));
         assert!(!ends(
             false,
@@ -1284,7 +1394,7 @@ mod tests {
             resumed(true, "reasoning_content", " more</think>An answer"),
             (true, true)
         );
-        assert!(!resumed(true, "reasoning_content", " more</think>").0);
+        assert!(resumed(true, "reasoning_content", " more</think>").0);
         assert_eq!(resumed(true, "content", " and the rest"), (true, true));
         assert_eq!(resumed(false, "content", " and the rest"), (true, true));
         // The answer continued holds `</think>` as text.

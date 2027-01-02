@@ -888,7 +888,7 @@
                 "oneOf": [
                   {
                     "$ref": "#/components/schemas/TokenLengths",
-                    "description": "Of every token of `content`, its control tokens included."
+                    "description": "Of every token of `content`, its control tokens included, but for\nthose before its first control token where the message before it\nhas them."
                   },
                   {
                     "type": "null"

@@ -84,7 +84,7 @@ fn as_messages(body: &str) -> Option<ValidRequest> {
             }
             Some(_) => Some(ContinueField::Content),
         },
-        unfinished: false,
+        unfinished: None,
         cached_prefix: None,
         reasoning_effort,
         turns: Vec::new(),
@@ -502,6 +502,7 @@ fn with_lengths(
             Item::FunctionCall {
                 arguments, tokens, ..
             } => *tokens = lengths(arguments),
+            Item::Unfinished { content, tokens } => *tokens = lengths(content),
             _ => {}
         }
     }
@@ -608,6 +609,31 @@ fn prices(dev: &DevModel) {
         let body = conversations::request().new_tree(&mut runner).unwrap();
         bodies.push((format!("generated/{case}"), put_right(&body.current())));
     }
+    // Going on from a half-written call: of everything a format writes there, of as many
+    // tags as its text can have, and of no tag at all.
+    let parameter = "<｜DSML｜ parameter name=\"a\" string=\"true\"></｜DSML｜ parameter>";
+    let dsml = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n".to_string();
+    let raws = [
+        String::new(),
+        "\n".into(),
+        format!("<tool_call>\n<function=look>\n<parameter=q>\n{long}"),
+        format!("{dsml}{}", parameter.repeat(400)),
+        format!("{dsml}<｜DSML｜ parameter name=\"a\" string=\"true\">{long}"),
+        long.clone(),
+    ];
+    let says = |role: &str, text: &str| json!({"type": "message", "role": role, "content": text});
+    let mut unfinished = Vec::new();
+    for raw in &raws {
+        for said in ["", "Let me look."] {
+            let mut input = vec![says("user", "q")];
+            if !said.is_empty() {
+                input.push(json!({"type": "reasoning", "content": said}));
+                input.push(says("assistant", said));
+            }
+            input.push(json!({"type": "unfinished", "content": raw}));
+            unfinished.push(json!({"model": "m", "input": input}).to_string());
+        }
+    }
     let count = |request: &str| {
         let parsed = items::parse_request(request.as_bytes(), "m").map(|(request, _)| request);
         rendered(&model, &salts, parsed).map(|(ids, _)| ids.len() as u64)
@@ -615,11 +641,19 @@ fn prices(dev: &DevModel) {
     let (mut counted, mut priced_every_run) = (0, 0);
     let mut found_denser = BTreeSet::new();
     let mut worst = (0i64, 0u64, String::new());
-    for (at, (case, body)) in bodies.into_iter().enumerate() {
-        let Ok(request) = items_request(&body) else {
-            continue;
-        };
+    let requests = bodies.into_iter().map(|(case, body)| {
+        let request = items_request(&body).ok();
+        (case, body, request)
+    });
+    let unfinished = unfinished.into_iter().enumerate().map(|(n, request)| {
+        let case = format!("unfinished/{n}");
+        (case, request.clone(), Some(request))
+    });
+    let mut unfinished_counted = 0;
+    for (at, (case, body, request)) in requests.chain(unfinished).enumerate() {
+        let Some(request) = request else { continue };
         let Ok(plain) = count(&request) else { continue };
+        unfinished_counted += usize::from(case.starts_with("unfinished"));
         for (kind, sent) in [
             ("plain", with_lengths(&request, |_| None)),
             (
@@ -682,6 +716,8 @@ fn prices(dev: &DevModel) {
         found_denser.len()
     );
     assert!(priced_every_run > 300, "{priced_every_run}");
+    let takes = usize::from(format.continues_unfinished());
+    assert_eq!(unfinished_counted, takes * 2 * raws.len());
     for (name, _) in denser {
         assert!(
             found_denser.contains(name),
