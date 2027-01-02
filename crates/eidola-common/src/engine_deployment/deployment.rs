@@ -25,10 +25,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Architecture, CacheConfig, Executor, ExecutorSettings, GpuCc, MeasuredConfig, ModelPack, Tee,
-    WeightsStorage, check_container_gpu_access, check_cvm_image, check_env_names,
-    check_gpu_attestation, check_kernels_dir, check_secrets, check_shim_paths, check_weights_pack,
-    deployment_env, env, is_safe_component, parse_cvm_version, parse_measured,
+    Architecture, CacheConfig, Executor, ExecutorSettings, GpuCc, MeasuredConfig, ModelPack,
+    PackUse, Tee, WeightsStorage, check_container_gpu_access, check_cvm_image, check_drafter,
+    check_env_names, check_gpu_attestation, check_kernels_dir, check_secrets, check_shim_paths,
+    check_weights_packs, deployment_env, env, is_safe_component, parse_cvm_version, parse_measured,
 };
 use crate::env::Env;
 
@@ -55,11 +55,21 @@ pub struct Deployment {
     /// The weights' provenance: `<owner>/<name>` and a 40-hex revision.
     pub weights_repo: String,
     pub weights_revision: String,
+    /// The same of a drafter that is a model of its own. It is no part of
+    /// [`Deployment::model_identity`]: it changes how fast the model answers, never what.
+    pub drafter: Option<Provenance>,
     /// The GPU evidence items a pin must require, if any.
     pub expected_gpus: Option<u64>,
     /// The TEE the deployment is pinned on, and what that pin needs beyond
     /// the release and the config.
     pub platform: DeploymentPlatform,
+}
+
+/// Where weight files came from: `<owner>/<name>` and a 40-hex revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    pub repo: String,
+    pub revision: String,
 }
 
 /// The TEE a deployment is pinned on, as its sidecar states it. Both are
@@ -428,6 +438,17 @@ pub fn check_deployment(
             side.architecture
         ));
     }
+    let drafter_dir = n(env::DRAFTER_DIR);
+    check_drafter(
+        &drafter_dir,
+        side.architecture,
+        measured.sizing.draft_tokens,
+        measured.drafter.as_ref(),
+    )
+    .map_err(|e| format!("{at}: {e}"))?;
+    let weights_dir = n(env::WEIGHTS_DIR);
+    let uses = pack_uses(&weights_dir, &drafter_dir, &measured, &side)
+        .map_err(|e| format!("{sidecar_path}: {e}"))?;
     let packs: Vec<ModelPack<'_>> = c
         .packs
         .iter()
@@ -437,12 +458,10 @@ pub fn check_deployment(
             mpk: p.mpk.as_deref(),
         })
         .collect();
-    check_weights_pack(
+    check_weights_packs(
         &packs,
         &c.granted.iter().map(String::as_str).collect::<Vec<_>>(),
-        &measured.weights_dir,
-        &side.repo,
-        &side.revision,
+        &uses,
     )
     .map_err(|e| format!("{at}: {e}"))?;
 
@@ -461,11 +480,45 @@ pub fn check_deployment(
         env: prefix,
         measured,
         architecture: side.architecture,
-        weights_repo: side.repo,
-        weights_revision: side.revision,
+        weights_repo: side.weights.repo,
+        weights_revision: side.weights.revision,
+        drafter: side.drafter,
         expected_gpus: side.expected_gpus,
         platform: side.platform,
     })
+}
+
+/// The directories of weights the node reads, each with its recorded provenance: the
+/// model's, and its drafter's where the environment names one. The sidecar records a
+/// drafter exactly then.
+fn pack_uses<'a>(
+    weights_dir: &'a str,
+    drafter_dir: &'a str,
+    measured: &'a MeasuredConfig,
+    side: &'a Sidecar,
+) -> Result<Vec<PackUse<'a>>, String> {
+    let of = |setting: &'a str, dir: &'a str, from: &'a Provenance| PackUse {
+        setting,
+        dir,
+        repo: &from.repo,
+        revision: &from.revision,
+    };
+    let mut uses = vec![of(weights_dir, &measured.weights_dir, &side.weights)];
+    match (&measured.drafter, &side.drafter) {
+        (None, None) => {}
+        (Some(drafter), Some(from)) => uses.push(of(drafter_dir, &drafter.dir, from)),
+        (Some(_), None) => {
+            return Err(format!(
+                "records no `drafter`, but {drafter_dir} names a drafter's weights"
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(format!(
+                "records a `drafter`, but {drafter_dir} names no weights of one"
+            ));
+        }
+    }
+    Ok(uses)
 }
 
 /// A deployment drafts no wider than its own architecture can
@@ -981,8 +1034,8 @@ impl EngineConfig {
 /// not determine.
 struct Sidecar {
     architecture: Architecture,
-    repo: String,
-    revision: String,
+    weights: Provenance,
+    drafter: Option<Provenance>,
     expected_gpus: Option<u64>,
     platform: DeploymentPlatform,
 }
@@ -999,6 +1052,9 @@ struct SidecarFile {
     /// An [`Architecture`] name.
     architecture: String,
     weights: SidecarWeights,
+    /// The same of a drafter that is a model of its own.
+    #[serde(default, deserialize_with = "present")]
+    drafter: Option<SidecarWeights>,
     #[serde(default, deserialize_with = "present")]
     expected_gpus: Option<u32>,
     /// The TEE: exactly one of `sev_snp` and `tdx`.
@@ -1086,16 +1142,26 @@ impl Sidecar {
                  on it"
             ));
         }
-        if !is_repo(&file.weights.repo) {
-            return Err(format!(
-                "{path}: weights.repo must be <owner>/<name> of [A-Za-z0-9._-]"
-            ));
-        }
-        if !is_lower_hex(&file.weights.revision, 20) {
-            return Err(format!(
-                "{path}: weights.revision must be 40 lowercase hex digits"
-            ));
-        }
+        let provenance = |member: &str, from: SidecarWeights| {
+            if !is_repo(&from.repo) {
+                return Err(format!(
+                    "{path}: {member}.repo must be <owner>/<name> of [A-Za-z0-9._-]"
+                ));
+            }
+            if !is_lower_hex(&from.revision, 20) {
+                return Err(format!(
+                    "{path}: {member}.revision must be 40 lowercase hex digits"
+                ));
+            }
+            Ok(Provenance {
+                repo: from.repo,
+                revision: from.revision,
+            })
+        };
+        let weights = provenance("weights", file.weights)?;
+        let drafter = (file.drafter)
+            .map(|from| provenance("drafter", from))
+            .transpose()?;
         let tdx = file
             .tdx
             .map(|t| {
@@ -1138,8 +1204,8 @@ impl Sidecar {
         };
         Ok(Self {
             architecture,
-            repo: file.weights.repo,
-            revision: file.weights.revision,
+            weights,
+            drafter,
             expected_gpus: file.expected_gpus.map(u64::from),
             platform,
         })
@@ -1423,6 +1489,73 @@ shim:
             let why = format!("ENGINE_DRAFT_STEPS is set, but {architecture} drafts one width");
             assert!(err.contains(&why), "{err}");
         }
+    }
+
+    /// The environment and the sidecar name a drafter's weights together, and the
+    /// packs follow. An architecture whose drafter is among its own weights takes
+    /// none.
+    #[test]
+    fn a_drafters_weights_are_recorded_where_the_environment_names_them() {
+        let architecture = Architecture::Qwen38Dense27B;
+        let fixture = DeploymentFixture::cuda(architecture);
+        let with = (fixture.clone())
+            .with_env(env::DRAFTER_DIR, "/tinfoil/models/drafter")
+            .with_env(env::DRAFTER_SHA256, "ab".repeat(32));
+        let plain = fixture.sidecar_json();
+        let recorded = edit(
+            &plain,
+            "  \"weights\": {",
+            &format!(
+                "  \"drafter\": {{ \"repo\": \"o/d\", \"revision\": \"{}\" }},\n  \"weights\": {{",
+                "5".repeat(40)
+            ),
+        );
+        let check = |fixture: &DeploymentFixture, sidecar: &str| {
+            check_deployment(
+                "config",
+                fixture.config_yaml().as_bytes(),
+                "sidecar",
+                sidecar.as_bytes(),
+            )
+        };
+        assert_eq!(check(&fixture, &plain).unwrap().drafter, None);
+        let err = check(&with, &recorded).unwrap_err();
+        assert!(err.contains("ENGINE_DRAFTER_DIR is set, but"), "{err}");
+        let err = check(&fixture, &recorded).unwrap_err();
+        assert!(err.contains("sidecar: records a `drafter`"), "{err}");
+        for (from, to, why) in [
+            ("\"o/d\"", "\"d\"", "drafter.repo must be"),
+            (&*"5".repeat(40), "5", "drafter.revision must be"),
+        ] {
+            let err = check(&fixture, &edit(&recorded, from, to)).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+
+        // The uses of an architecture that takes one.
+        let read = |fixture: &DeploymentFixture, sidecar: &str| {
+            let map: BTreeMap<String, String> = (fixture.env.iter())
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .chain([
+                    (env::MODEL_ID.to_string(), "m".to_string()),
+                    (env::WEIGHTS_SHA256.to_string(), "ab".repeat(32)),
+                ])
+                .collect();
+            let measured = parse_measured(&Env::default(), &|n| map.get(n).cloned()).unwrap();
+            let side = Sidecar::parse(sidecar.as_bytes(), "sidecar").unwrap();
+            pack_uses("WEIGHTS_DIR", "DRAFTER_DIR", &measured, &side).map(|uses| {
+                (uses.iter())
+                    .map(|u| format!("{} {} {}", u.setting, u.dir, u.repo))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let model = "WEIGHTS_DIR /tinfoil/models/weights example/fixture-model";
+        assert_eq!(read(&fixture, &plain).unwrap(), [model]);
+        assert_eq!(
+            read(&with, &recorded).unwrap(),
+            [model, "DRAFTER_DIR /tinfoil/models/drafter o/d"]
+        );
+        assert!(read(&with, &plain).unwrap_err().contains("records no"));
+        assert!(read(&fixture, &recorded).is_err());
     }
 
     /// What the platform does not attest is not pinned: the VM's shape, and

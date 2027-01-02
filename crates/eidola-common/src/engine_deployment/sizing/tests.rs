@@ -18,6 +18,7 @@ fn measured(
         bind_addr: "0.0.0.0:8080".parse().unwrap(),
         sizing: *sizing,
         draft_steps: None,
+        drafter: None,
         cache: *cache,
         kv_host_bytes,
     }
@@ -561,7 +562,7 @@ fn deepseek_fits_two_b300s_at_a_131072_position_context() {
         .sum();
     assert_eq!(check(&[room0, room1], 2, DS_PACK_BYTES, least), Ok(()));
     let err = check(&[room0, room1], 2, DS_PACK_BYTES, least - 1).unwrap_err();
-    assert!(err.contains("every KV pool of every device"), "{err}");
+    assert!(err.contains("its host pools need"), "{err}");
     // And the VM holds the tier.
     let err = check(&[room0, room1], 2, DS_PACK_BYTES, (memory_mib << 20) - 1).unwrap_err();
     assert!(err.contains("(memory)"), "{err}");
@@ -1092,7 +1093,7 @@ fn the_host_tier_size_is_measured_and_charged_to_the_vm() {
     for short in [1, least - 1] {
         let err = fits(short, mib(room)).unwrap_err();
         assert!(
-            err.contains(env::KV_HOST_BYTES) && err.contains("two host blocks"),
+            err.contains(env::KV_HOST_BYTES) && err.contains("its host pools need"),
             "{err}"
         );
     }
@@ -1165,5 +1166,170 @@ fn every_device_keeps_its_sizing() {
             ("Qwen35Dense08B", 0, 15_392_188_348_466_886_750),
             ("Qwen4Moe35BA3B", 0, 6_602_027_281_626_060_649),
         ]
+    );
+}
+
+/// Muse Glimmer 1.5's shape for its sizing.
+const MUSE: Shape = Shape {
+    mtp_layers: 7,
+    output_bytes_per_token: 992,
+    memory: MemoryModel::SharedWindows(crate::architecture::MUSE_GLIMMER_DIMS),
+};
+
+/// 128 seats at the whole context, steps of 2,048 tokens, seven drafts.
+fn muse_sizing() -> Sizing {
+    Sizing {
+        kv_block_size: 128,
+        max_model_len: 1 << 20,
+        max_seqs: 128,
+        max_batched_tokens: 2048,
+        max_prefill_chunk: 2048,
+        draft_tokens: 7,
+        max_requests: 128,
+    }
+}
+
+/// The released dimensions give the KV of `eidola-engine-model`'s configuration a
+/// position, and about 25.9 GB of weights on the device, 31.5 GB with the drafter's.
+#[test]
+fn muse_sizes_follow_its_dimensions() {
+    let dims = crate::architecture::MUSE_GLIMMER_DIMS;
+    assert_eq!(dims.global_kv_bytes_per_position(), 13_312);
+    assert_eq!(dims.sliding_kv_bytes_per_position(), 39_936);
+    assert_eq!(dims.drafter_kv_bytes_per_position(), 20_480);
+    assert_eq!(dims.rope_bytes_per_position(), 256);
+    assert_eq!(dims.weights_bytes(false), 25_908_000_768);
+    assert_eq!(dims.weights_bytes(true), 31_453_015_040);
+    let sizing = muse_sizing();
+    assert_eq!(
+        device_weights_bytes(&MUSE, &sizing),
+        Some(dims.weights_bytes(true))
+    );
+    assert_eq!(shared_windows_scratch_bytes(&dims, &sizing), 10_042_335_500);
+    // Running drafted, a step's rows at the whole context take most of it.
+    let plain = Sizing {
+        draft_tokens: 0,
+        ..sizing
+    };
+    assert!(shared_windows_scratch_bytes(&dims, &plain) < 2_000_000_000);
+}
+
+/// 128 seats, a 110 GiB budget, a 128 GiB host tier: the floor is 2,321 blocks of each
+/// windowed pool, a set 20, and there is a set for each 16,384 positions. No larger
+/// global pool fits. The numbers were computed apart from this code.
+#[test]
+fn muse_pools_split_what_the_floor_leaves_by_conversation() {
+    let dims = crate::architecture::MUSE_GLIMMER_DIMS;
+    let sizing = muse_sizing();
+    assert_eq!(shared_window_floor_blocks(&dims, &sizing), 2_321);
+    assert_eq!(window_set_blocks(&dims, &sizing), 20);
+    let budget = 110u64 << 30;
+    let pools =
+        |cache: &CacheConfig, budget| shared_windows_device_pools(&dims, &sizing, cache, budget);
+    let off = CacheConfig {
+        enabled: false,
+        ..DS_CACHE
+    };
+    assert_eq!(pools(&DS_CACHE, budget), Some((34_254, 7_681)));
+    assert_eq!(pools(&off, budget), Some((58_580, 2_321)));
+    for cache in [DS_CACHE, off] {
+        let bytes = |n| shared_windows_pools_bytes(&dims, &sizing, &cache, n);
+        let (n, _) = pools(&cache, budget).unwrap();
+        assert!(bytes(n) <= budget && bytes(n + 1) > budget);
+        let least = cuda_kv_min_bytes(&MUSE, &sizing, &cache);
+        assert_eq!(pools(&cache, least).unwrap().0, 8_193);
+        assert_eq!(pools(&cache, least - 1), None);
+    }
+    assert_eq!(cuda_kv_min_bytes(&MUSE, &sizing, &DS_CACHE), 42_152_755_200);
+
+    let block = SharedWindowBlockBytes::of(&dims, &sizing);
+    let host = |bytes| shared_windows_host_pools(&dims, &sizing, block, bytes);
+    assert_eq!(host(128 << 30), Some((47_161, 7_381)));
+    let least = cuda_kv_host_min_bytes(&MUSE, &sizing, &DS_CACHE, budget);
+    assert_eq!(least, 382_205_952);
+    assert_eq!(host(least), Some((129, 21)));
+    assert_eq!(host(least - 1), None);
+}
+
+/// Every running sequence's window and its row fit the floor, wherever blocks cut them
+/// and however the step's tokens are shared out.
+#[test]
+fn the_floor_holds_every_running_window() {
+    let dims = crate::architecture::MUSE_GLIMMER_DIMS;
+    let mut seed = 7u64;
+    let mut below = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    for (kv_block_size, draft_tokens) in [(16, 0), (16, 7), (64, 3), (128, 0), (128, 7), (256, 7)] {
+        let sizing = Sizing {
+            kv_block_size,
+            draft_tokens,
+            max_seqs: 32,
+            ..muse_sizing()
+        };
+        let b = u64::from(kv_block_size);
+        let floor = shared_window_floor_blocks(&dims, &sizing);
+        let mut most = 0;
+        for _ in 0..4000 {
+            let mut left = u64::from(sizing.max_batched_tokens);
+            let mut blocks = 1;
+            for seat in 0..32u64 {
+                // A token at least for each seat still to come.
+                let spare = left - (32 - seat);
+                let widest = [spare + 1, 3, b + 2][below(3) as usize].min(spare + 1);
+                let row = 1 + below(widest);
+                left -= row;
+                let first = 2_048 + below(8_192);
+                let window = first + 1 - dims.window;
+                blocks += (first + row - 1) / b - window / b + 1;
+            }
+            most = most.max(blocks);
+        }
+        assert!(most <= floor, "{kv_block_size}: {most} of {floor}");
+    }
+}
+
+/// Muse on one B200 at 128 seats and its whole context: 135 GiB of KV fit beside 31.5 GB
+/// of weights and about 15 GB of working memory; 137 GiB do not. Every refusal names what
+/// is too small.
+#[test]
+fn muse_fits_one_b200_at_128_seats() {
+    let fits = |sizing: &Sizing, cache: &CacheConfig, kv: u64, host: u64| {
+        check_fits(
+            &[MUSE],
+            &measured(sizing, cache, &cuda(kv), host),
+            &vm(393_216, 1, SupportedGpu::B200),
+            // Both packs.
+            20_000_000_000,
+        )
+    };
+    let sizing = muse_sizing();
+    fits(&sizing, &DS_CACHE, 135 << 30, 128 << 30).unwrap();
+    let err = fits(&sizing, &DS_CACHE, 137 << 30, 0).unwrap_err();
+    assert!(err.contains("executor's reserve"), "{err}");
+    let least = cuda_kv_min_bytes(&MUSE, &sizing, &DS_CACHE);
+    fits(&sizing, &DS_CACHE, least, 0).unwrap();
+    let err = fits(&sizing, &DS_CACHE, least - 1, 0).unwrap_err();
+    assert!(err.contains("at their smallest"), "{err}");
+    let err = fits(&sizing, &DS_CACHE, 135 << 30, 382_205_951).unwrap_err();
+    assert!(err.contains("its host pools need"), "{err}");
+    fits(&sizing, &DS_CACHE, 135 << 30, 382_205_952).unwrap();
+}
+
+/// On the CPU both windowed pools follow the count of global blocks as they do on a
+/// device, in f32.
+#[test]
+fn muse_cpu_pools_follow_the_global_count() {
+    let dims = crate::architecture::MUSE_GLIMMER_DIMS;
+    let sizing = Sizing {
+        max_seqs: 2,
+        ..muse_sizing()
+    };
+    let windows = shared_window_blocks(&dims, &sizing, &DS_CACHE, 257);
+    assert_eq!(windows, 1 + 2 * 18 + 16 + 2 * 20);
+    assert_eq!(
+        cpu_kv_bytes(&MUSE, &sizing, &DS_CACHE, 257),
+        2 * 128 * (257 * 13_312 + windows * (39_936 + 20_480))
     );
 }
