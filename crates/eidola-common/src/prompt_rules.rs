@@ -89,8 +89,11 @@ impl PromptFormat {
     /// the node before it renders.
     pub const fn continues_unfinished(self) -> bool {
         match self {
-            PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 => true,
-            PromptFormat::MimoV26 | PromptFormat::Qwen38 | PromptFormat::Qwen35 => false,
+            PromptFormat::DeepSeekV41
+            | PromptFormat::Qwen38
+            | PromptFormat::Qwen35
+            | PromptFormat::Qwen4 => true,
+            PromptFormat::MimoV26 => false,
         }
     }
 
@@ -398,7 +401,10 @@ fn qwen<J: JsonView>(request: &Conversation<'_, J>, qwen38: bool) -> Result<(), 
                 for (c, call) in calls(message, &at)?.iter().enumerate() {
                     qwen_call(call, &format!("{at}.tool_calls[{c}]"), qwen38)?;
                 }
-                if !qwen38 {
+                // The template does not render the message that an answer goes on from.
+                let open = (request.unfinished || request.continuation.is_some())
+                    && m + 1 == request.messages.len();
+                if !qwen38 && !open {
                     qwen35_reasoning(message, &at)?;
                 }
             }
@@ -1187,6 +1193,33 @@ mod tests {
         }
         assert!(q(PromptFormat::Qwen38, json!("")));
         assert!(!q(PromptFormat::Qwen35, json!("")));
+    }
+
+    #[test]
+    fn qwen35_reads_no_reasoning_out_of_the_answer_it_goes_on_with() {
+        let across = json!({"role": "assistant", "content": [
+            {"type": "text", "text": "</thi"}, {"type": "text", "text": "nk>"}]});
+        let refused = |messages: Value, continuation, unfinished| {
+            let messages = messages.as_array().unwrap();
+            let request = Conversation {
+                messages,
+                tools: None,
+                continuation,
+                unfinished,
+            };
+            check(PromptFormat::Qwen35, &request).is_err()
+        };
+        let open = json!([user("q"), across]);
+        assert!(refused(open.clone(), None, false));
+        assert!(!refused(open.clone(), Some(ContinueField::Content), false));
+        assert!(!refused(open, None, true));
+        let earlier = json!([user("q"), across, user("r"), {"role": "assistant", "content": "a"}]);
+        assert!(refused(
+            earlier.clone(),
+            Some(ContinueField::Content),
+            false
+        ));
+        assert!(refused(earlier, None, true));
     }
 
     #[test]

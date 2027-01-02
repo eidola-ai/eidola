@@ -185,11 +185,6 @@ fn text_that_is_not_a_call_is_content() {
     let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nP\n</parameter>\n</function>\n</tool_call>";
     let cases: &[(&str, &str, usize)] = &[
         (
-            "R</think>A <tool_call>\n<function=get_weather>\n<parameter=city>\nPa",
-            "A <tool_call>\n<function=get_weather>\n<parameter=city>\nPa",
-            0,
-        ),
-        (
             "R</think>Write <tool_call> to call.",
             "Write <tool_call> to call.",
             0,
@@ -201,13 +196,20 @@ fn text_that_is_not_a_call_is_content() {
         ),
     ];
     for &(text, content, n) in cases {
-        let (d, _) = run(None, true, &[text], StopCause::MaxTokens);
+        let (d, _) = run(None, true, &[text], StopCause::EndOfSequence);
         assert_eq!(
             (d.content.as_str(), d.tool_calls.len()),
             (content, n),
             "{text:?}"
         );
     }
+    // One the model ended itself; one that was cut off is kept apart.
+    let open = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPa";
+    let text = format!("R</think>A {open}");
+    let (d, _) = run(None, true, &[&text], StopCause::EndOfSequence);
+    assert_eq!((d.content, d.tool_calls.len()), (format!("A {open}"), 0));
+    let (d, _) = run(None, true, &[&text], StopCause::MaxTokens);
+    assert_eq!((d.content.as_str(), d.tool_calls.len()), ("A ", 0));
     let text = format!("R</think>{call}\nAfter.");
     let (d, _) = run(None, true, &[&text], StopCause::EndOfSequence);
     assert_eq!((d.content.as_str(), d.tool_calls.len()), ("\nAfter.", 1));

@@ -56,6 +56,20 @@ fn edges() -> Vec<String> {
             );
         }
     }
+    // A tag across two parts of an answer: one that is over, and one that goes on.
+    let user = json!({"type": "message", "role": "user", "content": "hi"});
+    let parts = ["</thi", "nk>"].map(|text| json!({"type": "output_text", "text": text}));
+    let over = json!({"type": "message", "role": "assistant", "content": parts});
+    let mut open = over.clone();
+    open["status"] = "incomplete".into();
+    let unfinished = json!({"type": "unfinished", "content": ""});
+    for input in [
+        json!([user, over, user]),
+        json!([user, open]),
+        json!([user, over, unfinished]),
+    ] {
+        bodies.push(json!({"model": "m", "input": input}).to_string());
+    }
     bodies
 }
 

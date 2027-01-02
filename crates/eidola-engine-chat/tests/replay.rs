@@ -516,4 +516,15 @@ fn the_lengths_of_a_raw_text_are_used_whole_or_not() {
         deepseek::encode_unfinished(&input, deepseek::EncodeOptions::new(true), raw).unwrap();
     let text = Text::load(ChatFormat::DeepSeekV4_1, "deepseek");
     raw_lengths_add_up(text, raw, "｜DSML｜", &prompt);
+    let raw = "<tool_call>\n<function=look>\n<parameter=q>\nthe tides";
+    for (format, dir) in [
+        (ChatFormat::Qwen3_8, "qwen"),
+        (ChatFormat::Qwen3_5, "qwen35"),
+    ] {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let template = qwen::ChatTemplate::from_model_dir(&fixtures.join(dir)).unwrap();
+        let open = template.render_unfinished(&input, &qwen::RenderOptions::default(), raw);
+        let text = Text::load(format, dir);
+        raw_lengths_add_up(text, raw, "<tool_call>", &open.unwrap().prompt);
+    }
 }

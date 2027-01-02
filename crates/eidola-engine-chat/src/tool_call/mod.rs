@@ -83,8 +83,8 @@ pub struct ToolCallDelta {
     /// It has a call, or `content` has text of a block that was not calls, or after
     /// any block: but for the calls of `blocks`.
     pub past_block: bool,
-    /// The blocks `calls` came in that the format writes back as they were written
-    /// (DeepSeek-V4.1's only).
+    /// The blocks `calls` came in that the format writes back as they were written, in
+    /// the formats that go on from a call (not MiMo-V2.6).
     pub blocks: Vec<CallBlock>,
 }
 
