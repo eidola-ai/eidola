@@ -119,6 +119,7 @@
     { "name": "cutlass_nvfp4_gemm", "source": "cutlass_nvfp4_gemm.cu", "profile": "cutlass" },
     { "name": "muse_ops", "source": "muse_ops.cu", "profile": "exact" },
     { "name": "muse_ops_div", "source": "muse_ops_div.cu", "profile": "exact" },
+    { "name": "muse_fused", "source": "muse_fused.cu", "profile": "exact" },
     {
       "name": "flashinfer_fa2_sink_paged_d128",
       "source": "flashinfer_fa2_sink_paged_d128.cu",

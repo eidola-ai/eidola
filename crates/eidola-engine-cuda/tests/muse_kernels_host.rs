@@ -34,6 +34,7 @@ fn scalar_functions_equal_the_references_everywhere() {
     let all: RangeInclusive<u16> = 0..=u16::MAX;
     for (name, f) in [
         ("silu", silu32 as fn(f32) -> f32),
+        ("silu_fused", silu32),
         ("sigmoid", sigmoid32),
         ("tanh", tanh32),
     ] {
@@ -46,7 +47,7 @@ fn scalar_functions_equal_the_references_everywhere() {
             })
             .collect();
         // At -inf the reference's silu is an infinity over another.
-        let but: &[f32] = if name == "silu" {
+        let but: &[f32] = if name.starts_with("silu") {
             &[f32::NEG_INFINITY]
         } else {
             &[]
@@ -75,6 +76,42 @@ fn scalar_functions_equal_the_references_everywhere() {
     }
 }
 
+/// The fused SiLU at every BF16 value, and the one-path code at every f32 that is not a
+/// NaN, against the reference forms.
+#[test]
+fn fused_scalars_equal_the_reference_forms_everywhere() {
+    let Some(rig) = rig() else { return };
+    for b in 0..=u16::MAX {
+        let x = u32::from(b) << 16;
+        let (got, want) = (rig.scalar("silu_fused", x), rig.scalar("silu", x));
+        assert_eq!(got, want, "silu of {:e}", f32::from_bits(x));
+    }
+    for part in 0..256u32 {
+        let wrong = rig.scalar("codes_part", part << 24);
+        assert_eq!(wrong, u32::MAX, "code of {:e}", f32::from_bits(wrong));
+    }
+}
+
+/// The two kernels for many rows beside their reference forms, over values of any bits.
+#[test]
+fn fused_kernels_equal_the_reference_forms() {
+    let Some(rig) = rig() else { return };
+    cases::quant_forms(&rig, &rig);
+    cases::norms_forms(&rig, &rig);
+}
+
+/// The same over the released model's states, which `EIDOLA_MUSE_STEPS` names (a file
+/// `tests/muse_states.rs` of the CPU crate writes).
+#[test]
+fn fused_kernels_equal_the_reference_forms_on_real_states() {
+    let Some(rig) = rig() else { return };
+    let Some(file) = std::env::var_os("EIDOLA_MUSE_STEPS") else {
+        eprintln!("SKIPPED: EIDOLA_MUSE_STEPS is not set");
+        return;
+    };
+    cases::states_forms(&rig, &rig, file.into());
+}
+
 /// A GPU's arithmetic returns one NaN, 0x7fffffff, where a CPU's passes on the bits of the
 /// NaN it was given. So each function is given NaNs of other bits, that one first: they
 /// reach the steps that read a value's bits, and the result must still be a NaN, or the
@@ -88,7 +125,7 @@ fn a_nan_of_any_bits_is_taken_as_one() {
     for low in std::iter::once(0x7f_ffff).chain(lows) {
         for sign in [0, 0x8000_0000] {
             let x = sign | 0x7f80_0000 | low;
-            for name in ["silu", "sigmoid", "tanh"] {
+            for name in ["silu", "silu_fused", "sigmoid", "tanh"] {
                 let got = f32::from_bits(rig.scalar(name, x) << 16);
                 assert!(got.is_nan(), "{name} of {x:#010x}: {got:e}");
             }

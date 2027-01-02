@@ -1,5 +1,5 @@
 // The Muse Glimmer 1.5 kernels' bodies (`eidola-engine-kernels`'
-// `csrc/muse_ops.cuh`, the C++ a GPU compiles) as a host library: one function
+// `csrc/muse_ops.cuh` and `csrc/muse_fused.cuh`, the C++ a GPU compiles) as a host library: one function
 // a launch, repeating its kernel's entry over the grid the Rust wrapper
 // computed. Blocks and threads run in descending order and shared memory starts
 // as garbage, so a body that reads what another thread writes inside a phase,
@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "muse_ops.cuh"
+#include "muse_fused.cuh"
 
 namespace {
 
@@ -31,8 +31,24 @@ extern "C" {
 
 void muse_host_quant(const MuQuantParams* p, uint32_t gx, uint32_t gy) {
   threads(gx, gy, [&](uint32_t x, uint32_t, uint32_t t) {
-    muk::quant_thread(*p, x * muk::kThreads + t);
+    muk::quant_thread_fused(*p, x * muk::kThreads + t);
   });
+}
+// The reference forms of the two kernels in `muse_fused.cuh`, over every row. The joined
+// norms' is a kernel too, for few rows.
+void muse_host_quant_reference(const MuQuantParams* p, uint32_t, uint32_t) {
+  for (uint32_t i = p->rows * (p->k / MU_BLOCK); i-- > 0;) muk::quant_thread(*p, i);
+}
+void muse_host_norms_few(const MuNormsParams* p, uint32_t gx, uint32_t gy) {
+  blocks(gx, gy, [&](uint32_t x, uint32_t) {
+    static thread_local muk::NormsShared sh;
+    std::memset(static_cast<void*>(&sh), 0xa5, sizeof sh);
+    muk::norms_block(*p, x, ds::Par{muk::kThreads, true}, sh);
+  });
+}
+
+void muse_host_norms_reference(const MuNormsParams* p, uint32_t, uint32_t) {
+  muse_host_norms_few(p, p->rows, 1);
 }
 
 void muse_host_gate(const MuGateParams* p, uint32_t gx, uint32_t gy) {
@@ -41,9 +57,9 @@ void muse_host_gate(const MuGateParams* p, uint32_t gx, uint32_t gy) {
 
 void muse_host_norms(const MuNormsParams* p, uint32_t gx, uint32_t gy) {
   blocks(gx, gy, [&](uint32_t x, uint32_t) {
-    static thread_local muk::NormsShared sh;
+    static thread_local muk::NormsRows sh;
     std::memset(static_cast<void*>(&sh), 0xa5, sizeof sh);
-    muk::norms_block(*p, x, ds::Par{muk::kThreads, true}, sh);
+    muk::norms_rows(*p, x, (p->rows + gx - 1) / gx, ds::Par{muk::kNormsThreads, true}, sh);
   });
 }
 
@@ -105,6 +121,18 @@ void muse_host_lin16(const MuLin16Params* p, uint32_t gx, uint32_t gy) {
 // The scalar functions, of a value's bits: `silu`, `sigmoid` and `tanh` rounded to BF16;
 // then the codes, with an E4M3 code's value.
 uint32_t muse_host_silu(uint32_t x) { return muk::bf16x2(muk::silu(ds::f32_from_bits(x)), 0.0f); }
+uint32_t muse_host_silu_fused(uint32_t x) {
+  return muk::bf16x2(muk::silu_fused(ds::f32_from_bits(x)), 0.0f);
+}
+// The first value's bits from `first` on, of 2^24, whose code is not the reference form's
+// and is not a NaN's, or 0xffffffff, which is a NaN's.
+uint32_t muse_host_codes_part(uint32_t first) {
+  for (uint32_t i = 0; i < 1u << 24; ++i) {
+    const float v = ds::f32_from_bits(first + i);
+    if (!ds::is_nan(v) && muk::e2m1_finite(v) != muk::e2m1_code(v)) return first + i;
+  }
+  return 0xffffffffu;
+}
 uint32_t muse_host_sigmoid(uint32_t x) {
   return muk::bf16x2(muk::sigmoid(ds::f32_from_bits(x)), 0.0f);
 }

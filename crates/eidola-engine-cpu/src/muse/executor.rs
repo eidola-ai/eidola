@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use eidola_engine::executor::{Executor, ExecutorError, Slot, StepInput, StepOutput};
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::spec::{AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec};
+use eidola_engine::spec::{
+    AttentionKind, Bucket, Coverage, DraftSteps, KvGroupSpec, KvRole, ModelSpec,
+};
 use eidola_engine_model::Matrix;
 use eidola_engine_model::muse::weights::AttentionWeights;
 use eidola_engine_model::muse::{DraftBlock, LayerKind, MuseDrafter, MuseModel};
@@ -45,10 +47,13 @@ pub struct MuseCpuExecutorConfig {
     /// the count is their own: at the released 2,048-position window it is windows, not
     /// sequence lengths, that fill them.
     pub window_blocks: u32,
-    /// Host-tier blocks per group for demoted idle prefix-cache entries, including the
-    /// null block 0; 0 for no host tier. The host pools are locked into memory, and the
-    /// executor refuses to start (panics) if that fails.
+    /// Host-tier blocks of the global group for demoted idle prefix-cache entries,
+    /// including the null block 0; 0 for no host tier. The host pools are locked into
+    /// memory, and the executor refuses to start (panics) if that fails.
     pub host_blocks: u32,
+    /// Host-tier blocks of the sliding group, and of the drafter's when drafting,
+    /// including the null block 0; 0 for no host tier.
+    pub window_host_blocks: u32,
     /// Per-sequence state rows.
     pub num_state_slots: u32,
     /// Longest sequence.
@@ -58,6 +63,9 @@ pub struct MuseCpuExecutorConfig {
     /// Drafted tokens per speculative step, fewer than the rows of the drafter's block; 0
     /// disables drafting and the drafter's KV group.
     pub draft_tokens: u32,
+    /// The widths drafting steps through with the load, `draft_tokens` the first; none for
+    /// that one always.
+    pub draft_steps: Option<DraftSteps>,
     /// Token ids the model may emit (the tokenizer's vocabulary); the head's rows past it
     /// take no part in sampling. It comes from the tokenizer, never from the weights.
     pub sampleable_vocab_size: u32,
@@ -241,7 +249,10 @@ impl MuseCpuExecutor {
                         AttentionKind::Full => cfg.num_blocks,
                         AttentionKind::Sliding { .. } => cfg.window_blocks,
                     },
-                    host_blocks: cfg.host_blocks,
+                    host_blocks: match attention {
+                        AttentionKind::Full => cfg.host_blocks,
+                        AttentionKind::Sliding { .. } => cfg.window_host_blocks,
+                    },
                     ratio: 1,
                     device: 0,
                     coverage: Coverage::All,
@@ -255,6 +266,7 @@ impl MuseCpuExecutor {
             max_model_len: cfg.max_model_len,
             kv_groups,
             max_draft_tokens: cfg.draft_tokens,
+            draft_steps: cfg.draft_steps.clone(),
             num_state_slots: cfg.num_state_slots,
             buckets: cfg.buckets.clone(),
             window_chain: None,
@@ -276,7 +288,7 @@ impl MuseCpuExecutor {
                 let blocks = group.num_blocks as usize;
                 let pool = Pool::new(layout, cfg.block_size as usize, blocks);
                 let slots = cfg.num_state_slots as usize;
-                Group::new(g as u32, pool, cfg.host_blocks, slots, width)
+                Group::new(g as u32, pool, group.host_blocks, slots, width)
             })
             .collect();
         Self {

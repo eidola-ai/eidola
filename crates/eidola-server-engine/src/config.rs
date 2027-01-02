@@ -25,7 +25,7 @@ use crate::auth::CallerTokens;
 /// `eidola_common::engine_deployment`, which the gateway's build also runs every pinned
 /// deployment's env through, so a pin can only name a configuration this node boots with.
 pub use eidola_common::engine_deployment::{
-    CacheConfig, DeviceBudgets, GpuCc, Sizing, WeightsStorage, env,
+    CacheConfig, DeviceBudgets, DraftSteps, DrafterWeights, GpuCc, Sizing, WeightsStorage, env,
 };
 
 /// Which executor runs the model.
@@ -99,6 +99,12 @@ pub struct Config {
     pub executor: ExecutorConfig,
     pub bind_addr: SocketAddr,
     pub sizing: Sizing,
+    /// The widths drafting steps through with the load, for an architecture that has it
+    /// follow the load; none for `sizing.draft_tokens` always.
+    pub draft_steps: Option<DraftSteps>,
+    /// The drafter's weights, for an architecture whose drafter is a model of its own, on
+    /// the same kind of storage as the model's.
+    pub drafter: Option<DrafterWeights>,
     pub cache: CacheConfig,
     /// Host memory for the prefix cache's host tier, in bytes (0: none); each executor
     /// derives its host block counts from it.
@@ -176,6 +182,8 @@ impl Config {
             executor,
             bind_addr: measured.bind_addr,
             sizing: measured.sizing,
+            draft_steps: measured.draft_steps,
+            drafter: measured.drafter,
             cache: measured.cache,
             kv_host_bytes: measured.kv_host_bytes,
             body_read_deadline: crate::http::BODY_READ_DEADLINE,

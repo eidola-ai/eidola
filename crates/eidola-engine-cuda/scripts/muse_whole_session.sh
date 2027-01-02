@@ -9,7 +9,7 @@
 #          blocks reproduce pace muse_released muse_bench regressions verdict summary
 #          collect
 #   named only: serve_d0 serve_d3 serve_d7 serve_d15 serve_d0_split serve_d3_split
-#          serve_d0_wide serve_trace
+#          serve_d0_wide serve_steps serve_trace
 #
 # - `facts`: the card, and its power limit, which must be at least $POWER_FLOOR watts;
 # - `muse_ops`: Muse's kernels against the model crate, and a row's attention bits however
@@ -27,6 +27,7 @@
 #   splits the sliding windows at 512 keys, `_wide` takes steps of 4,096 tokens. Like
 #   `pace`, not run on a model that has not found the needle. $ONLY_<step> names the levels
 #   a step runs (default all);
+# - `serve_steps`: the same with the draft width following the load, by $DRAFT_STEPS;
 # - `serve_trace`: the levels of $TRACE_LEVELS under Nsight Systems, a process each
 #   ($TRACES: `level:drafts`), every kernel of the replayed graphs its own row;
 # - `collect` (never marked): the results in $OUT/results.json.
@@ -44,6 +45,7 @@ export LEVELS="${LEVELS:-$INPUTS/levels.json}" TRACE_LEVELS="${TRACE_LEVELS:-$IN
 # Blocks of 16 positions: 256 conversations of 12,576 positions; their windows, and as much
 # again for the windows the prefix cache keeps.
 export BLOCKS="${BLOCKS:-210000}" WINDOW_BLOCKS="${WINDOW_BLOCKS:-65000}"
+export DRAFT_STEPS="${DRAFT_STEPS:-default}"
 export TRACES="${TRACES:-prefill:0 decode64:0 decode128:15}"
 # The steps that must have passed before the executor may be benchmarked.
 export PROOF="kernels muse_ops muse_tiny layers needle score blocks reproduce"
@@ -60,6 +62,7 @@ muse_ops() {
     local rc=0
     device_test_named muse_ops kernels_equal_the_model_crate || rc=1
     device_test_named muse_ops every_bf16_value_quantises_to_the_references_code || rc=1
+    device_test_named muse_ops fused_kernels_equal_the_reference_forms || rc=1
     device_test_named muse_ops attention_cuts_agree || rc=1
     return "$rc"
 }
@@ -86,28 +89,29 @@ pace() {
     [ -n "$DRY_RUN" ] || powered
 }
 
-# serve_one <step> <drafts> [option ...]: the levels this step is given, as lines of
+# serve_one <step> <option ...>: the levels this step is given, as lines of
 # $OUT/serve/<step>.jsonl. A level that was cut short fails the step and runs again with it;
 # complete ones already there do not.
 serve_one() {
-    local step="$1" drafts="$2" only; shift 2
+    local step="$1" only; shift
     only="ONLY_$step"; only="${!only:-}"
     [ -n "$DRY_RUN" ] || [ -e "$OUT/done/needle" ] || die "the needle was not found: no time means anything"
     [ -n "$DRY_RUN" ] || powered
     mkdir -p "$OUT/serve"
     (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example muse_serve_bench -- \
         --kernels "$KERNELS" --model "$EIDOLA_MUSE_DIR" --levels "$LEVELS" --out "$OUT/serve/$step.jsonl" \
-        --draft "$drafts" --drafter "$EIDOLA_MUSE_DRAFTER_DIR" --blocks "$BLOCKS" --window-blocks "$WINDOW_BLOCKS" \
+        --drafter "$EIDOLA_MUSE_DRAFTER_DIR" --blocks "$BLOCKS" --window-blocks "$WINDOW_BLOCKS" \
         ${only:+--only "$only"} "$@")
     [ -n "$DRY_RUN" ] || powered
 }
-serve_d0() { serve_one serve_d0 0; }
-serve_d3() { serve_one serve_d3 3; }
-serve_d7() { serve_one serve_d7 7 --step-tokens 4096; }
-serve_d15() { serve_one serve_d15 15 --step-tokens 4096; }
-serve_d0_split() { serve_one serve_d0_split 0 --window-split 512; }
-serve_d3_split() { serve_one serve_d3_split 3 --window-split 512; }
-serve_d0_wide() { serve_one serve_d0_wide 0 --step-tokens 4096; }
+serve_d0() { serve_one serve_d0 --draft 0; }
+serve_d3() { serve_one serve_d3 --draft 3; }
+serve_d7() { serve_one serve_d7 --draft 7 --step-tokens 4096; }
+serve_d15() { serve_one serve_d15 --draft 15 --step-tokens 4096; }
+serve_d0_split() { serve_one serve_d0_split --draft 0 --window-split 512; }
+serve_d3_split() { serve_one serve_d3_split --draft 3 --window-split 512; }
+serve_d0_wide() { serve_one serve_d0_wide --draft 0 --step-tokens 4096; }
+serve_steps() { serve_one serve_steps --draft-steps "$DRAFT_STEPS"; }
 serve_trace() {
     local nsys t level drafts bin="$CARGO_TARGET_DIR/release/examples/muse_serve_bench"
     nsys="$(command -v nsys || ls /opt/nvidia/nsight-systems/*/bin/nsys 2>/dev/null | head -1 || true)"
@@ -139,7 +143,10 @@ muse_released() {
     if [ -z "$DRY_RUN" ] && { [ -z "$EIDOLA_MUSE_DIR" ] || [ -z "${EIDOLA_MUSE_STEPS:-}" ]; }; then
         die "set EIDOLA_MUSE_DIR and EIDOLA_MUSE_STEPS"
     fi
-    device_test_named muse_ops released_layers_from_the_references_inputs
+    local rc=0
+    device_test_named muse_ops fused_kernels_equal_the_reference_forms_on_real_states || rc=1
+    device_test_named muse_ops released_layers_from_the_references_inputs || rc=1
+    return "$rc"
 }
 muse_bench() {
     if [ -n "$DRY_RUN" ]; then
@@ -195,4 +202,4 @@ print("tests:", sum(t["passed"] for t in tests), "passed,", sum(t["failed"] for 
 EOF
 }
 
-main "facts setup build kernels_build kernels muse_ops muse_tiny layers needle score blocks reproduce pace muse_released muse_bench regressions verdict summary collect" "serve_d0 serve_d3 serve_d7 serve_d15 serve_d0_split serve_d3_split serve_d0_wide serve_trace" "$@"
+main "facts setup build kernels_build kernels muse_ops muse_tiny layers needle score blocks reproduce pace muse_released muse_bench regressions verdict summary collect" "serve_d0 serve_d3 serve_d7 serve_d15 serve_d0_split serve_d3_split serve_d0_wide serve_steps serve_trace" "$@"

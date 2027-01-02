@@ -16,7 +16,7 @@ type Ex = MuseCudaExecutor<HostDevice>;
 
 fn executor(dev: HostDevice, path: Path) -> Ex {
     let mut cfg = pair::config(64, 64, 15);
-    cfg.host_blocks = 4;
+    (cfg.host_blocks, cfg.window_host_blocks) = (4, 3);
     pair::executor(dev, cfg, path)
 }
 

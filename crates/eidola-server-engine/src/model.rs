@@ -72,8 +72,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use eidola_common::architecture::{
-    Architecture, HybridDims, QWEN4_35B_A3B_DIMS, QWEN35_2B_DIMS, QWEN35_08B_DIMS, QWEN38_DIMS,
-    SparseMoeDims,
+    Architecture, BlockDrafterDims, HybridDims, QWEN4_35B_A3B_DIMS, QWEN35_2B_DIMS,
+    QWEN35_08B_DIMS, QWEN38_DIMS, SharedWindowDims, SparseMoeDims,
 };
 use eidola_common::prompt_rules::PromptFormat;
 use eidola_common::weights_manifest::{self, TIKTOKEN_CONFIG_FILE, TIKTOKEN_FILE};
@@ -86,13 +86,14 @@ use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZ
 use eidola_engine_chat::{ChatFormat, Tokenizer};
 use eidola_engine_model::deepseek::{DsConfig, DsLoadOptions, DsModel, DsWeights};
 use eidola_engine_model::mimo::{LoadOptions, MimoConfig, MimoModel, ModelWeights};
+use eidola_engine_model::muse::{DrafterConfig, MuseConfig};
 use eidola_engine_model::qwen::config::LayerKind;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel, QwenWeights, WeightFormat};
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights};
 use eidola_engine_model::safetensors::{SEMANTIC_FILES, WeightSet};
 use sha2::{Digest, Sha256};
 
-use crate::config::{ExecutorKind, WeightsStorage};
+use crate::config::{DrafterWeights, ExecutorKind, WeightsStorage};
 
 /// The chat artifacts the weights hash covers besides the model crate's files, in any
 /// directory that holds them; and [`TIKTOKEN_CONFIG_FILE`] beside a [`TIKTOKEN_FILE`]
@@ -307,40 +308,21 @@ impl Codec {
     }
 }
 
-/// The model this node serves, verified against its expected weights hash and loaded.
-///
-/// Only [`LoadedModel::load`] constructs one, and it checks the hash first, so holding a
-/// `LoadedModel` means holding weights whose identity was verified.
-pub struct LoadedModel {
-    weights_hash: String,
-    storage: WeightsStorage,
-    architecture: Architecture,
-    served: Served,
-    /// The verified shards, memory-mapped.
-    store: Arc<WeightSet>,
-    codec: Codec,
-    defaults: GenerationDefaults,
+/// A directory of weights whose storage and hash were checked, and nothing of it parsed.
+struct Verified {
+    hash: String,
+    /// The shards, memory-mapped.
+    store: WeightSet,
+    /// Every covered file's SHA-256.
+    manifest: BTreeMap<String, String>,
+    /// The chat artifacts the directory holds.
+    chat: BTreeMap<&'static str, Vec<u8>>,
 }
 
-impl std::fmt::Debug for LoadedModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoadedModel")
-            .field("weights_hash", &self.weights_hash)
-            .finish_non_exhaustive()
-    }
-}
-
-impl LoadedModel {
-    /// Opens `dir`, checks its storage against `storage`, computes its weights hash,
-    /// refuses unless it equals `expected` (lowercase hex), and only then parses the
-    /// configuration and chat artifacts and, for the CPU executor, loads the reference
-    /// model (the CUDA executor loads the shards itself, from [`LoadedModel::store`]).
-    pub fn load(
-        dir: &Path,
-        expected: &str,
-        storage: WeightsStorage,
-        executor: ExecutorKind,
-    ) -> Result<Self, ModelError> {
+impl Verified {
+    /// Opens `dir`, checks its storage against `storage`, computes its weights hash and
+    /// refuses unless it equals `expected` (lowercase hex).
+    fn open(dir: &Path, expected: &str, storage: WeightsStorage) -> Result<Self, ModelError> {
         // Storage first, before any weights file is opened, mapped or parsed: the
         // directory, then (from its listing, which reads only names) every file the node
         // will read.
@@ -393,12 +375,93 @@ impl LoadedModel {
             manifest.insert(name.to_string(), hex::encode(Sha256::digest(&bytes)));
             chat.insert(name, bytes);
         }
-        let actual = weights_hash(&manifest)?;
-        if actual != expected {
+        let hash = weights_hash(&manifest)?;
+        if hash != expected {
             return Err(ModelError(format!(
-                "the weights hash is {actual}, but the configuration expects {expected}"
+                "the weights hash is {hash}, but the configuration expects {expected}"
             )));
         }
+        Ok(Verified {
+            hash,
+            store,
+            manifest,
+            chat,
+        })
+    }
+}
+
+/// The weights of a drafter that is a model of its own, verified against their expected
+/// hash. They are hashed as a model's are (the module docs), apart from the model's, which
+/// they are no part of.
+#[derive(Clone)]
+pub struct DrafterPack {
+    weights_hash: String,
+    store: Arc<WeightSet>,
+}
+
+impl DrafterPack {
+    /// Opens the drafter's directory and verifies it, its storage too.
+    pub fn open(weights: &DrafterWeights, storage: WeightsStorage) -> Result<Self, ModelError> {
+        let Verified { hash, store, .. } =
+            Verified::open(Path::new(&weights.dir), &weights.sha256, storage)
+                .map_err(|e| ModelError(format!("the drafter: {}", e.0)))?;
+        Ok(DrafterPack {
+            weights_hash: hash,
+            store: Arc::new(store),
+        })
+    }
+
+    pub fn weights_hash(&self) -> &str {
+        &self.weights_hash
+    }
+
+    /// The verified shards and `config.json`, memory-mapped.
+    pub fn store(&self) -> &Arc<WeightSet> {
+        &self.store
+    }
+}
+
+/// The model this node serves, verified against its expected weights hash and loaded.
+///
+/// Only [`LoadedModel::load`] constructs one, and it checks the hash first, so holding a
+/// `LoadedModel` means holding weights whose identity was verified.
+pub struct LoadedModel {
+    weights_hash: String,
+    storage: WeightsStorage,
+    architecture: Architecture,
+    served: Served,
+    /// The verified shards, memory-mapped.
+    store: Arc<WeightSet>,
+    drafter: Option<DrafterPack>,
+    codec: Codec,
+    defaults: GenerationDefaults,
+}
+
+impl std::fmt::Debug for LoadedModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedModel")
+            .field("weights_hash", &self.weights_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LoadedModel {
+    /// Opens `dir`, checks its storage against `storage`, computes its weights hash,
+    /// refuses unless it equals `expected` (lowercase hex), and only then parses the
+    /// configuration and chat artifacts and, for the CPU executor, loads the reference
+    /// model (the CUDA executor loads the shards itself, from [`LoadedModel::store`]).
+    pub fn load(
+        dir: &Path,
+        expected: &str,
+        storage: WeightsStorage,
+        executor: ExecutorKind,
+    ) -> Result<Self, ModelError> {
+        let Verified {
+            hash,
+            store,
+            manifest,
+            mut chat,
+        } = Verified::open(dir, expected, storage)?;
 
         let config_bytes = store
             .semantic_file(CONFIG_FILE)
@@ -561,7 +624,8 @@ impl LoadedModel {
             }
         };
         Ok(LoadedModel {
-            weights_hash: actual,
+            weights_hash: hash,
+            drafter: None,
             storage,
             architecture,
             served,
@@ -569,6 +633,17 @@ impl LoadedModel {
             codec,
             defaults,
         })
+    }
+
+    /// The model with its drafter's weights, which the node opens beside it
+    /// ([`DrafterPack::open`]).
+    pub fn with_drafter(self, drafter: Option<DrafterPack>) -> Self {
+        LoadedModel { drafter, ..self }
+    }
+
+    /// The drafter's weights, where it is a model of its own.
+    pub fn drafter(&self) -> Option<&DrafterPack> {
+        self.drafter.as_ref()
     }
 
     /// The verified weights hash (lowercase hex).
@@ -693,6 +768,38 @@ fn architecture_of(
             _ => Architecture::MimoV26Flash,
         },
     )
+}
+
+/// The [`SharedWindowDims`] of a Muse configuration and its drafter's, if it drafts: what
+/// the node sizes the CUDA executor's pools and working memory from, and what it compares
+/// with the released model's.
+pub fn muse_dims(c: &MuseConfig, drafter: Option<&DrafterConfig>) -> SharedWindowDims {
+    let n = |x: usize| x as u64;
+    let layers = |kind| n(c.layers.iter().filter(|l| l.kind == kind).count());
+    let a = &c.attention;
+    SharedWindowDims {
+        hidden: n(c.hidden_size),
+        intermediate: n(c.intermediate_size),
+        vocab: n(c.vocab_size),
+        global_layers: layers(eidola_engine_model::muse::LayerKind::Global),
+        sliding_layers: layers(eidola_engine_model::muse::LayerKind::Sliding),
+        window: n(a.window),
+        q_heads: n(a.num_q_heads),
+        kv_heads: n(a.num_kv_heads),
+        head_dim: n(a.head_dim),
+        drafter: drafter.map_or(BlockDrafterDims::NONE, |d| BlockDrafterDims {
+            intermediate: n(d.intermediate_size),
+            layers: n(d.layers),
+            q_heads: n(d.attention.num_q_heads),
+            kv_heads: n(d.attention.num_kv_heads),
+            target_layers: n(d.target_layers.len()),
+            conv_taps: n(d.conv_taps),
+            conv_group: n(d.conv_group),
+            rank: n(d.selector_rank),
+            top: n(d.top_k),
+            block: n(d.block_size),
+        }),
+    }
 }
 
 /// The hidden size every `qwen4_moe` dev model is narrower than: Qwen4-35B-A3B's.

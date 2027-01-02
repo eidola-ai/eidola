@@ -18,7 +18,7 @@ use eidola_engine_model::numeric::{E2M1_VALUES, fp8_e4m3_to_f32};
 use eidola_engine_model::rounding::{bf16_round, sigmoid32, silu32};
 use eidola_engine_model::tensor::dot;
 
-use super::{Rig, get, put};
+use super::{HostRig, Rig, get, put};
 
 /// The model's multiplier, cap and query scale.
 const MULTIPLIER: f32 = 0.196_116_13;
@@ -307,11 +307,195 @@ pub fn swiglu(rig: &dyn Rig) {
     }
 }
 
+/// `n` BF16 values of any bits: every value in a shuffled order, over and over, so that
+/// blocks hold NaNs, infinities and numbers of any size; with `calm`, one in 64 of them and
+/// the rest within a few doublings of 1.
+fn any_bits(rng: &mut Rng, n: usize, calm: bool) -> Vec<u16> {
+    let near = bits(&rng.matrix(1, n, 8.0, 12).data);
+    (near.into_iter().enumerate())
+        .map(|(i, near)| {
+            // An odd multiplier permutes the 65,536 values.
+            let any = (i as u32).wrapping_mul(40_503).wrapping_add(i as u32 >> 16) as u16;
+            if calm && any % 64 != 7 { near } else { any }
+        })
+        .collect()
+}
+
+/// The quantiser's two forms, one on `rig` and the reference on the host, over rows of `k`.
+fn quant_pair(rig: &dyn Rig, host: &HostRig, x: &[u16], gate: Option<&[u16]>, k: usize, s: f32) {
+    let rows = x.len() / k;
+    let bytes = scale_bytes(rows as u32, k as u32) as usize;
+    let gain = 1.0 / s;
+    let run = |reference: bool| {
+        let rig = if reference { host as &dyn Rig } else { rig };
+        let codes = put(rig, &vec![0x5au8; x.len() / 2]);
+        let scales = put(rig, &vec![0u8; bytes]);
+        let p = QuantParams {
+            x: put(rig, x),
+            gate: gate.map_or(0, |g| put(rig, g)),
+            codes,
+            scales,
+            gain,
+            back: 1.0 / gain,
+            rows: rows as u32,
+            k: k as u32,
+            x_stride: k as u32,
+            reserved: 0,
+        };
+        if reference {
+            host.run_reference(&Launch::Quant(&p));
+        } else {
+            rig.run(&Launch::Quant(&p));
+        }
+        let codes = get::<u8>(rig, codes, x.len() / 2);
+        (codes, get::<u8>(rig, scales, bytes))
+    };
+    let (got, want) = (run(false), run(true));
+    same("codes of the two forms", &got.0, &want.0);
+    same("scales of the two forms", &got.1, &want.1);
+}
+
+/// The joined norms' two forms, as [`quant_pair`], into rows and into codes. The buffers hold
+/// a row more than the launch takes, which must stay as it was.
+fn norms_pair(rig: &dyn Rig, host: &HostRig, x: &[u16], h: &[u16], weights: &[Vec<f32>; 2]) {
+    let n = weights[0].len();
+    let rows = x.len() / n - 1;
+    let bytes = scale_bytes(rows as u32, n as u32) as usize;
+    for quantise in [false, true] {
+        let run = |reference: bool| {
+            let rig = if reference { host as &dyn Rig } else { rig };
+            let [dx, dh] = [x, h].map(|v| put(rig, v));
+            let codes = put(rig, &vec![0x5au8; x.len() / 2]);
+            let scales = put(rig, &vec![0u8; bytes]);
+            let gain = 1.0 / 0.0123f32;
+            let p = NormsParams {
+                x: dx,
+                x_weight: put(rig, &weights[0]),
+                h: dh,
+                h_weight: put(rig, &weights[1]),
+                out: if quantise { 0 } else { dx },
+                codes: if quantise { codes } else { 0 },
+                scales: if quantise { scales } else { 0 },
+                x_eps: 1e-8,
+                h_eps: 1e-5,
+                gain,
+                back: 1.0 / gain,
+                rows: rows as u32,
+                n: n as u32,
+            };
+            if reference {
+                host.run_reference(&Launch::Norms(&p));
+            } else {
+                rig.run(&Launch::Norms(&p));
+            }
+            let rows = [dx, dh].map(|a| get::<u16>(rig, a, x.len()));
+            let bytes = [(codes, x.len() / 2), (scales, bytes)];
+            (rows, bytes.map(|(a, n)| get::<u8>(rig, a, n)))
+        };
+        let (got, want) = (run(false), run(true));
+        for i in 0..2 {
+            same("rows of the two forms", &got.0[i], &want.0[i]);
+            same("bytes of the two forms", &got.1[i], &want.1[i]);
+        }
+    }
+}
+
+/// The quantiser on `rig` beside its reference form on the host: every value as the gate
+/// under numbers, NaNs and infinities, and as the input, calm and not.
+pub fn quant_forms(rig: &dyn Rig, host: &HostRig) {
+    let mut rng = Rng(21);
+    let k = 2048;
+    let n = 64 * k;
+    let of = [
+        (0..n).map(|i| i as u16).collect(),
+        any_bits(&mut rng, n, false),
+        any_bits(&mut rng, n, true),
+        bits(&rng.matrix(1, n, 8.0, 12).data),
+    ];
+    for s in INPUT_SCALES {
+        for x in &of {
+            quant_pair(rig, host, x, None, k, s);
+            for gate in &of {
+                quant_pair(rig, host, x, Some(gate), k, s);
+            }
+        }
+    }
+}
+
+/// The joined norms on `rig` beside their reference form on the host: rows of numbers from
+/// the smallest to the largest, rows with a NaN or an infinity, and rows of any bits; few
+/// rows, which the reference form's own kernel takes, then one a block and two.
+pub fn norms_forms(rig: &dyn Rig, host: &HostRig) {
+    let mut rng = Rng(22);
+    for (rows, n) in [
+        (1usize, 6656usize),
+        (7, 6656),
+        (148, 192),
+        (149, 6656),
+        (1184, 64),
+        (1185, 64),
+        (1250, 192),
+    ] {
+        let weights = [0, 1].map(|_| rng.matrix(1, n, 2.0, 5).data);
+        let mut row = |i: usize| -> Vec<u16> {
+            let mut v = bits(&rng.matrix(1, n, 8.0, 12).data);
+            match i % 7 {
+                // Squares that vanish or fall under the smallest normal, and that overflow.
+                0 => v.iter_mut().for_each(|b| *b = *b & 0x80ff | 0x1f00),
+                1 => v.iter_mut().for_each(|b| *b &= 0x80ff),
+                2 => v.iter_mut().for_each(|b| *b = *b & 0x80ff | 0x5f00),
+                3 => v[n / 3] = 0xffc1,
+                4 => v[n / 2] = 0x7f80,
+                5 => v = any_bits(&mut rng, n, false),
+                _ => {}
+            }
+            v
+        };
+        let x: Vec<u16> = (0..=rows).flat_map(&mut row).collect();
+        let h: Vec<u16> = (0..=rows).flat_map(|i| row(i / 7)).collect();
+        norms_pair(rig, host, &x, &h, &weights);
+    }
+}
+
+/// Both over the reference's own states of the released model (`file`, as
+/// `released_layers_from_the_references_inputs` reads it): each layer's MLP products through
+/// the quantiser, and its two outputs through the joined norms.
+pub fn states_forms(rig: &dyn Rig, host: &HostRig, file: std::path::PathBuf) {
+    let states = eidola_engine_model::WeightSet::open_files(&[file]).expect("the states");
+    let mut rng = Rng(23);
+    let weights = [0, 1].map(|_| rng.matrix(1, 6656, 2.0, 2).data);
+    let mut layers = 0;
+    for i in (0..52).filter(|i| states.contains(&format!("L{i}.in"))) {
+        let get = |name: &str| {
+            let name = format!("L{i}.{name}");
+            bits(&states.get(&name).expect(&name).to_f32(&name).expect(&name))
+        };
+        let [up, gate] = ["up_proj", "gate_proj"].map(get);
+        for s in INPUT_SCALES {
+            quant_pair(rig, host, &up, Some(&gate), 19_968, s);
+        }
+        let [stream, attention, mlp] = ["in", "o_proj", "down_proj"].map(get);
+        for x in [attention, mlp] {
+            // The rows over and over, so that two share a block.
+            norms_pair(rig, host, &x.repeat(6), &stream.repeat(6), &weights);
+        }
+        layers += 1;
+    }
+    assert!(layers > 0, "no layer in the states");
+}
+
 /// The join of two layers in one launch, against the model crate and against the
 /// launches it stands for: widths to the model's own, into rows and into codes.
 pub fn joins(rig: &dyn Rig) {
     let mut rng = Rng(16);
-    for (rows, n) in [(3usize, 64usize), (37, 1664), (5, 6656)] {
+    // Few rows; more, one a block; and two a block, the last block one.
+    for (rows, n) in [
+        (3usize, 64usize),
+        (37, 1664),
+        (5, 6656),
+        (150, 1664),
+        (1301, 128),
+    ] {
         let weights = [rng.matrix(1, n, 2.0, 5).data, rng.matrix(1, n, 2.0, 5).data];
         let (mut x, mut h) = (rng.matrix(rows, n, 8.0, 20), rng.matrix(rows, n, 8.0, 20));
         // A row of zeros, and rows whose mean square is of epsilon's size.

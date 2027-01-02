@@ -15,6 +15,7 @@ use crate::fa2::d128::{BLOCK_ROWS, MAX_TILE, SPLIT_KEYS};
 use crate::fa2::d256::own_passes;
 use crate::fa2::plan::{
     AttnRequest, HostPlan, MASKED_PAGE, PERSISTENT_CTAS, PaddedPass, PassCaps, Reduction,
+    tile_for_max,
 };
 use crate::muse::abi::PathSeq;
 use crate::sampler::SampleRow;
@@ -32,6 +33,9 @@ pub struct AttnGeometry {
     pub window_split: Option<u32>,
     /// Partial rows the scratch holds.
     pub partial_rows: u32,
+    /// The fewest requests with a launch of their own ([`Self::launches`]); none for one
+    /// launch over every request.
+    pub short_launch: Option<u32>,
 }
 
 impl AttnGeometry {
@@ -97,6 +101,57 @@ impl AttnGeometry {
             MAX_TILE,
             self.split_keys(),
         )
+    }
+
+    /// How a step's `requests`, in order, divide into launches: one of them all, or the
+    /// leading ones whose rows fit a smaller query tile than the longest request's, where
+    /// there are at least [`Self::short_launch`] of them, and then the rest.
+    ///
+    /// A launch has one query tile, and a request fills whole ones: beside a prefill chunk
+    /// each decoding row, which a step lists first, takes a block that computes eight. Only
+    /// speed depends on the division ([`crate::fa2::plan`]), and the division only on how
+    /// many rows each request has.
+    fn launches<'a>(&self, requests: &'a [AttnRequest]) -> Vec<&'a [AttnRequest]> {
+        let tile = |r: &AttnRequest| {
+            let packed = u64::from(r.qo_len) * u64::from(self.group_size);
+            tile_for_max(packed, MAX_TILE)
+        };
+        let widest = requests.iter().map(tile).max().unwrap_or(0);
+        let short = requests.iter().take_while(|r| tile(r) < widest).count();
+        match self.short_launch {
+            Some(fewest) if short > 0 && short >= fewest as usize => {
+                let (short, rest) = requests.split_at(short);
+                vec![short, rest]
+            }
+            _ => vec![requests],
+        }
+    }
+
+    /// The passes of a step's `requests`, each with exactly what it needs.
+    fn passes(&self, requests: &[AttnRequest]) -> Result<Vec<(PaddedPass, PassCaps)>> {
+        let mut all = Vec::new();
+        for launch in self.launches(requests) {
+            // A plan's rows count from its own first one.
+            let first = launch.first().map_or(0, |r| r.q_start);
+            let own: Vec<AttnRequest> = (launch.iter().cloned())
+                .map(|r| AttnRequest {
+                    q_start: r.q_start - first,
+                    ..r
+                })
+                .collect();
+            let plan = self.plan(&own)?;
+            for (i, pass) in own_passes(&plan)?.iter().enumerate() {
+                let mut p = plan.padded_pass(i, &pass.caps)?;
+                p.out_row += first;
+                p.q_indptr.iter_mut().for_each(|q| *q += first);
+                if !pass.caps.shape.split {
+                    // An anchored pass writes the output's rows, not partial ones.
+                    p.o_indptr.iter_mut().for_each(|q| *q += first);
+                }
+                all.push((p, pass.caps));
+            }
+        }
+        Ok(all)
     }
 
     /// What a rung of `lanes` draft blocks reserves, each row a request whose keys run to
@@ -236,6 +291,14 @@ pub struct AttnAt {
     pub fa2: Vec<Fa2At>,
 }
 
+impl AttnAt {
+    /// Whether the rows divide into launches of two query tiles.
+    pub fn is_apart(&self) -> bool {
+        let tile = |f: &Fa2At| f.caps.shape.tile;
+        (self.fa2.windows(2)).any(|f| tile(&f[0]) != tile(&f[1]))
+    }
+}
+
 /// A step's draft blocks ([`DraftPlan`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftAt {
@@ -313,15 +376,12 @@ impl Table {
         if a.requests.is_empty() {
             return Ok(at);
         }
-        let plan = g.plan(&a.requests)?;
-        match reserved {
-            Some(caps) => at.fa2.push(self.pass(plan.padded(caps)?, *caps)?),
-            None => {
-                for (i, pass) in own_passes(&plan)?.iter().enumerate() {
-                    let p = plan.padded_pass(i, &pass.caps)?;
-                    at.fa2.push(self.pass(p, pass.caps)?);
-                }
-            }
+        let passes = match reserved {
+            Some(caps) => vec![(g.plan(&a.requests)?.padded(caps)?, *caps)],
+            None => g.passes(&a.requests)?,
+        };
+        for (pass, caps) in passes {
+            at.fa2.push(self.pass(pass, caps)?);
         }
         Ok(at)
     }
@@ -423,4 +483,223 @@ pub fn pack(
         });
     }
     Ok((t.0, l))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const WINDOW: u32 = 2048;
+    const PAGE: u32 = 16;
+    const GROUP: u32 = 16;
+
+    fn n32(x: usize) -> u32 {
+        u32::try_from(x).expect("a small count")
+    }
+
+    /// The model's sliding layers in one reduction and split, and its global ones.
+    fn kinds() -> [(AttentionKind, Option<u32>); 3] {
+        let sliding = AttentionKind::Sliding { window: WINDOW };
+        [
+            (sliding, None),
+            (sliding, Some(512)),
+            (AttentionKind::Full, None),
+        ]
+    }
+
+    fn geometry((kind, window_split): (AttentionKind, Option<u32>)) -> AttnGeometry {
+        AttnGeometry {
+            kind,
+            kv_heads: 2,
+            group_size: GROUP,
+            page_size: PAGE,
+            window_split,
+            partial_rows: 4096,
+            short_launch: None,
+        }
+    }
+
+    /// The largest step a node is sized for, 128 sequences of a million positions that
+    /// fill 2,048 rows, has tables within what the shared sizing counts for them: the
+    /// fixed one's and the eager one's, each grown to a power of two beside the one it
+    /// replaces.
+    #[test]
+    fn the_largest_steps_tables_are_within_the_sizings_bound() {
+        use eidola_common::engine_deployment::SHARED_WINDOWS_TABLE_BYTES;
+        let (seats, rows, len) = (128, 16, 1 << 20);
+        let mut t = Table::default();
+        for (kind, pages) in [
+            (AttentionKind::Full, len / 128),
+            (AttentionKind::Sliding { window: WINDOW }, len / 128),
+            // The drafter's, whose rows see what the sliding layers' do.
+            (AttentionKind::Sliding { window: WINDOW }, len / 128),
+        ] {
+            let g = AttnGeometry {
+                page_size: 128,
+                partial_rows: u32::MAX,
+                ..geometry((kind, None))
+            };
+            let requests = (0..seats)
+                .map(|i| g.request(i * rows, rows, len - rows, len, |p| 1 + i * pages + p))
+                .collect();
+            let a = AttnRows {
+                requests,
+                ..AttnRows::default()
+            };
+            let _ = t.attention(&a, &g, None).expect("a table");
+        }
+        let words = t.0.len();
+        assert!(words > (seats * len / 128) as usize, "every page is listed");
+        let grown = 4 * words.next_power_of_two() as u64;
+        assert!(3 * grown < SHARED_WINDOWS_TABLE_BYTES, "{words} words");
+    }
+
+    /// Requests of `(rows, first position)` each, every one with pages of its own.
+    fn requests(g: &AttnGeometry, of: &[(u32, u32)]) -> Vec<AttnRequest> {
+        let mut q = 0;
+        (0..)
+            .zip(of)
+            .map(|(i, &(rows, from))| {
+                let r = g.request(q, rows, from, from + rows, |p| 1 + i * 1000 + p);
+                q += rows;
+                r
+            })
+            .collect()
+    }
+
+    /// What the kernels compute of every query row, read from the table as they read it:
+    /// the keys of each of its chunks, as the pages they are in and where they start and
+    /// end, and how many query heads each is computed for. And each pass's tile.
+    type Rows = BTreeMap<u32, Vec<(Vec<u32>, u32, u32)>>;
+    fn rows(g: &AttnGeometry, requests: &[AttnRequest]) -> (Rows, Vec<u32>) {
+        let mut t = Table::default();
+        let a = AttnRows {
+            requests: requests.to_vec(),
+            ..AttnRows::default()
+        };
+        let at = t.attention(&a, g, None).expect("a table");
+        let of = |a: Arr| &t.0[a.at..a.at + a.len];
+        let mut all = Rows::new();
+        for f in &at.fa2 {
+            let s = &f.caps.shape;
+            let (q, pages) = (of(f.q_indptr), of(f.indptr));
+            let (o, merge) = (of(f.o_indptr), of(f.merge_indptr));
+            let work: Vec<_> = (0..of(f.counts)[0] as usize)
+                .map(|i| {
+                    [f.request_indices, f.qo_tile_indices, f.kv_tile_indices].map(|a| of(a)[i])
+                })
+                .collect();
+            for r in 0..s.num_requests as usize {
+                let (rows, mine) = (q[r]..q[r + 1], &of(f.indices)[pages[r] as usize..]);
+                let mine = &mine[..(pages[r + 1] - pages[r]) as usize];
+                let keys = (n32(mine.len()) - 1) * PAGE + of(f.last_page_len)[r];
+                let chunks = match s.split {
+                    true => keys.div_ceil(s.split_keys),
+                    false => 1,
+                };
+                for (i, row) in rows.clone().enumerate() {
+                    let i = n32(i);
+                    // Its own position is the last key it sees.
+                    let end = keys - (rows.end - rows.start) + i + 1;
+                    let mut seen = Vec::new();
+                    for c in 0..chunks {
+                        let heads = (0..GROUP)
+                            .filter(|h| {
+                                let tile = (i * GROUP + h) / s.tile;
+                                let one = [n32(r), tile, c];
+                                work.iter().filter(|w| **w == one).count() == 1
+                            })
+                            .count();
+                        assert_eq!(n32(heads), GROUP, "row {row}, chunk {c}");
+                        let (from, to) = match s.split {
+                            true => (c * s.split_keys, ((c + 1) * s.split_keys).min(end)),
+                            false => (0, end),
+                        };
+                        let held = &mine[(from / PAGE) as usize..to.div_ceil(PAGE) as usize];
+                        seen.push((held.to_vec(), from, to));
+                    }
+                    if s.split {
+                        // Its partial rows are its own, and the merge reads them into it.
+                        let first = o[r] + i * chunks;
+                        let merged = (row - f.out_row) as usize;
+                        assert_eq!(merge[merged..merged + 2], [first, first + chunks]);
+                    } else {
+                        assert_eq!(o[r] + i, row, "the output's row");
+                    }
+                    assert!(all.insert(row, seen).is_none(), "row {row} twice");
+                }
+            }
+        }
+        (all, at.fa2.iter().map(|f| f.caps.shape.tile).collect())
+    }
+
+    /// Every row reads the same keys in the same chunks and writes the same row whether
+    /// its step's decoding rows have a launch of their own or not.
+    #[test]
+    fn launches_apart_compute_the_same_rows() {
+        let singles = |n: u32| (0..n).map(|i| (1, 37 * i + 5)).collect::<Vec<_>>();
+        let drafted = |n: u32, rows| (0..n).map(|i| (rows, 61 * i)).collect::<Vec<_>>();
+        let long = [
+            (1, 2046),
+            (1, 2047),
+            (1, 2048),
+            (1, 6000),
+            (1, 1023),
+            (1, 1024),
+        ];
+        for kind in kinds() {
+            let mut g = geometry(kind);
+            for (short, tile) in [
+                (singles(40), 16),
+                (long.to_vec(), 16),
+                (drafted(20, 4), 64),
+                ([singles(5), drafted(7, 4)].concat(), 64),
+            ] {
+                for rest in [
+                    vec![(512, 0)],
+                    vec![(700, 1500)],
+                    // After a hit, past a split and past the window.
+                    vec![(300, 896), (5, 5000), (200, 4096)],
+                    // A decoding row behind a prefill chunk stays beside it.
+                    vec![(64, 64), (1, 3000), (9, 1020)],
+                ] {
+                    let all = requests(&g, &[short.clone(), rest].concat());
+                    g.short_launch = None;
+                    let (one, tiles) = rows(&g, &all);
+                    assert!(tiles.iter().all(|&t| t == 128), "{tiles:?}");
+                    for fewest in [1, n32(short.len())] {
+                        g.short_launch = Some(fewest);
+                        let (two, tiles) = rows(&g, &all);
+                        assert_eq!(one, two, "{kind:?}");
+                        assert_eq!(tiles[0], tile);
+                        assert_eq!(tiles.last(), Some(&128));
+                        assert!(tiles.is_sorted(), "{tiles:?}");
+                    }
+                    // One fewer than asks for a launch.
+                    g.short_launch = Some(n32(short.len()) + 1);
+                    let (_, tiles) = rows(&g, &all);
+                    assert!(tiles.iter().all(|&t| t == 128), "{tiles:?}");
+                }
+            }
+        }
+    }
+
+    /// A step whose requests all fit one tile has one launch, and so has one that begins
+    /// with its longest.
+    #[test]
+    fn like_rows_share_a_launch() {
+        let mut g = geometry(kinds()[0]);
+        g.short_launch = Some(1);
+        for of in [
+            vec![(1, 9); 50],
+            vec![(4, 9); 50],
+            vec![(8, 9); 50],
+            vec![(512, 0), (1, 9), (1, 9)],
+            vec![],
+        ] {
+            let all = requests(&g, &of);
+            assert_eq!(g.launches(&all), [&all[..]], "{of:?}");
+        }
+    }
 }

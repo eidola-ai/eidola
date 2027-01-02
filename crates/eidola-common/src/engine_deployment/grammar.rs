@@ -70,6 +70,20 @@ pub mod env {
     pub const MAX_PREFILL_CHUNK: &str = "MAX_PREFILL_CHUNK";
     /// Speculative draft width `k` (MTP depths); 0 disables speculation.
     pub const DRAFT_TOKENS: &str = "DRAFT_TOKENS";
+    /// The widths drafting steps down through as more sequences run
+    /// ([`super::DraftSteps`]'s spelling), the widest of them `DRAFT_TOKENS`.
+    /// Optional: unset, every step drafts `DRAFT_TOKENS`. Refused for an
+    /// architecture whose width does not follow the load
+    /// (`crate::architecture::Architecture::draft_follows_load`).
+    pub const DRAFT_STEPS: &str = "DRAFT_STEPS";
+    /// Directory holding the weights of a drafter that is a model of its own, and the
+    /// weights hash it must have (64 hex digits), on the same kind of storage as the
+    /// model's. Optional, set together, and only with `DRAFT_TOKENS` > 0: a drafter
+    /// changes how fast a model answers and never what, so its hash is measured here and
+    /// is no part of the model's. Needed by an architecture whose drafter is a pack
+    /// (`crate::architecture::Architecture::drafter_is_a_pack`) and refused for any other.
+    pub const DRAFTER_DIR: &str = "DRAFTER_DIR";
+    pub const DRAFTER_SHA256: &str = "DRAFTER_SHA256";
     /// Requests admitted to the engine at once (running plus queued).
     pub const MAX_REQUESTS: &str = "MAX_REQUESTS";
     /// Whether finished keyed requests' KV is kept for reuse (`true` / `false`).
@@ -104,6 +118,9 @@ pub mod env {
         MAX_BATCHED_TOKENS,
         MAX_PREFILL_CHUNK,
         DRAFT_TOKENS,
+        DRAFT_STEPS,
+        DRAFTER_DIR,
+        DRAFTER_SHA256,
         MAX_REQUESTS,
         PREFIX_CACHE,
         CACHE_IDLE_TTL_SECS,
@@ -400,9 +417,50 @@ pub struct MeasuredConfig {
     pub executor: ExecutorSettings,
     pub bind_addr: core::net::SocketAddr,
     pub sizing: Sizing,
+    /// The widths drafting steps through with the load; none for `draft_tokens` always.
+    pub draft_steps: Option<DraftSteps>,
+    /// The drafter's weights, where it is a model of its own.
+    pub drafter: Option<DrafterWeights>,
     pub cache: CacheConfig,
     /// Host memory for the prefix cache's host tier, in bytes (0: none).
     pub kv_host_bytes: u64,
+}
+
+/// The weights of a drafter that is a model of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrafterWeights {
+    pub dir: String,
+    /// Lowercase hex.
+    pub sha256: String,
+}
+
+/// Holds a configuration to what `architecture` drafts with: a deployment that drafts
+/// names a drafter's weights if and only if the drafter is a pack of its own
+/// ([`Architecture::drafter_is_a_pack`]). `setting` names [`env::DRAFTER_DIR`] in errors.
+pub fn check_drafter(
+    setting: &str,
+    architecture: Architecture,
+    draft_tokens: u32,
+    drafter: Option<&DrafterWeights>,
+) -> Result<(), String> {
+    drafter_as_needed(
+        setting,
+        architecture.name(),
+        architecture.drafter_is_a_pack() && draft_tokens > 0,
+        drafter.is_some(),
+    )
+}
+
+fn drafter_as_needed(setting: &str, name: &str, needs: bool, has: bool) -> Result<(), String> {
+    match (needs, has) {
+        (true, false) => Err(format!(
+            "{setting} is not set, but {name} drafts with a model of its own"
+        )),
+        (false, true) => Err(format!(
+            "{setting} is set, but {name} takes no drafter's weights beside its own"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A refused configuration. Names the variable and the problem, never its
@@ -473,17 +531,18 @@ pub fn parse_measured(
         )));
     }
     let weights_dir = get(env::WEIGHTS_DIR)?;
-    let weights_sha256 = get(env::WEIGHTS_SHA256)?.to_ascii_lowercase();
-    if !(weights_sha256.len() == 64
-        && weights_sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-    {
-        return Err(ConfigError(format!(
-            "{} must be 64 hexadecimal digits",
-            n(env::WEIGHTS_SHA256)
-        )));
-    }
+    let sha256 = |name: &str| -> Result<String, ConfigError> {
+        let hash = get(name)?.to_ascii_lowercase();
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(hash)
+        } else {
+            Err(ConfigError(format!(
+                "{} must be 64 hexadecimal digits",
+                n(name)
+            )))
+        }
+    };
+    let weights_sha256 = sha256(env::WEIGHTS_SHA256)?;
     let weights_storage = match get(env::WEIGHTS_STORAGE)?.as_str() {
         "verified-readonly" => WeightsStorage::VerifiedReadonly,
         "dev-writable" => WeightsStorage::DevWritable,
@@ -646,6 +705,38 @@ pub fn parse_measured(
         )));
     }
 
+    let draft_steps = (lookup(&n(env::DRAFT_STEPS)).filter(|v| !v.is_empty()))
+        .map(|v| DraftSteps::parse(&v))
+        .transpose()
+        .map_err(|e| ConfigError(format!("{}: {e}", n(env::DRAFT_STEPS))))?;
+    // The KV, the step and the scratch are sized from the one width.
+    if let Some(steps) = &draft_steps
+        && steps.widest() != sizing.draft_tokens
+    {
+        return Err(ConfigError(format!(
+            "{} must start at the width {} names",
+            n(env::DRAFT_STEPS),
+            n(env::DRAFT_TOKENS)
+        )));
+    }
+
+    let set = |name: &str| lookup(&n(name)).is_some_and(|v| !v.is_empty());
+    let drafter = match (set(env::DRAFTER_DIR), set(env::DRAFTER_SHA256)) {
+        (false, false) => None,
+        _ if sizing.draft_tokens == 0 => {
+            return Err(ConfigError(format!(
+                "{} and {} apply only when {} is not 0",
+                n(env::DRAFTER_DIR),
+                n(env::DRAFTER_SHA256),
+                n(env::DRAFT_TOKENS)
+            )));
+        }
+        _ => Some(DrafterWeights {
+            dir: get(env::DRAFTER_DIR)?,
+            sha256: sha256(env::DRAFTER_SHA256)?,
+        }),
+    };
+
     let enabled = parse_prefix_cache(&get(env::PREFIX_CACHE)?).ok_or_else(|| {
         ConfigError(format!(
             "{} must be `true` or `false`",
@@ -706,6 +797,8 @@ pub fn parse_measured(
         executor,
         bind_addr,
         sizing,
+        draft_steps,
+        drafter,
         cache,
         kv_host_bytes,
     })
@@ -1004,6 +1097,99 @@ pub(super) mod tests {
         map: &std::collections::BTreeMap<&'static str, String>,
     ) -> Result<MeasuredConfig, String> {
         parse_measured(&Env::default(), &|name| map.get(name).cloned()).map_err(|e| e.0)
+    }
+
+    /// Steps are optional, start at `DRAFT_TOKENS`, and change nothing else
+    /// of a configuration.
+    #[test]
+    fn draft_steps_start_at_the_draft_width() {
+        let mut map = cuda_env();
+        let fixed = parse_map(&map).unwrap();
+        assert_eq!(fixed.draft_steps, None);
+        map.insert(env::DRAFT_STEPS, String::new());
+        assert_eq!(parse_map(&map).unwrap(), fixed);
+        map.insert(env::DRAFT_STEPS, "3:48-64,0".into());
+        let stepped = parse_map(&map).unwrap();
+        let steps = Some(DraftSteps::parse("3:48-64,0").unwrap());
+        assert_eq!(stepped.draft_steps, steps);
+        assert_eq!(
+            MeasuredConfig {
+                draft_steps: None,
+                ..stepped
+            },
+            fixed
+        );
+        for (text, why) in [
+            ("2:48-64,0", "must start at the width DRAFT_TOKENS names"),
+            (
+                "7:6-8,3:48-64,0",
+                "must start at the width DRAFT_TOKENS names",
+            ),
+            ("3:64-48,0", "DRAFT_STEPS: a width must return at fewer"),
+            ("3:48-64", "DRAFT_STEPS: the last width"),
+        ] {
+            map.insert(env::DRAFT_STEPS, text.into());
+            let err = parse_map(&map).unwrap_err();
+            assert!(err.contains(why), "{text}: {err}");
+        }
+    }
+
+    /// A drafter's weights are a directory and a hash together, for a node that
+    /// drafts, and change nothing else of a configuration.
+    #[test]
+    fn a_drafters_weights_are_a_directory_and_their_hash() {
+        let mut map = cuda_env();
+        let plain = parse_map(&map).unwrap();
+        assert_eq!(plain.drafter, None);
+        map.insert(env::DRAFTER_DIR, "/tinfoil/models/drafter".into());
+        let err = parse_map(&map).unwrap_err();
+        assert_eq!(err, "DRAFTER_SHA256 is not set");
+        for bad in ["ab".repeat(31), "xy".repeat(32)] {
+            map.insert(env::DRAFTER_SHA256, bad);
+            let err = parse_map(&map).unwrap_err();
+            assert_eq!(err, "DRAFTER_SHA256 must be 64 hexadecimal digits");
+        }
+        map.insert(env::DRAFTER_SHA256, "CD".repeat(32));
+        let with = parse_map(&map).unwrap();
+        let drafter = Some(DrafterWeights {
+            dir: "/tinfoil/models/drafter".into(),
+            sha256: "cd".repeat(32),
+        });
+        assert_eq!(with.drafter, drafter);
+        assert_eq!(
+            MeasuredConfig {
+                drafter: None,
+                ..with
+            },
+            plain
+        );
+        let mut undrafted = map.clone();
+        undrafted.insert(env::DRAFT_TOKENS, "0".into());
+        let err = parse_map(&undrafted).unwrap_err();
+        assert!(err.contains("only when DRAFT_TOKENS is not 0"), "{err}");
+        map.remove(env::DRAFTER_DIR);
+        let err = parse_map(&map).unwrap_err();
+        assert_eq!(err, "DRAFTER_DIR is not set");
+    }
+
+    /// A drafter's weights are named exactly where the model drafts with a model of
+    /// its own, which no architecture does yet.
+    #[test]
+    fn a_drafters_weights_are_named_exactly_where_needed() {
+        let check = |needs, has| drafter_as_needed("DRAFTER_DIR", "M", needs, has);
+        assert!(check(true, true).is_ok() && check(false, false).is_ok());
+        assert!(check(true, false).unwrap_err().contains("is not set"));
+        assert!(check(false, true).unwrap_err().contains("takes no drafter"));
+        let mut map = cuda_env();
+        let plain = parse_map(&map).unwrap();
+        map.insert(env::DRAFTER_DIR, "/drafter".into());
+        map.insert(env::DRAFTER_SHA256, "cd".repeat(32));
+        let with = parse_map(&map).unwrap();
+        for architecture in Architecture::ALL {
+            assert!(!architecture.drafter_is_a_pack());
+            check_drafter("DRAFTER_DIR", architecture, 3, plain.drafter.as_ref()).unwrap();
+            check_drafter("DRAFTER_DIR", architecture, 3, with.drafter.as_ref()).unwrap_err();
+        }
     }
 
     /// Under a prefix every variable is read by its prefixed name, never the

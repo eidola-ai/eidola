@@ -8,11 +8,13 @@ use super::*;
 
 mod hybrid;
 mod pooled;
+mod shared_windows;
 mod sparse_moe;
 mod windowed;
 
 pub use hybrid::*;
 pub use pooled::*;
+pub use shared_windows::*;
 pub use sparse_moe::*;
 pub use windowed::*;
 
@@ -77,13 +79,14 @@ pub const DEVICE_FIXED_RESERVE_BYTES: u64 = 4 << 30;
 /// [`DEVICE_FIXED_RESERVE_BYTES`], and by its memory model the step's scratch,
 /// what each seat keeps, the device block tables and the RoPE tables
 /// (`windowed_reserve_bytes`, `pooled_reserve_bytes`, `recurrent_reserve_bytes`,
-/// `sparse_moe_reserve_bytes`). Saturates.
+/// `sparse_moe_reserve_bytes`, `shared_windows_reserve_bytes`). Saturates.
 pub fn cuda_device_reserve_bytes(shape: &Shape, sizing: &Sizing) -> u64 {
     DEVICE_FIXED_RESERVE_BYTES.saturating_add(match &shape.memory {
         MemoryModel::Windowed(dims) => windowed_reserve_bytes(dims, sizing),
         MemoryModel::Pooled(dims) => pooled_reserve_bytes(dims, sizing),
         MemoryModel::Hybrid(dims) => recurrent_reserve_bytes(dims, sizing),
         MemoryModel::SparseMoe(dims) => sparse_moe_reserve_bytes(dims, sizing),
+        MemoryModel::SharedWindows(dims) => shared_windows_reserve_bytes(dims, sizing),
     })
 }
 
@@ -103,8 +106,8 @@ fn blocks_per_seq(sizing: &Sizing) -> u64 {
 
 /// The weights a device holds as its executor loads them for `sizing`, where
 /// its shape bounds them: [`PooledDims::weights_bytes`], less
-/// [`PooledDims::drafter_weights_bytes`] when the executor does not draft.
-/// `None` for a model whose pack is all its one device holds
+/// [`PooledDims::drafter_weights_bytes`] when the executor does not draft, or
+/// [`SharedWindowDims::weights_bytes`]. `None` for a model whose pack is all its one device holds
 /// ([`artifact_data_bytes`]).
 pub fn device_weights_bytes(shape: &Shape, sizing: &Sizing) -> Option<u64> {
     match &shape.memory {
@@ -114,6 +117,7 @@ pub fn device_weights_bytes(shape: &Shape, sizing: &Sizing) -> Option<u64> {
             dims.weights_bytes
                 .saturating_sub(dims.drafter_weights_bytes)
         }),
+        MemoryModel::SharedWindows(dims) => Some(dims.weights_bytes(sizing.draft_tokens > 0)),
         MemoryModel::Windowed(_) | MemoryModel::Hybrid(_) | MemoryModel::SparseMoe(_) => None,
     }
 }
@@ -148,6 +152,8 @@ pub fn kv_groups(draft_tokens: u32) -> u64 {
 ///   the state pool.
 /// - **Sparse MoE** (`cuda::derive_qwen4_pools`, [`sparse_moe_device_pools`]):
 ///   the [`sparse_moe_pools_bytes`] of ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 blocks.
+/// - **Shared windows** (`cuda::derive_muse_pools`, [`shared_windows_device_pools`]):
+///   the [`shared_windows_pools_bytes`] of ⌈`MAX_MODEL_LEN` / `B`⌉ + 1 global blocks.
 pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) -> u64 {
     let blocks = blocks_per_seq(sizing) + 1;
     match &shape.memory {
@@ -164,6 +170,7 @@ pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) ->
                 recurrent_state_buffers(sizing, cache).saturating_mul(dims.state_image_bytes()),
             ),
         MemoryModel::SparseMoe(dims) => sparse_moe_pools_bytes(dims, sizing, blocks),
+        MemoryModel::SharedWindows(dims) => shared_windows_pools_bytes(dims, sizing, cache, blocks),
     }
 }
 
@@ -182,6 +189,9 @@ pub fn cuda_kv_min_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig) ->
 ///   ([`hybrid_host_pools`]), whatever `kv_device_bytes`: its least is two KV
 ///   blocks ([`recurrent_kv_block_bytes`], [`sparse_moe_kv_block_bytes`]) and
 ///   their [`hybrid_host_state_buffers`] state images.
+/// - **Shared windows**: the tier is split by conversation too
+///   ([`shared_windows_host_pools`]): its least is one conversation of
+///   [`POSITIONS_PER_WINDOW_SET`] positions.
 pub fn cuda_kv_host_min_bytes(
     shape: &Shape,
     sizing: &Sizing,
@@ -205,6 +215,12 @@ pub fn cuda_kv_host_min_bytes(
         MemoryModel::SparseMoe(dims) => hybrid(
             sparse_moe_kv_block_bytes(dims, sizing),
             dims.state_image_bytes(),
+        ),
+        MemoryModel::SharedWindows(dims) => shared_windows_host_bytes(
+            SharedWindowBlockBytes::of(dims, sizing),
+            dims,
+            sizing,
+            shared_windows_least_host_blocks(sizing),
         ),
     }
 }
@@ -273,6 +289,16 @@ pub fn cpu_kv_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig, kv_bloc
             dims.state_image_bytes(),
             sparse_moe_seat_bytes(dims, sizing),
         )),
+        MemoryModel::SharedWindows(dims) => {
+            let block = SharedWindowBlockBytes::of(dims, sizing);
+            blocks
+                .saturating_mul(block.global)
+                .saturating_add(
+                    shared_window_blocks(dims, sizing, cache, blocks)
+                        .saturating_mul(block.windows()),
+                )
+                .saturating_mul(2)
+        }
     }
 }
 
@@ -296,11 +322,12 @@ pub fn cpu_kv_bytes(shape: &Shape, sizing: &Sizing, cache: &CacheConfig, kv_bloc
 ///   per device, in device order. Each budget holds at least
 ///   [`cuda_kv_min_bytes`] of its device, and fits the GPU's memory beside the
 ///   device's weights and [`cuda_device_reserve_bytes`].
-/// - A device's weights are bounded by its [`PooledDims::weights_bytes`], which
-///   together must cover the pack; or, for a one-device model that states no
-///   bound, by the whole pack, whether the node loads every file of it or not.
-/// - A non-zero host tier holds at least two host blocks of every pool of
-///   every device ([`cuda_kv_host_min_bytes`]).
+/// - A split device's weights are bounded by its [`PooledDims::weights_bytes`],
+///   which together must cover the pack. A model on one device counts what
+///   [`device_weights_bytes`] says, or, where its shape does not say, the whole
+///   pack, whether the node loads every file of it or not.
+/// - A non-zero host tier holds the least host pools of every device
+///   ([`cuda_kv_host_min_bytes`]).
 ///
 /// There is no setting for running a device's experts or Engram tables out
 /// of host memory: a deployment places every tensor on its device.
@@ -388,7 +415,10 @@ pub fn check_fits(
                     device_weights_bytes(shape, sizing).unwrap_or(dims.weights_bytes),
                 )
             }
-            _ if n == 1 => (pack_bytes, pack_bytes),
+            _ if n == 1 => (
+                pack_bytes,
+                device_weights_bytes(shape, sizing).unwrap_or(pack_bytes),
+            ),
             _ => return Err(format!("device {d} states no weights bound")),
         };
         device_weights = device_weights.saturating_add(weights);
@@ -425,8 +455,8 @@ pub fn check_fits(
     }
     if kv_host_bytes > 0 && kv_host_bytes < host_needed {
         return Err(format!(
-            "{} ({kv_host_bytes}) is less than the {host_needed} bytes that give every KV pool \
-             of every device two host blocks; 0 is no host tier",
+            "{} ({kv_host_bytes}) is less than the {host_needed} bytes its host pools need at \
+             their smallest; 0 is no host tier",
             env::KV_HOST_BYTES
         ));
     }

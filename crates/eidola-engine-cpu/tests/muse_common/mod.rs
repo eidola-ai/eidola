@@ -291,10 +291,12 @@ pub fn exec_config(blocks: u32, window_blocks: u32) -> MuseCpuExecutorConfig {
         num_blocks: blocks,
         window_blocks,
         host_blocks: 0,
+        window_host_blocks: 0,
         num_state_slots: 32,
         max_model_len: 1024,
         buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
         draft_tokens: 0,
+        draft_steps: None,
         sampleable_vocab_size: SAMPLEABLE,
         record: true,
     }

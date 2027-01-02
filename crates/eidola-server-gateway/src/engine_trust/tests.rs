@@ -1847,10 +1847,7 @@ fn the_weights_dir_is_the_granted_pinned_pack() {
     ] {
         let mut tree = Tree::fixture();
         tree.edit_config("\"/tinfoil/models/weights\"", &format!("\"{dir}\""));
-        refused(
-            &tree,
-            ": WEIGHTS_DIR must be inside the weights pack's mount",
-        );
+        refused(&tree, "WEIGHTS_DIR must be inside the weights pack's mount");
     }
 
     let mut tree = Tree::fixture();

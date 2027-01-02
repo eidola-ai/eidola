@@ -182,6 +182,7 @@ fn model_spec(c: &DsConfig, shape: &DsShape, cfg: &DsCudaExecutorConfig) -> Resu
             )?,
         ],
         max_draft_tokens: cfg.draft_width,
+        draft_steps: None,
         num_state_slots: cfg.num_state_slots,
         buckets: cfg.buckets.clone(),
         window_chain: Some(WindowChain {

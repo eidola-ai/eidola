@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use eidola_engine::engine::{CacheScope, Engine};
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::spec::ModelSpec;
+use eidola_engine::spec::{DraftSteps, ModelSpec};
 use eidola_engine_cuda::muse::abi::PathSeq;
-use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseDevice};
+use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseCudaExecutorConfig, MuseDevice};
 
 use super::Path;
 use super::pair::{TestRng, VOCAB, bits, config, executor, keyed, params, request, sched};
@@ -123,6 +123,12 @@ impl<D: MuseDevice> Run<D> {
             cfg.num_blocks = 2048;
             cfg.max_model_len = 2048;
         }
+        Self::over(dev, path, cfg, chunk, asks)
+    }
+
+    /// [`Run::new`] over an executor of `cfg`.
+    pub fn over(dev: D, path: Path, cfg: MuseCudaExecutorConfig, chunk: u32, asks: &[Ask]) -> Self {
+        let k = cfg.draft_tokens;
         let texts = asks.iter().map(|a| a.1.clone()).collect();
         let rec = Recorder::new(executor(dev, cfg, path), bits, texts);
         Run {
@@ -270,6 +276,38 @@ pub fn across_paths<D: MuseDevice>(make: &dyn Fn() -> D, paths: &[Path], k: u32,
     }
 }
 
+/// Prompts that arrive while others decode, in chunks longer than any decoding row, after
+/// hits and fresh, past the window and the 1,024 keys a global layer's split cuts at: the
+/// same tokens and logits bits whether the decoding rows attend in the prefill's launch or
+/// in one of their own, and whatever the chunks.
+pub fn apart<D: MuseDevice>(make: &dyn Fn() -> D, path: Path, k: u32) {
+    let mut rng = TestRng(271);
+    let shared = rng.tokens(60, VOCAB);
+    let asks: Vec<Ask> = (0..14)
+        .map(|id| {
+            let n = 1 + rng.below([30, 200][id as usize % 2]);
+            let mut prompt = if id % 3 == 0 { shared.clone() } else { vec![] };
+            prompt.extend(rng.tokens(n, VOCAB));
+            if id == 9 {
+                prompt = rng.tokens(1010, VOCAB);
+            }
+            // One that ends within a step's drafts of its most tokens.
+            (id, prompt, params(id), 14 + id % 5, Some(id % 3))
+        })
+        .collect();
+    let steps = |r: &Run<D>| r.eng.executor().inner.apart_steps();
+    let beside = Run::all(make(), path, k, 64, &asks);
+    assert_eq!(steps(&beside), 0);
+    for chunk in [18, 64, 256] {
+        let r = Run::all(make(), path.apart(), k, chunk, &asks);
+        assert!(steps(&r) >= 8, "{path:?}: {} steps apart", steps(&r));
+        assert!(r.cached.values().any(|&n| n > 0), "no hit");
+        assert_eq!(r.outputs, beside.outputs, "{path:?}: chunks of {chunk}");
+        let n = agree("apart", beside.book(), r.book());
+        assert!(n >= 14 * 14, "{n} prefixes");
+    }
+}
+
 /// A prompt past the 1,024 keys a global layer's split cuts at, in chunks that end on
 /// either side of them, then decoded: the same tokens and logits bits.
 pub fn past_the_split<D: MuseDevice>(make: &dyn Fn() -> D, path: Path, k: u32) {
@@ -344,6 +382,92 @@ pub fn widths<D: MuseDevice>(make: &dyn Fn() -> D, path: Path, widths: &[u32]) {
         let r = Run::all(make(), path, k, 7, &asks);
         assert_eq!(r.outputs, first.outputs, "{path:?}: {k} drafts");
         assert!(agree("another width", first.book(), r.book()) >= 6 * 20);
+    }
+}
+
+/// A load that crosses the draft steps both ways, twice over, in pools too small for it with
+/// a host tier behind them, and then a next turn of its conversations: every reply, and
+/// every logit it is chosen from, is the undrafted one's. At least 20 replies were made at
+/// more than one width, and rungs ran steps of every width.
+pub fn stepped<D: MuseDevice>(make: &dyn Fn() -> D, path: Path) {
+    let _guard = super::memlock_guard();
+    let steps = DraftSteps::parse("7:2-4,3:6-9,0").expect("steps");
+    let mut rng = TestRng(610);
+    let asks: Vec<Ask> = (0..36)
+        .map(|id| {
+            let n = 3 + rng.below(30);
+            (id, rng.tokens(n, VOCAB), params(id), 12 + id % 9, Some(id))
+        })
+        .collect();
+    let plain = Run::all(make(), path, 0, 7, &asks);
+    // Each conversation goes on after its first reply.
+    let next: Vec<Ask> = (asks.iter().take(8))
+        .map(|(id, prompt, p, max, key)| {
+            let more = TestRng(u64::from(900 + id)).tokens(5, VOCAB);
+            let turn = [&prompt[..], &plain.outputs[id], &more].concat();
+            (100 + id, turn, *p, *max, *key)
+        })
+        .collect();
+    let plain_next = Run::all(make(), path, 0, 64, &next);
+
+    let mut cfg = config(50, 50, steps.widest());
+    (cfg.host_blocks, cfg.window_host_blocks) = (160, 120);
+    cfg.draft_steps = Some(steps.clone());
+    let all = [&asks[..], &next[..]].concat();
+    let mut r = Run::over(make(), path, cfg, 7, &all);
+    let (mut waiting, mut of) = (all.iter(), HashMap::<u32, Vec<u32>>::new());
+    let (mut by_width, mut changes, mut last) = (HashMap::<u32, u64>::new(), 0, 7);
+    let mut begun = 0;
+    for turn in 0..10_000 {
+        // The next turns only once every first one has ended.
+        let most = [2, 7, 14, 5, 1][turn / 9 % 5];
+        while begun < all.len()
+            && r.eng.unfinished() < most
+            && (begun != asks.len() || r.eng.unfinished() == 0)
+        {
+            r.ask(waiting.next().expect("one more").clone());
+            begun += 1;
+        }
+        let (rungs, drafted) = (r.rung_steps(), r.eng.stats().drafted);
+        r.step();
+        let width = r.eng.draft_width();
+        // A step that ran short of KV drafted nothing, whatever its width.
+        let drew = match r.eng.stats().drafted > drafted {
+            true => width,
+            false => 0,
+        };
+        changes += u32::from(width != last);
+        last = width;
+        *by_width.entry(drew).or_default() += r.rung_steps() - rungs;
+        for (id, out) in &r.outputs {
+            if !out.is_empty() && !r.cached.contains_key(id) {
+                let seen = of.entry(*id).or_default();
+                if !seen.contains(&width) {
+                    seen.push(width);
+                }
+            }
+        }
+        if begun == all.len() && r.eng.unfinished() == 0 {
+            break;
+        }
+    }
+    r.finish();
+    for (id, want) in plain.outputs.iter().chain(&plain_next.outputs) {
+        assert_eq!(&r.outputs[id], want, "{path:?}: request {id}");
+    }
+    assert!(agree("across steps", plain.book(), r.book()) > 300);
+    agree("after a hit", plain_next.book(), r.book());
+    let crossed = of.values().filter(|w| w.len() > 1).count();
+    assert!(
+        changes >= 4 && crossed >= 20,
+        "{changes} changes, {crossed} replies"
+    );
+    assert!(r.eng.stats().preemptions > 0, "nothing was preempted");
+    assert!(next.iter().any(|a| r.cached[&a.0] > 0), "no next turn hit");
+    if path.decode != eidola_engine_cuda::muse::executor::DecodePath::Eager {
+        for w in [0, 3, 7] {
+            assert!(by_width.get(&w) > Some(&5), "rungs by width: {by_width:?}");
+        }
     }
 }
 

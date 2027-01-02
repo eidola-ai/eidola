@@ -83,7 +83,19 @@ Verified at every width of the fixtures' block (0 to 7) and at 3, 7 and 15 with 
 
 `eidola-engine-cuda`'s `muse` module runs the target and the block drafter on one GPU, over three paged KV groups: one global, one `Sliding { 2048 }`, and the drafter's own. As for the CPU executor, a request's tokens are chosen from the target's logits under its own seed, so drafts change only the number of steps. It has two profiles: *exact* equals the reference forward bit for bit and is for checking; *fast* is for serving, and is held to bounds.
 
-The attention's and the head's weights are kept in BF16, and the MLP's run on the tensor cores in FP4. Steps of one shape replay captured graphs, for no drafts and for whole blocks; any other runs the same launches directly.
+The attention's and the head's weights are kept in BF16, and the MLP's run on the tensor cores in FP4. Uniform decode steps replay captured graphs, for no drafts and for each configured width; any other runs the same launches directly.
+
+**The draft width can follow the load.** Drafting pays most when few sequences run and costs when many do, so a configuration may name steps (`eidola_common::engine_deployment::DraftSteps`), such as `7:6-8,3:48-64,0`: 7 drafts until more than 8 sequences run and again at 6 or fewer, 3 until more than 64 and again at 48 or fewer, none beyond. The width follows the number of running sequences and nothing else of them, since it shows in every running request's timing. On one B200, output tokens a second in seven-turn conversations, by width:
+
+| Conversations at once | 0 | 3 | 7 | 15 |
+|---|---|---|---|---|
+| 1 | 95 | 219 | 249 | 262 |
+| 8 | 669 | 1,167 | 1,279 | 1,260 |
+| 32 | 1,818 | 2,263 | | |
+| 64 | 2,611 | 2,712 | 2,301 | 1,606 |
+| 128 | 2,143 | 2,070 | | |
+
+These are fixed widths; the steps themselves, and loads between 64 and 128, have not been measured. Widths 7 and 15 ran with larger steps and window pools. At 128 the pools were too small for the windows worth keeping, and recomputed prompts hide most of what drafting costs.
 
 Its host tests run the same planner and, for our own kernels, the same bodies without a GPU. The tests that need a card skip themselves without one.
 
@@ -103,6 +115,6 @@ Its host tests run the same planner and, for our own kernels, the same bodies wi
 ## Outstanding work
 
 - The variant, with the chat layer's prompt format.
-- Wider draft caps, for this architecture alone: a deployment drafts at most 8 tokens on the CPU and 3 on CUDA (`Architecture::max_draft_tokens`), and this drafter was trained to draft 15 in one pass.
+- Wider draft caps, for this architecture alone: a deployment drafts at most 8 tokens on the CPU and 3 on CUDA (`Architecture::max_draft_tokens`), and this drafter was trained to draft 15 in one pass. With them, draft steps in its deployment (`DRAFT_STEPS`, `Architecture::draft_follows_load`).
 - A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
 - Serving on a GPU: the node's Muse arm for the CUDA executor, a catalog row and a deployment.

@@ -30,7 +30,7 @@ FROM docker.io/stagex/user-jq:sx2026.09.0@sha256:e99ba7b4780fe0a17320a7813d19eb3
 # and scripts/artifact-manifest.sh fails unless that build's digest is this
 # one. Whichever way it arrives, the assemble stage ships only files that
 # match the committed `kernels.manifest.json`.
-FROM ghcr.io/eidola-ai/eidola-engine-kernels@sha256:523c200b7e144e3bac6f0a5011983fb3584e9f5e803689622d651a5d90337a52 AS kernels
+FROM ghcr.io/eidola-ai/eidola-engine-kernels@sha256:641c3abe9ceea295e8692bf02201e5f0417b5267fb0cacf436b146c42173c465 AS kernels
 
 # ── toolchain ──────────────────────────────────────────────────────────────────
 # rustc and cargo (musl-hosted), the x86_64-linux-gnu cross GCC and binutils

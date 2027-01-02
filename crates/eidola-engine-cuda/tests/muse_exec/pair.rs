@@ -81,12 +81,15 @@ pub fn config(blocks: u32, window_blocks: u32, k: u32) -> MuseCudaExecutorConfig
         num_blocks: blocks,
         window_blocks,
         host_blocks: 0,
+        window_host_blocks: 0,
         num_state_slots: 32,
         max_model_len: 1024,
         buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
         draft_tokens: k,
+        draft_steps: None,
         sampleable_vocab_size: SAMPLEABLE,
         window_split: None,
+        decode_launch: None,
         graphs: super::EAGER.graphs,
     }
 }
@@ -97,10 +100,12 @@ pub fn cpu_config(c: &MuseCudaExecutorConfig) -> MuseCpuExecutorConfig {
         num_blocks: c.num_blocks,
         window_blocks: c.window_blocks,
         host_blocks: c.host_blocks,
+        window_host_blocks: c.window_host_blocks,
         num_state_slots: c.num_state_slots,
         max_model_len: c.max_model_len,
         buckets: c.buckets.clone(),
         draft_tokens: c.draft_tokens,
+        draft_steps: c.draft_steps.clone(),
         sampleable_vocab_size: c.sampleable_vocab_size,
         // The drafts it made, to compare.
         record: c.draft_tokens > 0,
@@ -115,6 +120,7 @@ pub fn executor<D: MuseDevice>(
 ) -> MuseCudaExecutor<D> {
     cfg.graphs = path.graphs;
     cfg.window_split = path.window_split;
+    cfg.decode_launch = path.decode_launch;
     let mut ex =
         MuseCudaExecutor::new(dev, &fixture(), Some(&drafter()), cfg).expect("the executor");
     ex.set_decode_path(path.decode).expect("the decode path");

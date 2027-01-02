@@ -3,8 +3,9 @@
 //! scheduler, prefix cache and executor and no HTTP, tokeniser or chat layer.
 //!
 //!     muse_serve_bench --kernels <dir> --model <dir> --levels <json> --out <jsonl>
-//!         [--drafter <dir> --draft K] [--seats N] [--step-tokens N] [--prefill-chunk N]
-//!         [--max-len N] [--blocks N] [--window-blocks N] [--window-split N]
+//!         [--drafter <dir> (--draft K | --draft-steps S)] [--seats N] [--step-tokens N]
+//!         [--prefill-chunk N] [--max-len N] [--blocks N] [--window-blocks N] [--window-split N]
+//!         [--decode-launch N]
 //!         [--only name,…] [--on gpu|host]
 //!
 //! `--levels` is a list of runs, served in turn by one executor and engine:
@@ -14,6 +15,11 @@
 //!   "temperature": 1.0, "top_p": 0.95, "top_k": 64,
 //!   "items": [{"seed": 1, "first": [ids], "later": [[ids], …]}, …]}]
 //! ```
+//!
+//! `--draft-steps` has the draft width follow the load, by steps such as `7:6-8,3:48-64,0`
+//! (`eidola_common::engine_deployment::DraftSteps`); `default` names the steps a deployment
+//! starts from. A level with `"loads": [n, …]` moves its load: its requests are served in
+//! as many equal parts, at most `n` conversations at once in each.
 //!
 //! An item is a conversation: its first prompt, then for each later turn the prompt so far,
 //! the tokens generated and the turn's own, one turn of an item in flight at a time and at
@@ -42,10 +48,10 @@ use eidola_engine::engine::{
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
-use eidola_engine::spec::Bucket;
+use eidola_engine::spec::{Bucket, DraftSteps};
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::muse::cuda::CudaDevice;
-use eidola_engine_cuda::muse::executor::CudaGraphs;
+use eidola_engine_cuda::muse::executor::{CudaGraphs, DECODE_LAUNCH};
 use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseCudaExecutorConfig, MuseDevice};
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_model::WeightSet;
@@ -63,13 +69,14 @@ fn text(e: impl std::fmt::Display) -> String {
 
 struct Options(BTreeMap<String, String>);
 
-const KNOWN: [&str; 15] = [
+const KNOWN: [&str; 17] = [
     "kernels",
     "model",
     "levels",
     "out",
     "drafter",
     "draft",
+    "draft-steps",
     "seats",
     "step-tokens",
     "prefill-chunk",
@@ -77,6 +84,7 @@ const KNOWN: [&str; 15] = [
     "blocks",
     "window-blocks",
     "window-split",
+    "decode-launch",
     "only",
     "on",
 ];
@@ -113,6 +121,9 @@ struct Level {
     name: String,
     workload: String,
     concurrency: usize,
+    /// The most conversations at once in each equal part of the requests; the
+    /// concurrency throughout where the level names none.
+    loads: Vec<usize>,
     output: u32,
     passes: usize,
     temperature: f32,
@@ -147,10 +158,20 @@ fn level(v: &Value) -> Res<Level> {
             })
         })
         .collect::<Res<Vec<_>>>()?;
+    let concurrency = count("concurrency")?;
+    let loads = match v["loads"].as_array() {
+        None => vec![concurrency],
+        Some(l) => (l.iter())
+            .map(|n| n.as_u64().and_then(|n| usize::try_from(n).ok()))
+            .collect::<Option<Vec<_>>>()
+            .filter(|l| !l.is_empty() && l.iter().all(|n| (1..=concurrency).contains(n)))
+            .ok_or(format!("{name}: loads of 1 to its concurrency"))?,
+    };
     let l = Level {
         name: name.to_owned(),
         workload: v["workload"].as_str().unwrap_or(name).to_owned(),
-        concurrency: count("concurrency")?,
+        concurrency,
+        loads,
         output: u32::try_from(whole(v, "output")?).map_err(text)?,
         passes: count("passes")?,
         temperature: real("temperature")?,
@@ -165,6 +186,11 @@ fn level(v: &Value) -> Res<Level> {
 }
 
 impl Level {
+    /// Conversations at once after `done` requests of `all`.
+    fn load(&self, done: usize, all: usize) -> usize {
+        self.loads[(done * self.loads.len() / all.max(1)).min(self.loads.len() - 1)]
+    }
+
     /// The most positions one of its sequences reaches.
     fn longest(&self) -> usize {
         let out = self.output as usize;
@@ -224,11 +250,15 @@ fn run<D: MuseDevice>(
         .map(|i| turn(i, 0, of(i).first.clone()))
         .collect();
     let (core0, path0) = (eng.stats(), eng.executor().decode_stats());
+    let apart0 = eng.executor().apart_steps();
     let (mut live, mut done) = (HashMap::<u64, Turn>::new(), Vec::<Turn>::new());
     let (mut steps, mut gaps) = (Vec::new(), Vec::new());
+    let turns: usize = l.items.iter().map(|i| 1 + i.later.len()).sum();
+    let mut widths = BTreeMap::<u32, (u64, f64, usize)>::new();
+    let (mut width, mut switches) = (None, 0u64);
     let (began, t0) = (unix(), Instant::now());
     while !queue.is_empty() || !live.is_empty() {
-        while live.len() < l.concurrency
+        while live.len() < l.load(done.len(), turns * l.passes)
             && let Some(mut t) = queue.pop_front()
         {
             let seed = of(t.item).seed + t.turn as u64;
@@ -255,7 +285,14 @@ fn run<D: MuseDevice>(
         let t = Instant::now();
         let events = eng.step(*now).map_err(|e| e.0.to_string())?;
         *now += 1;
-        steps.push(t.elapsed().as_secs_f64());
+        let took = t.elapsed().as_secs_f64();
+        steps.push(took);
+        let now_at = eng.draft_width();
+        switches += u64::from(width.replace(now_at).is_some_and(|w| w != now_at));
+        let at_width = widths.entry(now_at).or_default();
+        at_width.0 += 1;
+        at_width.1 += took;
+        at_width.2 += events.iter().map(|e| e.tokens.len()).sum::<usize>();
         let at = t0.elapsed().as_secs_f64();
         for e in events {
             let t = live.get_mut(&e.id).ok_or("an unknown request")?;
@@ -281,7 +318,6 @@ fn run<D: MuseDevice>(
     }
     let wall = t0.elapsed().as_secs_f64();
     done.sort_by_key(|t| (t.item, t.turn));
-    let turns: usize = l.items.iter().map(|i| 1 + i.later.len()).sum();
     let complete = done.len() == turns * l.passes
         && (done.iter())
             .all(|t| t.finish == Some(FinishReason::Length) && t.tokens.len() == l.output as usize);
@@ -326,11 +362,18 @@ fn run<D: MuseDevice>(
             / (core.forward_steps - core0.forward_steps).max(1) as f64,
         "eager": path.eager - path0.eager, "direct": path.direct - path0.direct,
         "replay": path.replay - path0.replay,
+        "apart": eng.executor().apart_steps() - apart0,
         "preemptions": core.preemptions - core0.preemptions,
         "prefill_tokens": core.prefill_tokens - core0.prefill_tokens,
         "prefix_hit_tokens": core.prefix_hit_tokens - core0.prefix_hit_tokens,
         "prefix_miss_tokens": core.prefix_miss_tokens - core0.prefix_miss_tokens,
         "drafted": drafted, "accepted": accepted,
+        "loads": l.loads, "width_switches": switches,
+        "by_width": (widths.iter())
+            .map(|(w, (steps, seconds, tokens))| (w.to_string(), json!({
+                "steps": steps, "seconds": seconds, "tokens": tokens,
+            })))
+            .collect::<serde_json::Map<_, _>>(),
         "tokens_a_row_step": generated as f64 / own.max(1) as f64,
         "drafted_by_depth": by(&core.drafted_by_depth, &core0.drafted_by_depth),
         "accepted_by_depth": by(&core.accepted_by_depth, &core0.accepted_by_depth),
@@ -353,7 +396,18 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
     let seats = levels.iter().map(|l| l.concurrency).max().unwrap_or(1);
     let seats = o.number("seats", u32::try_from(seats).map_err(text)?)?;
     let step_tokens = o.number("step-tokens", 2048)?;
-    let draft = o.number("draft", 0)?;
+    let draft_steps = match o.0.get("draft-steps").map(String::as_str) {
+        None => None,
+        Some("default") => Some(DraftSteps::default()),
+        Some(s) => Some(DraftSteps::parse(s).map_err(|e| format!("--draft-steps {s}: {e}"))?),
+    };
+    let draft = match &draft_steps {
+        None => o.number("draft", 0)?,
+        Some(_) if o.0.contains_key("draft") => {
+            return Err("--draft beside --draft-steps, which name the widths".into());
+        }
+        Some(steps) => steps.widest(),
+    };
     let max_len = u32::try_from(longest.next_multiple_of(1024)).map_err(text)?;
     let max_len = o.number("max-len", max_len)?;
     let t = Instant::now();
@@ -377,25 +431,33 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
         0 => None,
         keys => Some(keys),
     };
+    let decode_launch = match o.number("decode-launch", DECODE_LAUNCH)? {
+        0 => None,
+        rows => Some(rows),
+    };
     let blocks = o.number("blocks", seats * max_len.div_ceil(BLOCK) + 64)?;
     let cfg = MuseCudaExecutorConfig {
         block_size: BLOCK,
         num_blocks: blocks,
         window_blocks: o.number("window-blocks", blocks)?,
         host_blocks: 0,
+        window_host_blocks: 0,
         num_state_slots: seats,
         max_model_len: max_len,
         buckets,
         draft_tokens: draft,
+        draft_steps: draft_steps.clone(),
         sampleable_vocab_size: u32::try_from(model.config().vocab_size).map_err(text)?,
         window_split,
+        decode_launch,
         graphs: CudaGraphs::On,
     };
     let settings = json!({
-        "draft": draft, "seats": seats, "step_tokens": step_tokens,
+        "draft": draft, "draft_steps": draft_steps.map(|s| s.to_string()),
+        "seats": seats, "step_tokens": step_tokens,
         "prefill_chunk": o.number("prefill-chunk", 512)?, "max_len": max_len,
         "blocks": cfg.num_blocks, "window_blocks": cfg.window_blocks,
-        "window_split": window_split,
+        "window_split": window_split, "decode_launch": decode_launch,
     });
     let ex = MuseCudaExecutor::new(dev, &model, drafter.as_ref(), cfg).map_err(text)?;
     eprintln!("the executor is up in {:.0} s", t.elapsed().as_secs_f64());

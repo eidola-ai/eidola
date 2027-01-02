@@ -152,6 +152,37 @@ impl Architecture {
             Executor::Cuda => self.mtp_layers(),
         }
     }
+
+    /// Whether a deployment of this architecture may have its draft width
+    /// follow the load (`engine_deployment::env::DRAFT_STEPS`): only where its
+    /// executor runs every width of the steps and is tested across them.
+    pub const fn draft_follows_load(self) -> bool {
+        match self {
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => false,
+        }
+    }
+
+    /// Whether this architecture's drafter is a model of its own, whose weights a
+    /// deployment that drafts mounts as a second pack and names beside the model's
+    /// (`engine_deployment::env::DRAFTER_DIR`), rather than layers of the model's
+    /// checkpoint.
+    pub const fn drafter_is_a_pack(self) -> bool {
+        match self {
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Architecture {
@@ -198,6 +229,145 @@ pub enum MemoryModel {
     Hybrid(HybridDims),
     /// Sparse-attention KV beside a pool of DeltaNet states (Qwen4).
     SparseMoe(SparseMoeDims),
+    /// A global KV pool beside pools of wide windows, which hold what running sequences
+    /// need and share the rest among cached conversations (Muse Glimmer 1.5).
+    SharedWindows(SharedWindowDims),
+}
+
+/// The dimensions of a dense model of global and sliding attention layers whose drafter
+/// drafts a block at a time from the target's streams (Muse Glimmer 1.5 with its
+/// DFlash2 drafter), as the CUDA executor (`eidola-engine-cuda`'s `MuseCudaExecutor`)
+/// lays its memory out from them. `eidola-server-engine`'s `cuda::tests` hold the byte
+/// counts to that executor's allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedWindowDims {
+    pub hidden: u64,
+    pub intermediate: u64,
+    /// Rows of the embedding and the head.
+    pub vocab: u64,
+    pub global_layers: u64,
+    pub sliding_layers: u64,
+    /// Positions a windowed query sees, its own included; the drafter's layers the same.
+    pub window: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    pub drafter: BlockDrafterDims,
+}
+
+/// The dimensions of a drafter that drafts a block at a time, of its target's hidden
+/// size, vocabulary, head width and window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockDrafterDims {
+    pub intermediate: u64,
+    pub layers: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    /// The target layers whose streams its context is made from.
+    pub target_layers: u64,
+    /// Rows its convolutions read, and the channels that share a coefficient.
+    pub conv_taps: u64,
+    pub conv_group: u64,
+    /// The width of its candidates' path scores, and the candidates a row.
+    pub rank: u64,
+    pub top: u64,
+    /// Rows of a block, the anchor's among them.
+    pub block: u64,
+}
+
+impl BlockDrafterDims {
+    /// No drafter: for a model that runs without one.
+    pub const NONE: BlockDrafterDims = BlockDrafterDims {
+        intermediate: 0,
+        layers: 0,
+        q_heads: 0,
+        kv_heads: 0,
+        target_layers: 0,
+        conv_taps: 0,
+        conv_group: 1,
+        rank: 0,
+        top: 0,
+        block: 0,
+    };
+}
+
+impl SharedWindowDims {
+    /// KV bytes of one position of `layers` layers of `heads` KV heads, BF16.
+    const fn kv_bytes(&self, layers: u64, heads: u64) -> u64 {
+        layers * 2 * heads * self.head_dim * 2
+    }
+
+    /// The global layers' KV bytes per position.
+    pub const fn global_kv_bytes_per_position(&self) -> u64 {
+        self.kv_bytes(self.global_layers, self.kv_heads)
+    }
+
+    /// The sliding layers' KV bytes per position.
+    pub const fn sliding_kv_bytes_per_position(&self) -> u64 {
+        self.kv_bytes(self.sliding_layers, self.kv_heads)
+    }
+
+    /// The drafter's KV bytes per position.
+    pub const fn drafter_kv_bytes_per_position(&self) -> u64 {
+        self.kv_bytes(self.drafter.layers, self.drafter.kv_heads)
+    }
+
+    /// Rotation table bytes per position: BF16 cosines and sines of half a head.
+    pub const fn rope_bytes_per_position(&self) -> u64 {
+        2 * (self.head_dim / 2) * 2
+    }
+
+    /// Coefficients a row of the drafter's convolutions takes.
+    pub const fn drafter_coefficients(&self) -> u64 {
+        2 * self.drafter.conv_taps * (self.hidden / self.drafter.conv_group)
+    }
+
+    /// Device bytes of the weights, and of the drafter's when `drafting`. They are more
+    /// than the packs hold: the attention of both models and all of the drafter's
+    /// projections are stored in NVFP4 and widened to BF16 on the device.
+    pub const fn weights_bytes(&self, drafting: bool) -> u64 {
+        let (h, v) = (self.hidden, self.vocab);
+        let (qw, kw) = (self.q_heads * self.head_dim, self.kv_heads * self.head_dim);
+        let layer = 4 * h * 4
+            + (2 * qw + 2 * kw) * h * 2
+            + qw * h * 2
+            + nvfp4_bytes(2 * self.intermediate, h)
+            + nvfp4_bytes(h, self.intermediate);
+        // The embedding with its two placeholders' rows, the head, the last norm and a
+        // norm of ones.
+        let target = (self.global_layers + self.sliding_layers) * layer
+            + (v + 2) * h * 2
+            + v * h * 2
+            + 2 * h * 4;
+        if !drafting {
+            return target;
+        }
+        let d = &self.drafter;
+        let (qw, kw) = (d.q_heads * self.head_dim, d.kv_heads * self.head_dim);
+        let conv = 2 * d.conv_taps * h * 4 + self.drafter_coefficients() * h * 2;
+        let layer = 2 * h * 4
+            + 2 * self.head_dim * 4
+            + (2 * qw + 2 * kw) * h * 2
+            + 3 * d.intermediate * h * 2
+            + 2 * conv;
+        target
+            + d.layers * layer
+            + d.target_layers * h * h * 2
+            + 2 * h * 4
+            + d.rank * h * 2
+            + 2 * v * d.rank * 2
+    }
+}
+
+/// Device bytes of an NVFP4 matrix: half a byte a value, and a byte of scale for each 16,
+/// in chunks of 512 that hold 128 rows by 64 columns.
+pub(crate) const fn nvfp4_bytes(rows: u64, cols: u64) -> u64 {
+    rows * cols / 2 + nvfp4_scale_bytes(rows, cols)
+}
+
+/// The scales' part of [`nvfp4_bytes`].
+pub(crate) const fn nvfp4_scale_bytes(rows: u64, cols: u64) -> u64 {
+    rows.div_ceil(128) * cols.div_ceil(64) * 512
 }
 
 /// The sizes of a model with global and sliding attention layers.
@@ -794,6 +964,32 @@ pub const QWEN4_MOE_35B_A3B: Shape = Shape {
     mtp_layers: 3,
     output_bytes_per_token: 992,
     memory: MemoryModel::SparseMoe(QWEN4_35B_A3B_DIMS),
+};
+
+/// Muse Glimmer 1.5 30B's dimensions, and its DFlash2 drafter's (the released
+/// `config.json`s): 52 layers, every fourth global, and 5 drafter layers.
+pub const MUSE_GLIMMER_DIMS: SharedWindowDims = SharedWindowDims {
+    hidden: 6656,
+    intermediate: 19_968,
+    vocab: 202_048,
+    global_layers: 13,
+    sliding_layers: 39,
+    window: 2048,
+    q_heads: 32,
+    kv_heads: 2,
+    head_dim: 128,
+    drafter: BlockDrafterDims {
+        intermediate: 19_968,
+        layers: 5,
+        q_heads: 32,
+        kv_heads: 8,
+        target_layers: 5,
+        conv_taps: 2,
+        conv_group: 16,
+        rank: 256,
+        top: 16,
+        block: 16,
+    },
 };
 
 /// One window-KV cell of DeepSeek-V4.1: 512 FP8 codes and an E8M0 scale per
