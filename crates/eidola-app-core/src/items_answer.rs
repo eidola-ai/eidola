@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::turn_items::{set_incomplete, set_tokens};
+use crate::turn_items::{
+    canonical_call, message_text, reasoning_text, said, set_incomplete, set_tokens,
+};
 use crate::whole_answer::AnswerHold;
 use crate::{LeadingHeaderFilter, strip_leading_header, tools};
 
@@ -55,6 +57,87 @@ pub(crate) struct ItemsAnswer {
     pub(crate) ending: Ending,
 }
 
+/// The live text of an answer, as its caller holds it.
+#[derive(Debug, Default)]
+pub(crate) struct Live {
+    content: String,
+    reasoning: String,
+}
+
+impl Live {
+    pub(crate) fn show(&mut self, shown: &Shown) {
+        match shown {
+            Shown::Content(text) => self.content.push_str(text),
+            Shown::Reasoning(text) => self.reasoning.push_str(text),
+        }
+    }
+
+    /// What makes the caller's text that of `dropped`: what is taken back
+    /// from its end, in bytes of content and of reasoning, and what was held
+    /// back from it.
+    pub(crate) fn correct(&self, dropped: &Dropped) -> ((usize, usize), [Option<Shown>; 2]) {
+        let differ = |live: &str, kept: &str| {
+            let mut same = live
+                .bytes()
+                .zip(kept.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while !live.is_char_boundary(same) || !kept.is_char_boundary(same) {
+                same -= 1;
+            }
+            (live.len() - same, kept[same..].to_string())
+        };
+        let (content, more_content) = differ(&self.content, &dropped.content);
+        let (reasoning, more_reasoning) = differ(&self.reasoning, &dropped.reasoning);
+        (
+            (content, reasoning),
+            [
+                Some(more_reasoning)
+                    .filter(|text| !text.is_empty())
+                    .map(Shown::Reasoning),
+                Some(more_content)
+                    .filter(|text| !text.is_empty())
+                    .map(Shown::Content),
+            ],
+        )
+    }
+}
+
+/// What is kept of an answer whose stream was lost before it said how it
+/// ended.
+#[derive(Debug)]
+pub(crate) struct Dropped {
+    /// The whole answer, what the request continued included, as far as it can
+    /// be relied on: nothing from after it said that it can no longer be
+    /// continued, no call after its last text, and no last item without text.
+    pub(crate) items: Vec<Item>,
+    /// The content and the reasoning of `items` that this request gave.
+    pub(crate) content: String,
+    pub(crate) reasoning: String,
+    /// Whether `items` can be sent back to go on from: a header line taken out
+    /// of them makes them another text than was generated.
+    pub(crate) exact: bool,
+    /// The prompt's length, as the answer said it.
+    pub(crate) input_tokens: u32,
+    /// Whether the prompt had been computed: an item had started.
+    pub(crate) started: bool,
+}
+
+impl Dropped {
+    /// The bytes of text this request added to the answer.
+    pub(crate) fn gained(&self) -> usize {
+        self.content.len() + self.reasoning.len()
+    }
+}
+
+/// Where in `items` an answer stood: how many there were, and how much text
+/// the last of them had.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    items: usize,
+    text: usize,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Stage {
     Opening,
@@ -77,8 +160,12 @@ pub(crate) struct Reader {
     stage: Stage,
     /// The last item that started is an unfinished one, which is not in `items`.
     unfinished: bool,
-    /// The answer said that it can no longer be continued.
-    not_continuable: bool,
+    /// Where the answer said that it can no longer be continued.
+    not_continuable: Option<Mark>,
+    /// What the request continued, its items and the texts of them.
+    begun: (usize, usize, usize),
+    /// The prompt's length.
+    input_tokens: u32,
     header: LeadingHeaderFilter,
     hold: AnswerHold,
     ending: Option<Ending>,
@@ -128,11 +215,17 @@ impl Reader {
             asked: asked.to_string(),
             base: items.len().saturating_sub(1),
             resumes: !items.is_empty(),
+            begun: (
+                items.len(),
+                message_text(&items).len(),
+                reasoning_text(&items).len(),
+            ),
+            input_tokens: 0,
             items,
             next: 0,
             stage: Stage::Opening,
             unfinished: false,
-            not_continuable: false,
+            not_continuable: None,
             header: if spoke {
                 LeadingHeaderFilter::passing()
             } else {
@@ -197,13 +290,18 @@ impl Reader {
     pub(crate) fn take(&mut self, event: Event) -> Result<Option<Shown>, AppError> {
         let order = || unusable("its events are out of order");
         match event {
-            Event::Created { model, .. } => {
+            Event::Created {
+                model,
+                input_tokens,
+                ..
+            } => {
                 if self.stage != Stage::Opening {
                     return Err(order());
                 }
                 if !answers_for(&self.asked, &model) {
                     return Err(unusable("it came from another model than was asked"));
                 }
+                self.input_tokens = input_tokens;
                 self.stage = Stage::Between;
                 Ok(None)
             }
@@ -269,9 +367,11 @@ impl Reader {
                 Ok((!held.is_empty()).then_some(Shown::Content(held)))
             }
             Event::NotContinuable => {
-                if !matches!(self.stage, Stage::Between | Stage::Within)
-                    || std::mem::replace(&mut self.not_continuable, true)
-                {
+                let mark = Mark {
+                    items: self.items.len(),
+                    text: self.items.last().and_then(said).map_or(0, str::len),
+                };
+                if !self.is_under_way() || self.not_continuable.replace(mark).is_some() {
                     return Err(order());
                 }
                 Ok(None)
@@ -325,7 +425,7 @@ impl Reader {
                 let last = self.items.last();
                 let resumable = truncated
                     && continuable == Some(true)
-                    && !self.not_continuable
+                    && self.not_continuable.is_none()
                     && !self.unfinished
                     && matches!(last, Some(Item::Message { .. } | Item::Reasoning { .. }));
                 set_incomplete(&mut self.items, resumable);
@@ -340,6 +440,71 @@ impl Reader {
                 Ok(None)
             }
             Event::Refund { .. } => Ok(None),
+        }
+    }
+
+    fn is_under_way(&self) -> bool {
+        matches!(self.stage, Stage::Between | Stage::Within)
+    }
+
+    /// Whether a stream lost now leaves an answer to go on from, or to ask for
+    /// again: it was begun, is not over, and was read without fault.
+    pub(crate) fn can_drop(&self) -> bool {
+        self.is_under_way() && self.failure.is_none() && !self.past_ceiling()
+    }
+
+    /// What is kept of the answer, its stream having been lost
+    /// ([`Self::can_drop`]).
+    pub(crate) fn dropped(mut self) -> Dropped {
+        let (begun, begun_content, begun_reasoning) = self.begun;
+        let items = &mut self.items;
+        if let Some(mark) = self.not_continuable {
+            items.truncate(mark.items);
+            if let Some(
+                Item::Message {
+                    content: Content::Text(text),
+                    ..
+                }
+                | Item::Reasoning { content: text, .. },
+            ) = items.last_mut()
+            {
+                text.truncate(mark.text);
+            }
+        }
+        // The first message's first line is judged where this request began
+        // that message, and one cut off before it can be is no text yet.
+        let judged = !items[..begun]
+            .iter()
+            .any(|i| matches!(i, Item::Message { .. }));
+        let first = items.iter().position(|i| matches!(i, Item::Message { .. }));
+        if let Some(at) = first.filter(|_| judged)
+            && at + 1 == items.len()
+            && said(&items[at]).is_some_and(crate::undecided_first_line)
+        {
+            items.truncate(at);
+        }
+        let stripped = judged && strip_header(items, begun);
+        while items.len() > begun && items.last().and_then(said).is_none_or(str::is_empty) {
+            items.pop();
+        }
+        // A header with nothing under it is gone with its message.
+        let exact = !stripped || !items.iter().any(|i| matches!(i, Item::Message { .. }));
+        let content = message_text(items).split_off(begun_content);
+        let reasoning = reasoning_text(items).split_off(begun_reasoning);
+        // The lengths sent with the last item the request continued are of
+        // less than it holds now, whatever came after it.
+        if content.len() + reasoning.len() > 0
+            && let Some(last) = begun.checked_sub(1).and_then(|at| items.get_mut(at))
+        {
+            set_tokens(last, None);
+        }
+        Dropped {
+            items: self.items.into_iter().map(canonical_call).collect(),
+            content,
+            reasoning,
+            exact,
+            input_tokens: self.input_tokens,
+            started: self.next > 0,
         }
     }
 
@@ -763,6 +928,72 @@ mod tests {
         }
         let first = [&[notice()], &whole[..]].concat();
         assert!(read(&[], &first).unwrap_err().contains("out of order"));
+    }
+
+    /// Wherever its stream is lost, an answer keeps its text up to there or up
+    /// to where it said that it can no longer be continued, whichever is first,
+    /// and nothing that no text came after; and what it went on from is kept
+    /// whole, its lengths with it while it has not grown.
+    #[test]
+    fn a_lost_answer_keeps_the_text_that_can_be_relied_on() {
+        let mut begun = turn_items::message(Role::Assistant, "The moon ");
+        set_tokens(
+            &mut begun,
+            eidola_common::items::TokenLengths::parse("BH".into()),
+        );
+        let begun = [incomplete(begun)];
+        let call = json!({"type": "function_call", "call_id": "c", "name": "n"});
+        let events = [
+            (created("m"), ""),
+            (started(0, message()), ""),
+            (delta(0, "pulls "), "pulls "),
+            (delta(0, "the sea."), "pulls the sea."),
+            (closed(0), "pulls the sea."),
+            (started(1, call), "pulls the sea."),
+            (delta(1, "{}"), "pulls the sea."),
+            (closed(1), "pulls the sea."),
+            (started(2, message()), "pulls the sea."),
+            (delta(2, "So."), "pulls the sea.So."),
+        ];
+        let notice = json!({"type": "response.not_continuable"});
+        for lost in 1..=events.len() {
+            // `0` for an answer that never said so.
+            for noticed in 0..=lost {
+                let mut reader = Reader::new(&begun, "m", 100_000);
+                let mut live = Live::default();
+                for (i, (event, _)) in events[..lost].iter().enumerate() {
+                    if let Some(shown) = reader.read(event) {
+                        live.show(&shown);
+                    }
+                    if i + 1 == noticed {
+                        assert_eq!(reader.read(&notice), None);
+                    }
+                }
+                let at = format!("lost after {lost}, noticed after {noticed}");
+                assert!(reader.can_drop(), "{at}");
+                let kept = reader.dropped();
+                let expected = events[if noticed == 0 { lost } else { noticed } - 1].1;
+                assert_eq!(kept.content, expected, "{at}");
+                assert_eq!((kept.exact, kept.input_tokens), (true, 9), "{at}");
+                assert_eq!(kept.started, lost > 1, "{at}");
+                assert_eq!(said(&kept.items[0]).find("The moon "), Some(0), "{at}");
+                assert!(said(kept.items.last().unwrap()).len() > 2, "{at}");
+                let grown = !expected.is_empty();
+                assert_eq!(kept.items[0].tokens().is_none(), grown, "{at}");
+                let ((content, reasoning), held_back) = live.correct(&kept);
+                let mut shown = live.content.clone();
+                shown.truncate(shown.len() - content);
+                assert_eq!((shown.as_str(), reasoning), (expected, 0), "{at}");
+                assert_eq!(held_back, [None, None], "{at}");
+            }
+        }
+        // One that said nothing at all, or ended, was not lost under way.
+        assert!(!Reader::new(&[], "m", 100).can_drop());
+        let mut whole = Reader::new(&[], "m", 100);
+        for event in [created("m"), done(json!({}))] {
+            whole.read(&event);
+        }
+        assert!(!whole.can_drop());
     }
 
     #[test]

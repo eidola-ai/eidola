@@ -39,7 +39,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - `chat_stream` posts first; `RegenerationGuard` enforces one regen/continue per item before spend.
 - Completions refuse redirects; enforce `peer_read` ceilings while reading; fail `over_ceiling`.
 - Pin `wire_model` to `tag@sha256:<hex>` (continuations pin `model_sha256`); never substitute stale models.
-- Eidola turns auto-continue to the declared output ceiling as one generation.
+- Eidola turns auto-continue to the declared output ceiling as one generation. A lost gateway stream goes on the same way: settled first, `Funding::HeldOnly`, at most `MAX_RESUMES` a turn (`TurnPrep::take_resume` alone counts).
 - Prefix-cache keys: 32 CSPRNG bytes/lineage, claimed via `BEGIN IMMEDIATE` in deferred body.
 - Rotate keys on TTL/max-age/clock anomalies; overwrite before delete (no `secure_delete`).
 - Declare `cached_prefix` only from verified anchors; `409` resends once undeclared (`Funding::HeldOnly`).
@@ -87,7 +87,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 ## Testing
 
 - Gate test seams (setters + storage) behind `#[cfg(feature = "test-support")]` + `#[doc(hidden)]`; never in `[dependencies]`.
-- `just dev-test` runs the ignored real CPU stack test in `chat_harness/local_stack.rs` after `just dev`, or `just services` + `just dev-gateway`. Use its temporary profile and test-only TLS root; never mutate the normal profile or OS trust. It covers issuance, charging, settlement, a tool round, a follow-up turn and Wallet/Record/Space invalidations.
+- `just dev-test` runs the ignored real CPU stack test in `chat_harness/local_stack.rs` after `just dev`, or `just services` + `just dev-gateway`. Use its temporary profile and test-only TLS root; never mutate the normal profile or OS trust. It covers issuance, charging, settlement, a tool round, a follow-up turn and Wallet/Record/Space invalidations. Two more ignored tests, `local_cpu_stack_goes_on_with_lost_streams` and `local_cpu_stack_settles_lost_stream_ends`, lose streams on the same stack; run them by name, one at a time.
 
 ```bash
 cargo test -p eidola-app-core --test chat_path

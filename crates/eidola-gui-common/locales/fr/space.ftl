@@ -4,11 +4,11 @@ space-error-archived = Cette conversation est archivée : elle ne peut plus rec
 space-error-not-joined = Vos agents ont ouvert cette conversation entre eux. Vous pouvez la lire en entier ; pour modifier ou redemander quelque chose ici, participez d’abord en publiant un message.
 
 space-footnote-delegation-concluded = est arrivée à son terme
-space-footnote-delegation-concluded-truncated = est arrivée à son terme, sur une réponse coupée à sa limite de longueur
+space-footnote-delegation-concluded-truncated = est arrivée à son terme, sur une réponse coupée
 space-footnote-delegation-paused = a atteint sa limite de réponses ({ $depth } sur { $limit })
-space-footnote-delegation-paused-truncated = a atteint sa limite de réponses ({ $depth } sur { $limit }), sur une réponse coupée à sa limite de longueur
+space-footnote-delegation-paused-truncated = a atteint sa limite de réponses ({ $depth } sur { $limit }), sur une réponse coupée
 space-footnote-delegation-budget = a épuisé ses { $limit } tours
-space-footnote-delegation-budget-truncated = a épuisé ses { $limit } tours, sur une réponse coupée à sa limite de longueur
+space-footnote-delegation-budget-truncated = a épuisé ses { $limit } tours, sur une réponse coupée
 space-footnote-delegation-failed = s’est arrêtée : { $reason ->
         [upstream] le modèle était injoignable
         [funding] le tour n’a pas pu être payé
@@ -24,7 +24,7 @@ space-error-local-model-missing = Le fichier de { $model } n’est plus là ({ $
 space-error-local-model-changed = Le fichier de { $model } a changé depuis son ajout : rien n’a été envoyé. Si vous vouliez le changer, acceptez le nouveau fichier dans Réglages ▸ Backends ▸ Local ; sinon, remettez l’ancien.
 space-error-hold-exceeds-denomination = Cette réponse pourrait coûter plus qu’une seule requête n’est autorisée à retenir : la requête n’a donc pas été envoyée et rien n’a été facturé pour elle. Ajouter du crédit n’y changera peut-être rien — essayez une conversation plus courte ou un autre modèle.
 space-regenerating-elsewhere = Cette réponse est déjà en cours de régénération.
-space-answer-cut-off = Cette réponse s’est arrêtée à sa limite de longueur.
+space-answer-cut-off = Cette réponse a été coupée.
 space-continue-answer = Continuer
 space-continue-answer-label = Poursuivre cette réponse là où elle s’est arrêtée
 space-continuing = Poursuite de la réponse…

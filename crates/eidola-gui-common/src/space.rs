@@ -61,6 +61,20 @@ pub struct StreamingResponse {
     /// In-stream error: the stream produced something the user should see,
     /// but the request as a whole has not necessarily failed.
     pub error: Option<String>,
+    /// The answer's connection was lost and the turn is going on with it
+    /// ([`ChatStreamEvent::Reconnecting`]). It ends with the turn, whatever
+    /// the turn ends in, since this is the turn's.
+    pub reconnecting: bool,
+}
+
+impl StreamingResponse {
+    /// Take in the turn's next event.
+    fn take(&mut self, event: &ChatStreamEvent) {
+        if let ChatStreamEvent::Reconnecting(reconnecting) = event {
+            self.reconnecting = *reconnecting;
+        }
+        event.apply(&mut self.content, &mut self.reasoning);
+    }
 }
 
 /// One in-flight **turn** — a streaming response from one participant to one
@@ -472,11 +486,12 @@ pub enum SpaceEvent {
     TurnEnded {
         seq: u64,
         response_action_id: Option<String>,
-        /// The upstream stopped this turn at its **length allowance** rather
-        /// than because the model was finished — with answer text or before
-        /// any. The live half of the cut-off mark: the post's own row carries
-        /// the durable half (`PostData::truncated`), and this marks the
-        /// generation in the frames before the reload that brings the row in.
+        /// This turn's answer was **cut off**, at its length allowance or by a
+        /// lost connection, rather than ending because the model was finished —
+        /// with answer text or before any. The live half of the cut-off mark:
+        /// the post's own row carries the durable half (`PostData::truncated`),
+        /// and this marks the generation in the frames before the reload that
+        /// brings the row in.
         truncated: bool,
     },
     /// A mutation or turn failed with a typed error. The view routes
@@ -2370,12 +2385,12 @@ impl Space {
         true
     }
 
-    /// Continue an answer that stopped at its length limit — a new generation
-    /// of `action_id`'s post via `AppCore::continue_stream` (spends credits),
-    /// written by the participant and model that wrote it and picking up where
-    /// it stopped. It is a regeneration in everything but its context, so it
-    /// takes the regeneration's place exactly: a keyed revising turn drawn in
-    /// place on the post, the same runner, the same claim collision, the same
+    /// Continue an answer that was cut off — a new generation of `action_id`'s
+    /// post via `AppCore::continue_stream` (spends credits), written by the
+    /// participant and model that wrote it and picking up where it stopped. It
+    /// is a regeneration in everything but its context, so it takes the
+    /// regeneration's place exactly: a keyed revising turn drawn in place on
+    /// the post, the same runner, the same claim collision, the same
     /// completion. The stream opens with the text being continued, so the
     /// buffers the render draws are the whole generation as it grows.
     ///
@@ -2432,10 +2447,7 @@ impl Space {
             while let Some(event) = stream.events.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(s) = this.streams.iter_mut().find(|s| s.seq == seq) {
-                        match event {
-                            ChatStreamEvent::ReasoningDelta(d) => s.response.reasoning.push_str(&d),
-                            ChatStreamEvent::ContentDelta(d) => s.response.content.push_str(&d),
-                        }
+                        s.response.take(&event);
                         cx.emit(SpaceEvent::StreamDelta);
                         cx.notify();
                     }
@@ -2748,10 +2760,7 @@ impl Space {
             while let Some(event) = stream.events.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(s) = this.streams.iter_mut().find(|s| s.seq == seq) {
-                        match event {
-                            ChatStreamEvent::ReasoningDelta(d) => s.response.reasoning.push_str(&d),
-                            ChatStreamEvent::ContentDelta(d) => s.response.content.push_str(&d),
-                        }
+                        s.response.take(&event);
                         cx.emit(SpaceEvent::StreamDelta);
                         cx.notify();
                     }
@@ -3020,6 +3029,22 @@ impl Space {
     pub fn push_content_delta_for_test(&mut self, seq: u64, delta: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.streams.iter_mut().find(|s| s.seq == seq) {
             s.response.content.push_str(delta);
+            cx.emit(SpaceEvent::StreamDelta);
+            cx.notify();
+        }
+    }
+
+    /// Test-only: give turn `seq` one event of its stream, as the real turn
+    /// runner does.
+    #[doc(hidden)]
+    pub fn take_stream_event_for_test(
+        &mut self,
+        seq: u64,
+        event: &ChatStreamEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.seq == seq) {
+            s.response.take(event);
             cx.emit(SpaceEvent::StreamDelta);
             cx.notify();
         }

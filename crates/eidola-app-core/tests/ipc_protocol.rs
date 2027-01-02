@@ -767,10 +767,7 @@ fn a_turn_streams_its_chunks_and_then_its_result() {
         for chunk in &chunks {
             let event: eidola_app_core::ChatStreamEvent =
                 serde_json::from_value(chunk.clone()).expect("a chunk is a stream event");
-            match event {
-                eidola_app_core::ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
-                eidola_app_core::ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
-            }
+            event.apply(&mut content, &mut reasoning);
         }
         assert_eq!(content, "Hello from the stream.");
         assert_eq!(reasoning, "thinking…");
@@ -788,6 +785,72 @@ fn a_turn_streams_its_chunks_and_then_its_result() {
             "the turn created a space to live in"
         );
         assert!(result.response_action_id.is_some());
+    });
+}
+
+/// **Every event of a turn crosses the socket**, those that carry no text
+/// included: one that goes on after its stream was lost says so, and takes back
+/// what the answer does not keep, so the client holds the answer as written.
+#[test]
+fn a_turn_that_loses_its_stream_says_so_over_the_socket() {
+    use chat_harness::items::{At, Cut, Tamper, scripts};
+    use eidola_app_core::ChatStreamEvent;
+    run(|| {
+        let (_mock, core, _dir) = served(MockConfig {
+            chat: ChatBehavior::StreamingWithMetadataRefund,
+            items_script: scripts(["The tide turns ", "e turns at noon."].map(|text| {
+                chat_harness::items::Script {
+                    items: vec![serde_json::json!({
+                        "type": "message", "role": "assistant", "content": text
+                    })],
+                    output_tokens: 10,
+                    cut: false,
+                }
+            })),
+            tampers: Arc::new(std::sync::Mutex::new(
+                [Tamper {
+                    warn: Some(3),
+                    cut: Some((At::Event(5), Cut::Refund)),
+                }]
+                .into(),
+            )),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let (chunks, outcome) = core.runtime().block_on(async {
+            let mut client = Client::connect(&core);
+            client.hello().await;
+            client
+                .call(&Call::from(verb::ChatStream {
+                    prompt: "stream me".into(),
+                    model: Some(MODEL.into()),
+                    space_id: None,
+                }))
+                .await
+        });
+        let events: Vec<ChatStreamEvent> = chunks
+            .into_iter()
+            .map(|chunk| serde_json::from_value(chunk).expect("a stream event"))
+            .collect();
+        let (mut content, mut reasoning) = (String::new(), String::new());
+        for event in &events {
+            event.apply(&mut content, &mut reasoning);
+        }
+        assert_eq!(content, "The tide turns at noon.");
+        let told: Vec<bool> = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatStreamEvent::Reconnecting(on) => Some(*on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [true, false], "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ChatStreamEvent::Rewind { .. }))
+        );
+        assert!(matches!(outcome, Outcome::End(_)), "the turn ended");
     });
 }
 

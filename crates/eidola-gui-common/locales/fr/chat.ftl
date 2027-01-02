@@ -30,7 +30,7 @@ chat-ask-continue-label = Demander à { $name } de continuer
 # --- Spoken when a reply ends (src/space_view/mod.rs). Never shown on screen ---
 
 chat-announce-replied = { $name } a répondu.
-chat-announce-cut-off = La réponse de { $name } s’est arrêtée à sa limite de longueur.
+chat-announce-cut-off = La réponse de { $name } a été coupée.
 chat-announce-no-reply = Aucune réponse n’a été écrite.
 
 # --- A post and its buttons (src/space_view/post.rs) ---
@@ -45,6 +45,7 @@ chat-post-regenerate = Régénérer
 chat-post-regenerate-label = Régénérer cette réponse
 chat-draft-open = Brouillon : ouvrir pour modifier
 chat-loading-model = Chargement du modèle…
+chat-reconnecting = Connexion perdue. Reconnexion…
 chat-thinking = Raisonnement…
 chat-thinking-show = Afficher le raisonnement
 chat-thinking-hide = Masquer le raisonnement

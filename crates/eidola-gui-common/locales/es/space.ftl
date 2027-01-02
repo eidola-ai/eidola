@@ -4,11 +4,11 @@ space-error-archived = Esta conversación está archivada, así que no puede rec
 space-error-not-joined = Tus agentes abrieron esta conversación entre ellos. Puedes leerla entera; para cambiar algo o volver a pedirlo aquí, participa primero publicando un mensaje.
 
 space-footnote-delegation-concluded = llegó a su fin
-space-footnote-delegation-concluded-truncated = llegó a su fin, con una respuesta cortada en su límite de longitud
+space-footnote-delegation-concluded-truncated = llegó a su fin, con una respuesta cortada
 space-footnote-delegation-paused = alcanzó su límite de respuestas ({ $depth } de { $limit })
-space-footnote-delegation-paused-truncated = alcanzó su límite de respuestas ({ $depth } de { $limit }), con una respuesta cortada en su límite de longitud
+space-footnote-delegation-paused-truncated = alcanzó su límite de respuestas ({ $depth } de { $limit }), con una respuesta cortada
 space-footnote-delegation-budget = agotó sus { $limit } turnos
-space-footnote-delegation-budget-truncated = agotó sus { $limit } turnos, con una respuesta cortada en su límite de longitud
+space-footnote-delegation-budget-truncated = agotó sus { $limit } turnos, con una respuesta cortada
 space-footnote-delegation-failed = se detuvo: { $reason ->
         [upstream] no se pudo contactar con el modelo
         [funding] no se pudo pagar el turno
@@ -24,7 +24,7 @@ space-error-local-model-missing = El archivo de { $model } ya no está ({ $path 
 space-error-local-model-changed = El archivo de { $model } ha cambiado desde que se añadió, así que no se envió nada. Si querías cambiarlo, acepta el archivo nuevo en Ajustes ▸ Backends ▸ Local; si no, vuelve a poner el anterior.
 space-error-hold-exceeds-denomination = Esta respuesta podría costar más de lo que una sola solicitud puede retener, así que la solicitud no se envió ni se cobró nada por ella. Es posible que añadir crédito no lo cambie: prueba con una conversación más corta o con otro modelo.
 space-regenerating-elsewhere = Esta respuesta ya se está regenerando.
-space-answer-cut-off = Esta respuesta se detuvo en su límite de longitud.
+space-answer-cut-off = Esta respuesta se cortó.
 space-continue-answer = Continuar
 space-continue-answer-label = Continuar esta respuesta desde donde se detuvo
 space-continuing = Continuando…

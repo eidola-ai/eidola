@@ -279,8 +279,8 @@ pub fn regenerate_stream(core: Arc<AppCore>, action_id: String, model: String) -
     })
 }
 
-/// Continue an answer that stopped at its length limit
-/// (`AppCore::continue_stream`). The events open with the text being continued.
+/// Continue an answer that was cut off (`AppCore::continue_stream`). The events
+/// open with the text being continued.
 pub fn continue_stream(core: Arc<AppCore>, action_id: String) -> TurnStream {
     stream_turn(core, move |core, events| async move {
         core.continue_stream(action_id, events).await

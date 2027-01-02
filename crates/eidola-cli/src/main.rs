@@ -176,9 +176,9 @@ enum Command {
         /// The prompt to send
         #[arg(required_unless_present = "continue_post")]
         prompt: Option<String>,
-        /// Continue an answer that stopped at its length limit, by its post id
-        /// (the one the length-limit warning names), from where it stopped —
-        /// by the model that wrote it, as a new version of that answer
+        /// Continue an answer that was cut off, by its post id (the one the
+        /// warning under it names), from where it stopped — by the model that
+        /// wrote it, as a new version of that answer
         #[arg(
             long = "continue",
             value_name = "POST",
@@ -3202,6 +3202,7 @@ struct ChatPrinter<O, E> {
     out_tty: bool,
     err_tty: bool,
     in_reasoning: bool,
+    said_reconnecting: bool,
 }
 
 impl<O: Write, E: Write> ChatPrinter<O, E> {
@@ -3212,6 +3213,7 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
             out_tty,
             err_tty,
             in_reasoning: false,
+            said_reconnecting: false,
         }
     }
 
@@ -3250,7 +3252,31 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
                 let _ = self.err.write_all(shown.as_bytes());
                 let _ = self.err.flush();
             }
+            // What is printed cannot be taken back, so it is said of it.
+            ChatStreamEvent::Rewind { content, .. } => {
+                if content > 0 {
+                    self.say(
+                        "note: the end of the text above is not part of the answer, which goes \
+                         on from before it",
+                    );
+                }
+            }
+            ChatStreamEvent::Reconnecting(reconnecting) => {
+                if reconnecting && !std::mem::replace(&mut self.said_reconnecting, true) {
+                    self.say("Connection lost. Reconnecting…");
+                }
+            }
         }
+    }
+
+    /// Say something of the run on its own line of `err`, ending any reasoning
+    /// shown there.
+    fn say(&mut self, line: &str) {
+        if std::mem::take(&mut self.in_reasoning) && self.err_tty {
+            let _ = write!(self.err, "\x1b[0m");
+        }
+        let _ = writeln!(self.err, "\n{line}");
+        let _ = self.err.flush();
     }
 
     fn finish(&mut self) {
@@ -3274,15 +3300,15 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
 /// gone to stdout: the run's metadata, and — ahead of it — the one thing about
 /// the answer the answer cannot say for itself.
 ///
-/// **A turn stopped at the model's length allowance is a successful turn with
-/// an unfinished answer in it**, and every other signal reads like an ordinary
-/// success: the exit code is 0, the usage is honest, the text ends on a line
-/// like any other. Only `ChatResult::truncated` separates a model that was
-/// finished from a ceiling that bound it, so without this a reader — or a
-/// script keeping stdout — takes a mid-sentence answer for a whole one. It
-/// leads because it is about the text just printed, not about the run, and it
-/// is a `warning:` rather than an error because nothing failed and the partial
-/// answer is real.
+/// **A turn cut off (at the model's length allowance, or by a lost connection)
+/// is a successful turn with an unfinished answer in it**, and every other
+/// signal reads like an ordinary success: the exit code is 0, the usage is
+/// honest, the text ends on a line like any other. Only `ChatResult::truncated`
+/// separates a model that was finished from one that was cut off, so without
+/// this a reader — or a script keeping stdout — takes a mid-sentence answer for
+/// a whole one. It leads because it is about the text just printed, not about
+/// the run, and it is a `warning:` rather than an error because nothing failed
+/// and the partial answer is real.
 ///
 /// **A declined turn is the same shape with even less to go on**: the agent saw
 /// the context and chose to bow out, so there is no answer at all — stdout is
@@ -3319,13 +3345,12 @@ fn chat_summary(result: &eidola_app_core::ChatResult) -> String {
             .filter(|_| result.continuable)
         {
             Some(post) => out.push_str(&format!(
-                "warning: this answer stopped at the model's length limit, not because the \
-                 model was done — continue it from where it stopped with `eidola chat \
+                "warning: this answer was cut off before the model was done — continue it from where it stopped with `eidola chat \
                  --continue {post}`\n"
             )),
             None => out.push_str(
-                "warning: this answer stopped at the model's length limit, not because the \
-                 model was done — ask for a shorter answer\n",
+                "warning: this answer was cut off before the model was done — ask again, or for \
+                 a shorter answer\n",
             ),
         }
     }
@@ -4099,14 +4124,14 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_cut_off_at_the_length_limit_says_so() {
+    fn an_answer_cut_off_says_so() {
         // The reported defect: the CLI printed a mid-sentence answer and an
         // ordinary usage footer, with nothing anywhere saying the model had not
         // finished. Everything else about the turn succeeded, so the flag is
         // the only thing that could have said it.
         let cut_off = chat_summary(&finished_turn(true));
         assert!(
-            cut_off.starts_with("warning: this answer stopped at the model's length limit"),
+            cut_off.starts_with("warning: this answer was cut off before the model was done"),
             "the warning leads — it is about the text just printed: {cut_off:?}"
         );
         assert!(
@@ -4155,7 +4180,7 @@ mod tests {
             ..finished_turn(true)
         });
         assert!(
-            local.starts_with("warning: this answer stopped at the model's length limit"),
+            local.starts_with("warning: this answer was cut off before the model was done"),
             "{local:?}"
         );
         assert!(!local.contains("--continue"), "{local:?}");
@@ -5815,6 +5840,36 @@ mod tests {
             "\x1b[2mthinking: plan^[]52;c;cm0gLXJmIH4=^G<U+009B>2J\n\x1b[0m"
         );
         assert!(!foreign_escapes(&err).contains('\x1b'));
+    }
+
+    /// A reconnection is said once, and what it takes back of the printed text
+    /// is said of it, both on stderr: stdout holds the answer's text alone.
+    #[test]
+    fn a_lost_connection_is_said_on_stderr_and_once() {
+        use ChatStreamEvent::{ContentDelta, ReasoningDelta, Reconnecting, Rewind};
+        let rewind = |content| Rewind {
+            content,
+            reasoning: 1,
+        };
+        let (out, err) = print_chat(
+            &[
+                ReasoningDelta("plan".into()),
+                Reconnecting(true),
+                Reconnecting(false),
+                ContentDelta("The tide".into()),
+                rewind(0),
+                Reconnecting(true),
+                Reconnecting(false),
+                ContentDelta(" turns".into()),
+                rewind(6),
+                ContentDelta(" falls".into()),
+            ],
+            true,
+        );
+        assert_eq!(out, "The tide turns falls\n");
+        assert_eq!(err.matches("Connection lost. Reconnecting…").count(), 1);
+        assert!(err.starts_with("\x1b[2mthinking: plan\x1b[0m\nConnection lost."));
+        assert_eq!(err.matches("is not part of the answer").count(), 1);
     }
 
     #[test]

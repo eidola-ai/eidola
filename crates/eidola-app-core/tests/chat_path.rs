@@ -1515,10 +1515,7 @@ fn a_stream_framed_with_bare_carriage_returns_still_delivers_its_deltas() {
                 let mut deltas = 0usize;
                 while let Some(ev) = events_rx.recv().await {
                     deltas += 1;
-                    match ev {
-                        ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
-                        ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
-                    }
+                    ev.apply(&mut content, &mut reasoning);
                 }
                 (content, reasoning, deltas)
             };
@@ -1573,10 +1570,7 @@ fn a_stream_read_one_byte_at_a_time_reads_the_same_in_linear_time() {
                 let mut deltas = 0usize;
                 while let Some(ev) = events_rx.recv().await {
                     deltas += 1;
-                    match ev {
-                        ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
-                        ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
-                    }
+                    ev.apply(&mut content, &mut reasoning);
                 }
                 (content, reasoning, deltas)
             };
@@ -1683,10 +1677,7 @@ fn streaming_chat_delivers_deltas_and_persists() {
                 let mut content = String::new();
                 let mut reasoning = String::new();
                 while let Some(ev) = events_rx.recv().await {
-                    match ev {
-                        ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
-                        ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
-                    }
+                    ev.apply(&mut content, &mut reasoning);
                 }
                 (content, reasoning)
             };
@@ -5823,23 +5814,25 @@ fn streaming_non_2xx_emits_record_and_space() {
 // ===========================================================================
 
 #[test]
-fn mid_sse_abort_emits_user_turn_and_keeps_the_post() {
+fn mid_sse_abort_emits_user_turn_and_writes_what_arrived() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::StreamingMidAbort,
             ..MockConfig::default()
         });
         with_account(&core);
+        // Too late to go on with by itself: one request, and its answer so far.
+        core.test_sleep_through(std::time::Duration::from_secs(11 * 60));
         let mut rx = core.subscribe_changes();
 
         let (tx, _events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
-        let err = core
+        let result = core
             .runtime()
             .block_on(core.chat_stream("stream me".into(), MODEL.into(), None, tx))
-            .expect_err("mid-stream abort should fail");
+            .expect("the turn ends with what arrived");
+        assert!(result.truncated && result.continuable);
 
         let space_id = only_space(&core);
-        assert!(matches!(err, AppError::Network { .. }), "got {:?}", err);
 
         let changes = drain(&mut rx);
         // User turn committed before the stream began reading → Space +
@@ -5877,7 +5870,7 @@ fn mid_sse_abort_emits_user_turn_and_keeps_the_post() {
             .runtime()
             .block_on(core.get_space_messages(space_id))
             .expect("messages");
-        assert_eq!(messages.len(), 1);
+        assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
     });
 }
@@ -5922,10 +5915,14 @@ fn an_answer_whose_end_arrived_is_kept_when_its_stream_dies() {
 
 /// **A gateway that goes silent does not hold a turn for ever**: it writes a
 /// frame on every tick, so a stream, or an error document, that says nothing
-/// for the idle bound has stopped. The turn fails there and its hold settles.
+/// for the idle bound has stopped. The read ends there, as with any stream
+/// that is lost, and its hold settles.
 #[test]
 fn a_turn_gives_up_on_a_silent_gateway_and_settles() {
-    for chat in [ChatBehavior::StreamingHeld, ChatBehavior::BodyHeld(500)] {
+    for (chat, began) in [
+        (ChatBehavior::StreamingHeld, true),
+        (ChatBehavior::BodyHeld(500), false),
+    ] {
         run(move || {
             let hold = chat_harness::StreamHold::default();
             let _release = hold.release_on_drop();
@@ -5936,29 +5933,38 @@ fn a_turn_gives_up_on_a_silent_gateway_and_settles() {
             });
             core.set_turn_stream_idle_for_test(std::time::Duration::from_millis(300));
             with_account(&core);
+            // Too late to go on with by itself: one request, and its answer so
+            // far.
+            core.test_sleep_through(std::time::Duration::from_secs(11 * 60));
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
             let result = core.runtime().block_on(async {
                 let turn = core.chat_stream_reply("hello".into(), MODEL.into(), None, None, tx);
                 tokio::time::timeout(std::time::Duration::from_secs(20), turn).await
             });
             let result = result.expect("the turn ends by itself");
-            let err = result.expect_err("a stopped gateway is not an answer");
-            assert!(matches!(err, AppError::Network { .. }), "{err:?}");
-            assert!(inferences(&core, &only_space(&core)).is_empty());
+            if began {
+                let result = result.expect("the turn ends with what arrived");
+                assert!(result.truncated && result.continuable);
+            } else {
+                let err = result.expect_err("a stopped gateway is not an answer");
+                assert!(matches!(err, AppError::Network { .. }), "{err:?}");
+            }
+            let written = inferences(&core, &only_space(&core)).len();
+            assert_eq!(written, usize::from(began));
+            assert_eq!(mock.chat_hits(), 1);
             assert!(mock.refund_hits() >= 1);
             assert_settled(&core);
         });
     }
 }
 
-/// **A stream the gateway cut short is not an answer, and it settles from
+/// **A stream the gateway cut short is not a whole answer, and it settles from
 /// the refund it carried.** The gateway ends a cut-short stream with its
-/// metadata event (the refund it settled on) and no `[DONE]`: the turn fails
-/// as a stream that never finished, writes no answer (a regeneration keeps
-/// what it would have replaced), and the hold settles from the in-band refund
-/// without asking recovery.
+/// metadata event (the refund it settled on) and no `[DONE]`: what arrived is
+/// written as cut off, and the hold settles from the in-band refund without
+/// asking recovery.
 #[test]
-fn a_stream_cut_short_is_not_an_answer_and_settles_in_band() {
+fn a_stream_cut_short_is_no_whole_answer_and_settles_in_band() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::StreamingCutShortWithRefund,
@@ -5966,17 +5972,19 @@ fn a_stream_cut_short_is_not_an_answer_and_settles_in_band() {
             ..MockConfig::default()
         });
         with_account(&core);
+        // Too late to go on with by itself: one request, and its answer so far.
+        core.test_sleep_through(std::time::Duration::from_secs(11 * 60));
         let (tx, _events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
-        let err = core
+        let result = core
             .runtime()
             .block_on(core.chat_stream("stream me".into(), MODEL.into(), None, tx))
-            .expect_err("an interrupted stream is not an answer");
-        assert!(matches!(err, AppError::Network { .. }), "got {err:?}");
+            .expect("the turn ends with what arrived");
+        assert!(result.truncated && result.continuable, "never a whole one");
         let messages = core
             .runtime()
             .block_on(core.get_space_messages(only_space(&core)))
             .expect("messages");
-        assert_eq!(messages.len(), 1, "only the user's turn: {messages:?}");
+        assert_eq!(messages.len(), 2, "{messages:?}");
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
         assert_settled(&core);
     });
@@ -5999,6 +6007,8 @@ fn a_stream_cut_short_settles_on_what_was_generated() {
             ..MockConfig::default()
         });
         with_account(&core);
+        // Too late to go on with by itself: one request, and its answer so far.
+        core.test_sleep_through(std::time::Duration::from_secs(11 * 60));
         let lifecycle = |core: &AppCore| {
             core.runtime()
                 .block_on(core.wallet_lifecycle("eidola"))
@@ -6009,7 +6019,7 @@ fn a_stream_cut_short_settles_on_what_was_generated() {
         let (tx, _events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
         core.runtime()
             .block_on(core.chat_stream("stream me".into(), MODEL.into(), None, tx))
-            .expect_err("the stream was cut short");
+            .expect("the turn ends with what arrived");
 
         assert!(mock.refund_hits() >= 1, "the hold went to recovery");
         assert!(drain(&mut rx).contains(&Change::Wallet(
@@ -6049,15 +6059,14 @@ fn a_stream_cut_short_is_recorded_with_what_arrived() {
             ..MockConfig::default()
         });
         with_account(&core);
+        // Too late to go on with by itself: one request, and its answer so far.
+        core.test_sleep_through(std::time::Duration::from_secs(11 * 60));
         let mut rx = core.subscribe_changes();
-        let err = core
+        let result = core
             .runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
-            .expect_err("an interrupted answer is not an answer");
-        assert!(
-            matches!(&err, AppError::Network { message } if message.contains("ended without finishing")),
-            "{err:?}"
-        );
+            .expect("the turn ends with what arrived");
+        assert!(result.truncated, "never a whole answer");
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
         assert_settled(&core);
         let lifecycle = core
@@ -6090,7 +6099,7 @@ fn a_stream_cut_short_is_recorded_with_what_arrived() {
             .runtime()
             .block_on(core.get_space_messages(only_space(&core)))
             .expect("messages");
-        assert_eq!(messages.len(), 1, "only the user's turn: {messages:?}");
+        assert_eq!(messages.len(), 2, "{messages:?}");
         let rows = completion_rows(&core);
         assert!(
             rows[0]
@@ -9949,10 +9958,7 @@ async fn collect_deltas(
     let mut content = String::new();
     let mut reasoning = String::new();
     while let Some(ev) = events_rx.recv().await {
-        match ev {
-            ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
-            ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
-        }
+        ev.apply(&mut content, &mut reasoning);
     }
     (content, reasoning)
 }
@@ -11291,6 +11297,961 @@ fn the_ceiling_is_the_models_declared_output_limit() {
             mock.chat_bodies().pop().unwrap()["max_completion_tokens"],
             CEILING_TOKENS
         );
+    });
+}
+
+// ===========================================================================
+// An answer whose stream is lost
+//
+// The gateway's stream can be lost with its answer under way: the connection
+// dies, goes silent, or ends with its refunds and no `[DONE]`. The turn settles
+// that request, then goes on with the answer from what arrived, a few times at
+// most and never with a conversion, and otherwise writes what arrived to be
+// continued, unless that would leave the person with less than they had.
+// ===========================================================================
+
+/// `text` as the gateway's whole answer to one request.
+fn whole(text: &str) -> chat_harness::items::Script {
+    items_answer(vec![said(text)])
+}
+
+fn items_answer(items: Vec<serde_json::Value>) -> chat_harness::items::Script {
+    chat_harness::items::Script {
+        items,
+        output_tokens: 10,
+        cut: false,
+    }
+}
+
+/// [`whole`], stopped at its ceiling, to be continued.
+fn at_ceiling(text: &str) -> chat_harness::items::Script {
+    chat_harness::items::Script {
+        items: vec![said(text)],
+        output_tokens: 8_192,
+        cut: true,
+    }
+}
+
+fn thought(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "reasoning", "content": text})
+}
+
+fn echo_call(round: u64) -> serde_json::Value {
+    serde_json::json!({"type": "function_call", "call_id": tool_call_id(round),
+        "name": TOOL_NAME, "arguments": "{\"text\":\"round-1\"}"})
+}
+
+/// A scripted answer's events are `response.created`, then of each item its
+/// start, two halves of its text and its end. These are the ones after which a
+/// stream holding one message has all of its text, has ended that message, has
+/// half of its text, and has nothing of it.
+const ALL_TEXT: chat_harness::items::At = chat_harness::items::At::Event(4);
+const TEXT_DONE: chat_harness::items::At = chat_harness::items::At::Event(5);
+const HALF_TEXT: chat_harness::items::At = chat_harness::items::At::Event(3);
+const CREATED: chat_harness::items::At = chat_harness::items::At::Event(1);
+
+/// A gateway that gives `scripts` to its first requests and loses each stream
+/// as `lost` says, to a core that asks for settlements without waiting long.
+fn losing(
+    scripts: Vec<chat_harness::items::Script>,
+    lost: &[(chat_harness::items::At, chat_harness::items::Cut)],
+    config: MockConfig,
+) -> (MockServer, AppCore, tempfile::TempDir) {
+    let (mock, core, dir) = setup(MockConfig {
+        chat: match config.chat {
+            long @ ChatBehavior::LongAnswer { .. } => long,
+            _ => ChatBehavior::StreamingWithMetadataRefund,
+        },
+        items_script: chat_harness::items::scripts(scripts),
+        tampers: if lost.is_empty() {
+            config.tampers.clone()
+        } else {
+            chat_harness::items::cuts(lost)
+        },
+        ..config
+    });
+    core.set_turn_stream_idle_for_test(std::time::Duration::from_millis(400));
+    core.set_resume_ask_wait_for_test(std::time::Duration::from_millis(20));
+    with_account(&core);
+    (mock, core, dir)
+}
+
+/// The spends the gateway was presented, each of them once.
+fn spends(mock: &MockServer) -> usize {
+    let seen: Vec<String> = mock.chat_nullifiers().into_iter().flatten().collect();
+    let once: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(once.len(), seen.len(), "no credential was spent twice");
+    assert_eq!(mock.hold_mismatches(), 0, "every hold was its worst case");
+    assert_eq!(seen.len() as u64, mock.chat_hits(), "one credential each");
+    seen.len()
+}
+
+/// No spend reached the gateway before the one ahead of it had its final
+/// refund.
+fn assert_each_settled_first(mock: &MockServer) {
+    let log = mock.settlements();
+    let rounds: Vec<&[&str]> = log.split(|s| *s == "spend").skip(1).collect();
+    for round in &rounds[..rounds.len() - 1] {
+        assert_eq!(round.last(), Some(&"refund"), "{log:?}");
+    }
+}
+
+/// The last item each request sent.
+fn last_sent(mock: &MockServer) -> Vec<serde_json::Value> {
+    mock.items_bodies()
+        .iter()
+        .map(|b| b["input"].as_array().unwrap().last().unwrap().clone())
+        .collect()
+}
+
+fn begun_message(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "message", "role": "assistant", "content": text,
+        "status": "incomplete"})
+}
+
+/// **An answer whose stream is lost is gone on with from what arrived**,
+/// however it was lost, whether or not the message itself had ended: once the
+/// request has settled, the next sends the text
+/// back to be continued and the turn ends with one answer holding both parts,
+/// both requests its own, and the caller shown exactly it.
+#[test]
+fn an_answer_whose_stream_is_lost_is_gone_on_with() {
+    use chat_harness::items::Cut;
+    for lost in [Cut::Abort, Cut::End, Cut::Refund, Cut::Silence] {
+        for (at, arrived) in [
+            (ALL_TEXT, "The tide turns "),
+            (HALF_TEXT, "The tid"),
+            (TEXT_DONE, "The tide turns "),
+        ] {
+            run(move || {
+                let (mock, core, _dir) = losing(
+                    vec![whole("The tide turns "), whole("at noon.")],
+                    &[(at, lost)],
+                    MockConfig::default(),
+                );
+                let (result, content, _) = ladder_turn(&core, "When is high tide?");
+                let result = result.unwrap_or_else(|e| panic!("{lost:?}: {e}"));
+                assert_eq!(result.content, format!("{arrived}at noon."), "{lost:?}");
+                assert_eq!(content, result.content);
+                assert!(!result.truncated);
+                assert_eq!(spends(&mock), 2);
+                assert_each_settled_first_unless_in_band(&mock, lost);
+                let sent = last_sent(&mock);
+                assert_eq!(sent[1], begun_message(arrived), "{lost:?}");
+                let answers = inferences(&core, &result.space_id);
+                assert_eq!(answers.len(), 1);
+                assert_settled(&core);
+
+                // Both requests are the answer's, and the lost one says so.
+                let rows = completion_rows(&core);
+                assert_eq!(rows.len(), 2);
+                assert!(rows[1].error.is_some() && rows[0].error.is_none());
+                for row in &rows {
+                    let detail = request_detail(&core, &row.id);
+                    assert_eq!(
+                        detail.action_id,
+                        Some(answers[0].action_id.clone()),
+                        "{lost:?}"
+                    );
+                }
+            });
+        }
+    }
+}
+
+fn assert_each_settled_first_unless_in_band(mock: &MockServer, lost: chat_harness::items::Cut) {
+    if lost == chat_harness::items::Cut::Refund {
+        assert_eq!(mock.refund_hits(), 0, "the refund came with the stream");
+    } else {
+        assert_each_settled_first(mock);
+    }
+}
+
+/// **A turn goes on by itself three times and no more**, whatever lies between
+/// the losses: here a tool round and a continuation past a ceiling. Counted by
+/// the spends the gateway saw: the turn's own three requests and three more.
+/// What arrived is then written, to be continued.
+#[test]
+fn a_turn_goes_on_three_times_whatever_its_rounds() {
+    use chat_harness::items::{Cut, Tamper};
+    run(|| {
+        let keep = || Tamper::default();
+        let lose = || Tamper {
+            warn: None,
+            cut: Some((ALL_TEXT, Cut::Abort)),
+        };
+        let tampers = [
+            lose(), // the first request, then the first resume:
+            keep(), // it calls the tool,
+            lose(), // the round after is lost, then the second resume:
+            keep(), // it stops at its ceiling,
+            lose(), // the continuation is lost, then the third resume
+            lose(), // is lost too, and is the last.
+            lose(),
+            lose(),
+        ];
+        let (mock, core, _dir) = losing(
+            vec![
+                whole("Let me look. "),
+                items_answer(vec![said("Now. "), echo_call(1)]),
+                whole("High "),
+                at_ceiling("at "),
+                whole("noon, "),
+                whole("I think, "),
+                whole("not reached"),
+            ],
+            &[],
+            MockConfig {
+                tampers: std::sync::Arc::new(std::sync::Mutex::new(tampers.into())),
+                token_rates: chat_harness::ONE_RUNG_RATES,
+                ..ladder_config(ChatBehavior::OkBlocking, 131_072)
+            },
+        );
+        with_echo_tool(&core);
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        let result = result.expect("what arrived is written");
+        assert_eq!(spends(&mock), 6, "three of the turn's own and three more");
+        assert_eq!(result.content, "High at noon, I think, ");
+        assert!(result.truncated && result.continuable);
+        assert_eq!(
+            action_kinds(&core, &result.space_id),
+            ["user_input", "tool_call", "tool_result", "inference"]
+        );
+        // A whole answer's refund comes with it; a lost one's is asked for.
+        let (lost, kept) = (&["spend", "refund"][..], &["spend"][..]);
+        let expected = [lost, kept, lost, kept, lost, lost].concat();
+        assert_eq!(mock.settlements(), expected);
+        assert_settled(&core);
+    });
+}
+
+/// **A request that went on and added nothing is the last one.** An answer that
+/// never gave any text is asked for once more, as it first was.
+#[test]
+fn a_resume_that_adds_nothing_is_the_last() {
+    use chat_harness::items::Cut;
+    run(|| {
+        let lost = [
+            (ALL_TEXT, Cut::Abort),
+            (CREATED, Cut::Abort),
+            (ALL_TEXT, Cut::Abort),
+        ];
+        let scripts = vec![whole("The tide "), whole("turns "), whole("at noon.")];
+        let (mock, core, _dir) = losing(scripts, &lost, MockConfig::default());
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        let result = result.expect("what arrived is written");
+        assert_eq!(result.content, "The tide ");
+        assert!(result.truncated && result.continuable);
+        assert_eq!(spends(&mock), 2);
+        assert_settled(&core);
+    });
+    run(|| {
+        let lost = [(CREATED, Cut::Abort); 3];
+        let (mock, core, _dir) = losing(vec![], &lost, MockConfig::default());
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        let err = result.expect_err("nothing arrived");
+        assert!(matches!(err, AppError::Network { .. }), "{err:?}");
+        assert_eq!(spends(&mock), 2);
+        let bodies = mock.items_bodies();
+        assert_eq!(bodies[0]["input"], bodies[1]["input"], "asked as it was");
+        assert!(inferences(&core, &only_space(&core)).is_empty());
+        assert_settled(&core);
+    });
+}
+
+/// **Nothing is spent while the lost request is unsettled or its refund is
+/// provisional**, and account credit is never converted for it. Where the
+/// gateway never settles it, the answer so far is written and no second spend
+/// is made.
+#[test]
+fn a_lost_stream_settles_before_anything_more_is_spent() {
+    use chat_harness::items::Cut;
+    let config = |refund| MockConfig {
+        refund,
+        balance: 100 * DEFAULT_ALLOCATION_CREDITS,
+        ..MockConfig::default()
+    };
+    let lost = [(ALL_TEXT, Cut::Abort)];
+    let scripts = || vec![whole("The tide turns "), whole("at noon.")];
+    for refund in [RefundMode::ProvisionalFirst(4), RefundMode::FailFirst(4)] {
+        run(move || {
+            let (mock, core, _dir) = losing(scripts(), &lost, config(refund));
+            // A wallet that could pay beside the unsettled hold.
+            core.runtime()
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+                .expect("a second token");
+            let converted = mock.issuance_debits();
+            let (result, _, _) = ladder_turn(&core, "When is high tide?");
+            assert_eq!(
+                result.expect("a whole answer").content,
+                "The tide turns at noon."
+            );
+            let log = mock.settlements();
+            assert_eq!(log[0], "spend");
+            assert!(
+                log[1..5].iter().all(|s| *s != "spend" && *s != "refund"),
+                "{log:?}"
+            );
+            assert_eq!(log[5..7], ["refund", "spend"], "{log:?}");
+            assert_eq!(spends(&mock), 2);
+            assert_eq!(mock.issuance_debits(), converted, "nothing was converted");
+        });
+    }
+    for refund in [RefundMode::ProvisionalFirst(u64::MAX), RefundMode::Fail] {
+        run(move || {
+            let (mock, core, _dir) = losing(scripts(), &lost, config(refund));
+            core.runtime()
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+                .expect("a second token");
+            let converted = mock.issuance_debits();
+            let (result, _, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.expect("what arrived is written");
+            assert_eq!(result.content, "The tide turns ");
+            assert!(result.truncated && result.continuable);
+            assert_eq!(spends(&mock), 1);
+            assert_eq!(mock.refund_hits(), 8, "asked at once, then seven times");
+            assert_eq!(mock.issuance_debits(), converted, "nothing was converted");
+            assert_eq!(spending_credentials(&core).len(), 1, "left to recovery");
+        });
+    }
+}
+
+/// **Going on never converts account credit**, though there is plenty and the
+/// wallet cannot pay: whoever can cut a connection must not choose when this
+/// person converts. The answer so far is written instead.
+#[test]
+fn going_on_with_a_lost_answer_converts_nothing() {
+    use chat_harness::items::Cut;
+    run(|| {
+        let (mock, core, _dir) = losing(
+            vec![whole("The tide turns "), whole("at noon.")],
+            &[(ALL_TEXT, Cut::Abort)],
+            MockConfig {
+                balance: 100 * DEFAULT_ALLOCATION_CREDITS,
+                // The lost request is charged nearly all its hold, and the
+                // wallet's one token holds little more than one.
+                refund: RefundMode::ChargedEarly(4_000),
+                ..MockConfig::default()
+            },
+        );
+        core.test_set_issuance_timeouts(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(300),
+        );
+        core.runtime()
+            .block_on(core.account_allocate("eidola", 6_000))
+            .expect("a small token");
+        let converted = mock.issuance_debits();
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        let result = result.expect("what arrived is written");
+        assert_eq!(result.content, "The tide turns ");
+        assert!(result.truncated && result.continuable);
+        assert_eq!(spends(&mock), 1);
+        assert_eq!(mock.issuance_debits(), converted, "nothing was converted");
+        assert_settled(&core);
+    });
+}
+
+/// **A regeneration cut off by a lost stream replaces nothing with less**: the
+/// old answer stays, unless the new one had already stopped at a ceiling, which
+/// is written as it stood there.
+#[test]
+fn a_lost_regeneration_never_replaces_an_answer_with_what_was_cut_off() {
+    use chat_harness::items::{At, Cut, Tamper};
+    for reached_ceiling in [false, true] {
+        run(move || {
+            let keep = Tamper::default();
+            let lose = |at| Tamper {
+                warn: None,
+                cut: Some((at, Cut::Abort)),
+            };
+            let (mut scripts, mut tampers) = (vec![whole("The old answer.")], vec![keep.clone()]);
+            if reached_ceiling {
+                scripts.push(at_ceiling("New, "));
+                tampers.push(keep);
+            }
+            scripts.extend([whole("longer "), whole("and ")]);
+            tampers.extend([lose(ALL_TEXT), lose(At::Event(1))]);
+            let (mock, core, _dir) = losing(
+                scripts,
+                &[],
+                MockConfig {
+                    tampers: std::sync::Arc::new(std::sync::Mutex::new(tampers.into())),
+                    token_rates: chat_harness::ONE_RUNG_RATES,
+                    ..ladder_config(ChatBehavior::OkBlocking, 131_072)
+                },
+            );
+            let (first, _, _) = ladder_turn(&core, "When is high tide?");
+            let first = first.expect("the old answer");
+            let old = first.response_action_id.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let (result, _) = core.runtime().block_on(async {
+                let regen = core.regenerate_stream(old.clone(), MODEL.into(), tx);
+                tokio::join!(regen, collect_deltas(rx))
+            });
+            let tip = inferences(&core, &first.space_id).pop().unwrap();
+            if reached_ceiling {
+                let result = result.expect("what stopped at its ceiling is written");
+                assert_eq!(result.content, "New, ");
+                assert!(result.truncated && result.continuable);
+                assert_eq!(tip.generation_count, 2);
+            } else {
+                let err = result.expect_err("nothing is written");
+                assert!(matches!(err, AppError::Network { .. }), "{err:?}");
+                assert_eq!((tip.action_id, tip.generation_count), (old, 1));
+            }
+            assert_eq!(spends(&mock), 3 + usize::from(reached_ceiling));
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **A continued answer whose stream is lost keeps what it had**: what it
+/// gained is written after it, and where it gained nothing it is left as it
+/// was.
+#[test]
+fn a_lost_continuation_keeps_the_answer_it_continues() {
+    use chat_harness::items::{Cut, Tamper};
+    for gains in [false, true] {
+        run(move || {
+            let lose = |at| Tamper {
+                warn: None,
+                cut: Some((at, Cut::Abort)),
+            };
+            let at = if gains { ALL_TEXT } else { CREATED };
+            let (mock, core, _dir) = losing(
+                vec![at_ceiling("The tide "), whole("turns "), whole("at noon.")],
+                &[],
+                MockConfig {
+                    // The whole limit, so that the turn itself does not go on.
+                    declared_max_output: Some(8_192),
+                    context_length: Some(262_144),
+                    tampers: std::sync::Arc::new(std::sync::Mutex::new(
+                        [Tamper::default(), lose(at), lose(CREATED)].into(),
+                    )),
+                    ..MockConfig::default()
+                },
+            );
+            let (first, _, _) = ladder_turn(&core, "When is high tide?");
+            let first = first.expect("an answer at its ceiling");
+            assert!(first.continuable);
+            let old = first.response_action_id.unwrap();
+            let (result, content, _) = continue_streaming(&core, &old);
+            let tip = inferences(&core, &first.space_id).pop().unwrap();
+            if gains {
+                let result = result.expect("what it gained is written");
+                assert_eq!(result.content, "The tide turns ");
+                assert_eq!(content, result.content);
+                assert!(result.truncated && result.continuable);
+                assert_eq!(tip.generation_count, 2);
+            } else {
+                let err = result.expect_err("nothing is written");
+                assert!(matches!(err, AppError::Network { .. }), "{err:?}");
+                assert_eq!((tip.action_id, tip.generation_count), (old.clone(), 1));
+            }
+            assert_eq!(spends(&mock), 3);
+            // Either way it can be continued again, by hand.
+            let tip = tip_of(&core, &first.space_id);
+            let (again, _, _) = continue_streaming(&core, &tip);
+            let again = again.expect("continued");
+            assert!(again.content.starts_with("The tide "), "{}", again.content);
+            assert_settled(&core);
+        });
+    }
+}
+
+/// The kinds of action a space holds, in order.
+fn action_kinds(core: &AppCore, space_id: &str) -> Vec<String> {
+    core.runtime()
+        .block_on(core.test_space_actions(space_id.to_string()))
+        .expect("actions")
+        .iter()
+        .map(|a| a.action_type.as_str().to_string())
+        .collect()
+}
+
+fn tip_of(core: &AppCore, space_id: &str) -> String {
+    inferences(core, space_id).pop().unwrap().action_id
+}
+
+/// **A turn that lost its stream more than ten minutes ago spends nothing**: a
+/// computer that slept through them wakes to the answer so far. Judged by the
+/// wall clock, as is the wait for the settlement, which ends 90 seconds after
+/// the loss however often it was asked for.
+#[test]
+fn a_turn_that_slept_past_ten_minutes_spends_nothing() {
+    use chat_harness::items::Cut;
+    let minutes = |n: u64| std::time::Duration::from_secs(60 * n);
+    for (slept, answer) in [
+        (minutes(9), "The tide turns at noon."),
+        (minutes(11), "The tide turns "),
+    ] {
+        run(move || {
+            let scripts = vec![whole("The tide turns "), whole("at noon.")];
+            let lost = [(ALL_TEXT, Cut::Refund)];
+            let (mock, core, _dir) = losing(scripts, &lost, MockConfig::default());
+            core.test_sleep_through(slept);
+            let (result, _, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.expect("an answer");
+            assert_eq!(result.content, answer, "{slept:?}");
+            assert_eq!(result.continuable, slept > minutes(10));
+            assert_eq!(spends(&mock), 1 + usize::from(slept < minutes(10)));
+            assert_settled(&core);
+        });
+    }
+    run(|| {
+        let scripts = vec![whole("The tide turns "), whole("at noon.")];
+        let config = MockConfig {
+            refund: RefundMode::ProvisionalFirst(2),
+            ..MockConfig::default()
+        };
+        let (mock, core, _dir) = losing(scripts, &[(ALL_TEXT, Cut::Abort)], config);
+        core.test_sleep_through(std::time::Duration::from_secs(91));
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        assert_eq!(result.expect("an answer").content, "The tide turns ");
+        assert_eq!(mock.refund_hits(), 1, "asked as the stream was lost");
+        assert_eq!(spends(&mock), 1);
+    });
+}
+
+/// **Text from after the gateway said the answer can no longer be continued
+/// does not outlive a lost stream**: not in what the caller holds, in what is
+/// sent back, nor in what is written. An answer that ends keeps all its text.
+#[test]
+fn text_after_the_warning_does_not_outlive_a_lost_stream() {
+    use chat_harness::items::{Cut, Tamper};
+    // The warning comes between the halves of the text.
+    let warned = |cut| Tamper { warn: Some(3), cut };
+    let lost = Some((chat_harness::items::At::Event(5), Cut::Abort));
+    for goes_on in [true, false] {
+        run(move || {
+            let mut tampers = vec![warned(lost)];
+            if !goes_on {
+                tampers.push(Tamper {
+                    warn: None,
+                    cut: Some((CREATED, Cut::Abort)),
+                });
+            }
+            let (mock, core, _dir) = losing(
+                vec![whole("The tide turns "), whole("e turns at noon.")],
+                &[],
+                MockConfig {
+                    tampers: std::sync::Arc::new(std::sync::Mutex::new(tampers.into())),
+                    ..MockConfig::default()
+                },
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let result = core
+                .runtime()
+                .block_on(core.chat_stream_reply("hi".into(), MODEL.into(), None, None, tx))
+                .expect("an answer");
+            let (mut content, mut reasoning) = (String::new(), String::new());
+            let mut longest = 0;
+            while let Ok(event) = rx.try_recv() {
+                event.apply(&mut content, &mut reasoning);
+                longest = longest.max(content.len());
+            }
+            assert!(longest >= "The tide turns ".len(), "the caller saw it all");
+            assert_eq!(content, result.content);
+            assert_eq!(last_sent(&mock)[1], begun_message("The tid"));
+            if goes_on {
+                assert_eq!(result.content, "The tide turns at noon.");
+            } else {
+                assert_eq!(result.content, "The tid");
+                assert!(result.truncated && result.continuable);
+                let written = inferences(&core, &result.space_id);
+                assert_eq!(block_text(&written[0]), "The tid");
+            }
+        });
+    }
+    run(move || {
+        let (mock, core, _dir) = losing(
+            vec![whole("The tide turns ")],
+            &[],
+            MockConfig {
+                tampers: std::sync::Arc::new(std::sync::Mutex::new([warned(None)].into())),
+                ..MockConfig::default()
+            },
+        );
+        let (result, content, _) = ladder_turn(&core, "hi");
+        assert_eq!(result.expect("an answer").content, "The tide turns ");
+        assert_eq!(content, "The tide turns ");
+        assert_eq!(spends(&mock), 1);
+    });
+}
+
+/// **An answer the gateway ruled out as it began gives nothing to go on from**,
+/// whatever text came of it: the same request is asked again, for a new answer
+/// and for one being continued alike.
+#[test]
+fn a_lost_answer_ruled_out_from_the_start_is_asked_for_again() {
+    use chat_harness::items::{Cut, Tamper};
+    let ruled_out = || Tamper {
+        warn: Some(1),
+        cut: Some((TEXT_DONE, Cut::Abort)),
+    };
+    for continued in [false, true] {
+        run(move || {
+            let mut scripts = vec![whole("not kept"), whole("turns at noon.")];
+            let mut tampers = vec![ruled_out()];
+            if continued {
+                scripts.insert(0, at_ceiling("The tide "));
+                tampers.insert(0, Tamper::default());
+            }
+            let (mock, core, _dir) = losing(
+                scripts,
+                &[],
+                MockConfig {
+                    // The whole limit, so that the turn itself does not go on.
+                    declared_max_output: Some(8_192),
+                    context_length: Some(262_144),
+                    tampers: std::sync::Arc::new(std::sync::Mutex::new(tampers.into())),
+                    ..MockConfig::default()
+                },
+            );
+            let (mut result, mut content, _) = ladder_turn(&core, "When is high tide?");
+            if continued {
+                let first = result.expect("an answer at its ceiling");
+                let old = first.response_action_id.unwrap();
+                (result, content, _) = continue_streaming(&core, &old);
+            }
+            let result = result.expect("an answer");
+            let begun = if continued { "The tide " } else { "" };
+            assert_eq!(result.content, format!("{begun}turns at noon."));
+            assert_eq!(content, result.content);
+            assert!(!result.truncated);
+            let asked = mock.items_bodies();
+            let [.., lost, again] = &asked[..] else {
+                panic!("two requests");
+            };
+            assert_eq!(lost["input"], again["input"], "asked as it was");
+            if continued {
+                let last = last_sent(&mock).pop().unwrap();
+                assert_eq!(last, begun_message("The tide "));
+            }
+            assert_eq!(spends(&mock), 2 + usize::from(continued));
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **A call of a lost answer is neither run nor sent back** where no text came
+/// after it, and a message that had not begun to say anything goes with it: the
+/// answer goes on from its last text.
+#[test]
+fn a_lost_answer_goes_on_from_its_last_text() {
+    use chat_harness::items::{At, Cut};
+    let begun = |text: &str| serde_json::json!({"type": "reasoning", "content": text, "status": "incomplete"});
+    for (items, at, last, more) in [
+        // A finished call after the text.
+        (
+            vec![said("Now. "), echo_call(1)],
+            9,
+            begun_message("Now. "),
+            vec![],
+        ),
+        // A message that had only started.
+        (
+            vec![thought("Hmm."), said("Now.")],
+            6,
+            begun("Hmm."),
+            vec![thought(" So.")],
+        ),
+        // Reasoning that had ended, with nothing after it.
+        (
+            vec![thought("Hmm."), said("Now.")],
+            5,
+            begun("Hmm."),
+            vec![thought(" So.")],
+        ),
+    ] {
+        let more = [more, vec![said("High at noon.")]].concat();
+        run(move || {
+            let (mock, core, _dir) = losing(
+                vec![items_answer(items), items_answer(more)],
+                &[(At::Event(at), Cut::Abort)],
+                ladder_config(ChatBehavior::OkBlocking, 131_072),
+            );
+            with_echo_tool(&core);
+            let (result, _, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.expect("an answer");
+            assert!(result.content.ends_with("High at noon."), "{result:?}");
+            assert_eq!(last_sent(&mock)[1], last);
+            assert_eq!(
+                action_kinds(&core, &result.space_id),
+                ["user_input", "inference"],
+                "the call was not run"
+            );
+            assert_eq!(spends(&mock), 2);
+        });
+    }
+}
+
+/// **What a lost answer generated is estimated from its text**, and not taken
+/// for its whole ceiling: the next request asks for what is left of the
+/// model's limit, and never for more than is left of its window.
+#[test]
+fn a_lost_answer_asks_for_what_its_text_leaves() {
+    use chat_harness::items::Cut;
+    let text = "tide ".repeat(800);
+    for (limit, window) in [(8_192, 262_144), (8_192, 8_192)] {
+        let text = text.clone();
+        run(move || {
+            let (mock, core, _dir) = losing(
+                vec![whole(&text), whole("at noon.")],
+                &[(ALL_TEXT, Cut::Abort)],
+                MockConfig {
+                    declared_max_output: Some(limit),
+                    context_length: Some(window),
+                    ..MockConfig::default()
+                },
+            );
+            ladder_turn(&core, "When is high tide?")
+                .0
+                .expect("an answer");
+            let asked = ceilings(&mock.chat_bodies());
+            assert_eq!(asked[0], limit);
+            if window > limit {
+                assert_eq!(asked[1], limit - text.len() as u64 / 4);
+            } else {
+                // No text is more tokens than it has bytes over one and a
+                // half, which is what the pricing contract counts.
+                let most = window - 11 - text.len() as u64 * 2 / 3;
+                assert!(asked[1] <= most && asked[1] > most - 100, "{asked:?}");
+            }
+            assert_eq!(spends(&mock), 2);
+        });
+    }
+}
+
+/// **The prompt of a lost answer is declared cached when it goes on**, once the
+/// answer had begun to be written, and not where only its admission was heard
+/// of. A declaration the engine then refuses is sent again without, and that
+/// converts nothing either.
+#[test]
+fn a_lost_answers_prompt_is_declared_when_it_goes_on() {
+    use chat_harness::items::Cut;
+    let question = "the tide rises and falls twice a day. ".repeat(120);
+    for (at, refused) in [(ALL_TEXT, false), (CREATED, false), (ALL_TEXT, true)] {
+        let question = question.clone();
+        run(move || {
+            let (mock, core, _dir) = losing(
+                vec![whole("The tide turns "), whole("at noon.")],
+                &[(at, Cut::Abort)],
+                MockConfig {
+                    declared_prompt_cache: Some(chat_harness::supported_prompt_cache()),
+                    cached_prompt_price: Some((1, 4)),
+                    engine_prompt_tokens: Some(0),
+                    context_length: Some(262_144),
+                    balance: 100 * DEFAULT_ALLOCATION_CREDITS,
+                    ..MockConfig::default()
+                },
+            );
+            if refused {
+                mock.refuse_next_declared("cached_prefix_missing");
+            }
+            let (result, _, _) = ladder_turn(&core, &question);
+            result.expect("an answer");
+            let declares: Vec<bool> = mock
+                .items_bodies()
+                .iter()
+                .map(|b| b.get("cached_prefix").is_some())
+                .collect();
+            let expected: &[bool] = match (at == CREATED, refused) {
+                (true, _) => &[false, false],
+                (false, false) => &[false, true],
+                (false, true) => &[false, true, false],
+            };
+            assert_eq!(declares, expected);
+            assert_eq!(mock.declaration_mismatches(), 0);
+            assert_eq!(spends(&mock), expected.len());
+            assert_eq!(mock.issuance_debits(), 1, "converted once, to begin with");
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **A request that goes on and is refused, or cannot be sent, ends the
+/// attempts**: the answer so far is written.
+#[test]
+fn a_resume_that_is_refused_or_unsent_ends_the_attempts() {
+    use chat_harness::items::Cut;
+    for unsent in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::LongAnswer {
+                    requests: 9,
+                    fail_at: Some(2),
+                },
+                tampers: chat_harness::items::cuts(&[(
+                    chat_harness::items::At::Event(7),
+                    Cut::Abort,
+                )]),
+                ..MockConfig::default()
+            });
+            core.set_resume_ask_wait_for_test(std::time::Duration::from_millis(20));
+            with_account(&core);
+            if unsent {
+                core.test_fail_send_unsent_after(1);
+            }
+            let (result, _, _) = ladder_turn(&core, "Tell me everything.");
+            let result = result.expect("what arrived is written");
+            assert_eq!(result.content, long_answer(1));
+            assert!(result.truncated && result.continuable);
+            assert_eq!(spends(&mock), if unsent { 1 } else { 2 });
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **The caller is told while a turn is reconnecting, and always told that it
+/// stopped**: from the loss until the next stream is heard from, before any of
+/// its text, or until the turn ends, in whatever way it ends. A turn that does
+/// not go on says nothing of it.
+#[test]
+fn a_turn_says_it_is_reconnecting_until_it_goes_on_or_ends() {
+    use chat_harness::items::Cut;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending {
+        GoesOn,
+        GivesNothing,
+        NeverSettles,
+        TooLate,
+        Refused,
+        Unsent,
+        Header,
+        Nothing,
+    }
+    use Ending::*;
+    for ending in [
+        GoesOn,
+        GivesNothing,
+        NeverSettles,
+        TooLate,
+        Refused,
+        Unsent,
+        Header,
+        Nothing,
+    ] {
+        run(move || {
+            let text = if ending == Header {
+                format!("{}\n\nThe tide turns ", chat_harness::MIMICKED_HEADER)
+            } else {
+                "The tide turns ".to_string()
+            };
+            let mut scripts = vec![whole(&text), whole("at noon.")];
+            let mut lost = vec![(ALL_TEXT, Cut::Abort)];
+            match ending {
+                GivesNothing => lost.push((CREATED, Cut::Abort)),
+                Nothing => lost = vec![(CREATED, Cut::Abort); 2],
+                Refused => {
+                    scripts = Vec::new();
+                    lost = vec![(chat_harness::items::At::Event(7), Cut::Abort)];
+                }
+                _ => {}
+            }
+            let (_mock, core, _dir) = losing(
+                scripts,
+                &lost,
+                MockConfig {
+                    refund: if ending == NeverSettles {
+                        RefundMode::Fail
+                    } else {
+                        RefundMode::Succeed
+                    },
+                    chat: if ending == Refused {
+                        ChatBehavior::LongAnswer {
+                            requests: 9,
+                            fail_at: Some(2),
+                        }
+                    } else {
+                        MockConfig::default().chat
+                    },
+                    ..MockConfig::default()
+                },
+            );
+            match ending {
+                TooLate => core.test_sleep_through(std::time::Duration::from_secs(11 * 60)),
+                Unsent => core.test_fail_send_unsent_after(1),
+                _ => {}
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let result = core.runtime().block_on(core.chat_stream_reply(
+                "When is high tide?".into(),
+                MODEL.into(),
+                None,
+                None,
+                tx,
+            ));
+            assert_eq!(result.is_err(), ending == Nothing, "{ending:?}: {result:?}");
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+            let told: Vec<(usize, bool)> = events
+                .iter()
+                .enumerate()
+                .filter_map(|(i, event)| match event {
+                    ChatStreamEvent::Reconnecting(on) => Some((i, *on)),
+                    _ => None,
+                })
+                .collect();
+            if ending == Header {
+                assert_eq!(told, [], "{ending:?}");
+                return;
+            }
+            let [(began, true), (stopped, false)] = told[..] else {
+                panic!("{ending:?}: {events:?}");
+            };
+            assert_eq!(stopped, began + 1, "{ending:?}: nothing came meanwhile");
+            let after = &events[stopped + 1..];
+            if ending == GoesOn {
+                let (mut content, mut reasoning) = (String::new(), String::new());
+                after
+                    .iter()
+                    .for_each(|e| e.apply(&mut content, &mut reasoning));
+                assert_eq!(content, "at noon.");
+            } else {
+                assert!(after.is_empty(), "{ending:?}: {events:?}");
+            }
+        });
+    }
+}
+
+/// **An answer this app changed is written and not gone on from**: a header
+/// line taken out of it leaves another text than was generated. One lost
+/// before its first line can be judged has said nothing yet.
+#[test]
+fn a_lost_answer_under_a_header_line_is_not_gone_on_from() {
+    use chat_harness::items::Cut;
+    run(|| {
+        let headed = format!(
+            "{}\n\n{}",
+            chat_harness::MIMICKED_HEADER,
+            "The tides are turning. ".repeat(3)
+        );
+        let (mock, core, _dir) = losing(
+            vec![whole(&headed), whole("not asked for")],
+            &[(ALL_TEXT, Cut::Abort)],
+            MockConfig::default(),
+        );
+        let (result, content, _) = ladder_turn(&core, "When is high tide?");
+        let result = result.expect("what arrived is written");
+        assert_eq!(result.content, "The tides are turning. ".repeat(3));
+        assert_eq!(content, result.content);
+        assert!(result.truncated && !result.continuable);
+        assert_eq!(spends(&mock), 1);
+    });
+    run(|| {
+        let (mock, core, _dir) = losing(
+            vec![whole(chat_harness::MIMICKED_HEADER), whole("High at noon.")],
+            &[(HALF_TEXT, Cut::Abort)],
+            MockConfig::default(),
+        );
+        let (result, content, _) = ladder_turn(&core, "When is high tide?");
+        assert_eq!(result.expect("an answer").content, "High at noon.");
+        assert_eq!(content, "High at noon.");
+        assert_eq!(spends(&mock), 2);
     });
 }
 
@@ -13404,18 +14365,20 @@ fn a_failed_regeneration_still_settles_its_claim() {
 // A stream that ends without ever saying it is over
 // ===========================================================================
 
-/// **Partial data from a connection that stopped is not an answer.** Every byte
-/// is well-formed — this is not the mid-frame abort, which fails in the
-/// decoder — and the only thing missing is the upstream's claim to have
-/// finished. Read as a completion, the text persisted as whole.
+/// **Partial data from a connection that stopped is not a whole answer.** Every
+/// byte is well-formed (this is not the mid-frame abort, which fails in the
+/// decoder) and the only thing missing is the gateway's claim to have finished.
+/// What arrived is written as cut off, never as whole.
 #[test]
-fn a_stream_that_never_says_it_finished_writes_no_answer() {
+fn a_stream_that_never_says_it_finished_is_no_whole_answer() {
     run(|| {
         let (_mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::StreamingEndsWithoutDone,
             ..MockConfig::default()
         });
         with_account(&core);
+        // Too late to go on with by itself: one request, and its answer so far.
+        core.test_sleep_through(std::time::Duration::from_secs(11 * 60));
         let mut rx = core.subscribe_changes();
 
         let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
@@ -13425,36 +14388,25 @@ fn a_stream_that_never_says_it_finished_writes_no_answer() {
             (res, content)
         });
 
-        let err = res.expect_err("a stream that never finished is not an answer");
-        assert!(
-            matches!(err, AppError::Network { .. }),
-            "it is a transport failure — not a truncation, which needs a \
-             ceiling nobody reached; got {err:?}"
-        );
-        // The reader did watch text arrive. That is what makes the old
-        // behaviour tempting and wrong: the deltas were real, the answer was
-        // not finished, and nothing durable could have said so.
+        let result = res.expect("the turn ends with what arrived");
+        assert!(result.truncated && result.continuable, "never a whole one");
         assert!(!content.is_empty(), "the deltas reached the consumer");
+        assert_eq!(result.content, content);
 
         let space_id = only_space(&core);
         let messages = core
             .runtime()
             .block_on(core.get_space_messages(space_id.clone()))
             .expect("messages");
-        assert_eq!(messages.len(), 1, "only the user's turn; got {messages:?}");
-        assert_eq!(messages[0].role, eidola_app_core::PostRole::User);
+        assert_eq!(messages.len(), 2, "{messages:?}");
 
-        // The exchange is still forensically kept, attached to no action — the
-        // same shape every other "ran, wrote nothing" exit takes — and its row
-        // says why it is no answer: the upstream's `200` does not.
+        // The exchange's row says why the answer is not whole: the gateway's
+        // `200` does not.
         let rows = completion_rows(&core);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].response_status, Some(200));
-        assert_eq!(
-            rows[0].error.as_deref(),
-            Some(err.to_string().as_str()),
-            "the row states the ending"
-        );
+        let error = rows[0].error.as_deref().expect("the row states the ending");
+        assert!(error.contains("ended without finishing"), "{error}");
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(
@@ -22117,6 +23069,20 @@ mod local_stack;
 #[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
 fn local_cpu_stack_completes_a_paid_turn() {
     run(local_stack::paid_turn);
+}
+
+/// An answer lost between the gateway and the client, on the real stack.
+#[test]
+#[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
+fn local_cpu_stack_goes_on_with_lost_streams() {
+    run(local_stack::lost_streams);
+}
+
+/// The last of a stream lost there: its refund, or what follows a tool call.
+#[test]
+#[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
+fn local_cpu_stack_settles_lost_stream_ends() {
+    run(local_stack::lost_ends);
 }
 
 /// A summary response in flight can settle after archival even when reading

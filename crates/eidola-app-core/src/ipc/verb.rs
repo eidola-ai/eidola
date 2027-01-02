@@ -478,9 +478,9 @@ verbs! {
         space_id: Option<String>,
     } = "chat.stream" -> crate::ChatResult;
 
-    /// `AppCore::continue_stream` — continue an answer that stopped at its
-    /// length limit, streamed like `chat.stream`: the text being continued
-    /// first, then what the model adds.
+    /// `AppCore::continue_stream` — continue an answer that was cut off,
+    /// streamed like `chat.stream`: the text being continued first, then what
+    /// the model adds.
     ChatContinue { action_id: String } = "chat.continue" -> crate::ChatResult;
 
     /// `AppCore::tor_status` — what the answering process's Tor client is

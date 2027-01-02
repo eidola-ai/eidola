@@ -139,7 +139,7 @@ To target a specific backend (for instance, a local model or an external server)
 eidola chat -m llama3:latest@local "Explain this regex in plain English"
 ```
 
-If an answer stops at its length limit, `eidola` prints a warning with the exact command to continue it seamlessly:
+If an answer is cut off, at its length limit or because the connection was lost, `eidola` prints a warning with the exact command to continue it seamlessly:
 
 ```sh
 eidola chat --continue <post-id>

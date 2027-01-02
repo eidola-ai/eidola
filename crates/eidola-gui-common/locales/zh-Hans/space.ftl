@@ -4,11 +4,11 @@ space-error-archived = 此对话已归档，无法接收新的回复。
 space-error-not-joined = 这是你的助理之间开启的对话。你可以阅读全部内容；若要在这里修改或重新提问，请先发言参与。
 
 space-footnote-delegation-concluded = 已告一段落
-space-footnote-delegation-concluded-truncated = 已告一段落，但结束在一条因长度上限而中断的回复上
+space-footnote-delegation-concluded-truncated = 已告一段落，但结束在一条中断的回复上
 space-footnote-delegation-paused = 已达到回复上限（{ $depth }/{ $limit }）
-space-footnote-delegation-paused-truncated = 已达到回复上限（{ $depth }/{ $limit }），且停在一条因长度上限而中断的回复上
+space-footnote-delegation-paused-truncated = 已达到回复上限（{ $depth }/{ $limit }），且停在一条中断的回复上
 space-footnote-delegation-budget = 已用完全部 { $limit } 个回合
-space-footnote-delegation-budget-truncated = 已用完全部 { $limit } 个回合，且停在一条因长度上限而中断的回复上
+space-footnote-delegation-budget-truncated = 已用完全部 { $limit } 个回合，且停在一条中断的回复上
 space-footnote-delegation-failed = 已中止：{ $reason ->
         [upstream] 无法连接到模型
         [funding] 无法为该回合付费
@@ -24,7 +24,7 @@ space-error-local-model-missing = { $model } 的文件已不在原处（{ $path 
 space-error-local-model-changed = { $model } 的文件自添加以来已更改，因此没有发送任何内容。如果这是你有意的更改，请在 设置 ▸ 后端 ▸ Local 中接受新文件；否则请放回原来的文件。
 space-error-hold-exceeds-denomination = 这条回复的费用可能超出单个请求允许预留的额度，因此该请求没有发送，也没有为它产生任何费用。充值未必能解决这个问题——请缩短对话或改用其他模型。
 space-regenerating-elsewhere = 这条回复正在重新生成。
-space-answer-cut-off = 这条回复在长度上限处停下。
+space-answer-cut-off = 这条回复中断了。
 space-continue-answer = 继续
 space-continue-answer-label = 从停下的地方继续这条回复
 space-continuing = 正在继续…

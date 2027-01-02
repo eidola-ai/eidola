@@ -10373,10 +10373,9 @@ pub struct PostActionRow {
     pub action_type: ActionType,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
-    /// The upstream stopped this generation at its completion ceiling — the
-    /// durable fact behind the render's "this answer reached its length limit"
-    /// mark, which is why it is read here and not only carried on the live
-    /// turn's result.
+    /// This generation was cut off, rather than ending as the model was done — the
+    /// durable fact behind the render's "this answer was cut off" mark, which
+    /// is why it is read here and not only carried on the live turn's result.
     pub truncated: bool,
     /// Derived 0-based generation number of this (tip) action. The item's total
     /// generation count is `generation + 1`.

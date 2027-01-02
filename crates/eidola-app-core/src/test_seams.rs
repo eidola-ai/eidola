@@ -136,6 +136,13 @@ pub(crate) struct TestSeams {
     /// milliseconds, when a test has shortened it
     /// (`route::GATEWAY_STREAM_IDLE` otherwise).
     pub(crate) turn_stream_idle_ms: AtomicU64,
+    /// How far ahead the wall clock reads to a turn whose stream was lost, in
+    /// milliseconds: a computer that slept.
+    pub(crate) resume_clock_ahead_ms: AtomicI64,
+    /// The wait before each ask for a lost request's settlement, in
+    /// milliseconds, when a test has shortened it (`RESUME_SETTLE_ASKS`
+    /// otherwise).
+    pub(crate) resume_ask_ms: AtomicU64,
     /// How many clients [`Inner::build_client`] has built: the seam a test
     /// observes a fresh client per operation through.
     pub(crate) client_builds: AtomicU64,
@@ -183,6 +190,8 @@ impl Default for TestSeams {
             ) as u64),
             spend_recovery_timeout_ms: Default::default(),
             turn_stream_idle_ms: Default::default(),
+            resume_clock_ahead_ms: Default::default(),
+            resume_ask_ms: Default::default(),
             client_builds: Default::default(),
             fail_cache_key_cleanup: Default::default(),
             fail_account_writes: Default::default(),
