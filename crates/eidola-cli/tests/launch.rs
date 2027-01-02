@@ -149,7 +149,10 @@ exit 37"#,
     assert_eq!(asked.len(), 1);
     assert!(asked[0].starts_with("GET /v1/models/fixture@mock HTTP/1.1\r\n"));
     assert!(asked[0].contains(&format!("Bearer {KEY}")));
-    assert_eq!(home.path().read_dir().unwrap().count(), 1);
+    // The stand-in, and the empty folder OpenCode makes its database in.
+    assert_eq!(home.path().read_dir().unwrap().count(), 2);
+    let folder = own_folder(home.path(), "opencode");
+    assert_eq!(folder.read_dir().unwrap().count(), 0);
 }
 
 /// A limit the proxy does not publish is not given to the agent as one.
@@ -548,6 +551,46 @@ fn pi_is_given_its_provider_by_an_extension_and_its_own_conversations() {
         assert_eq!(args[options.len()..], ["--print", "--", given]);
     }
     assert_eq!(own.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn opencode_does_not_fetch_a_list_of_models() {
+    let home = tempfile::tempdir().unwrap();
+    install(
+        home.path(),
+        "opencode",
+        "opencode v2.5.1",
+        r#"echo "$OPENCODE_DISABLE_MODELS_FETCH""#,
+    );
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    let out = launch(home.path(), proxy.address)
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "0")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "1\n");
+}
+
+#[test]
+fn opencode_keeps_launched_conversations_in_a_database_of_the_launchers() {
+    let home = tempfile::tempdir().unwrap();
+    install(
+        home.path(),
+        "opencode",
+        "opencode v2.5.1",
+        r#"echo "$OPENCODE_DB"; echo "${XDG_DATA_HOME-unset}""#,
+    );
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    let out = launch(home.path(), proxy.address)
+        .env("OPENCODE_DB", "/theirs")
+        .output()
+        .unwrap();
+    let folder = own_folder(home.path(), "opencode");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{}/opencode.db\nunset\n", folder.display())
+    );
+    let mode = folder.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 /// What a stand-in for goose prints of how it was started.

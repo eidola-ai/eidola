@@ -133,6 +133,14 @@ Web search, viewing image files, plugins, analytics and the update check are off
 - goose does not send a model's earlier reasoning back to it, so each turn starts without the reasoning of the ones before. This can make answers worse on long tasks, and the part of each request priced as cached a little smaller.
 - goose's telemetry is off. Your extensions run as usual.
 
+**OpenCode** uses your own settings, which Eidola does not change, and only the model you launched. Launched conversations are kept in a file of their own, in `eidola-launch/opencode` beside Eidola's own data folder:
+
+- Your ordinary OpenCode does not list launched conversations, and a launched session does not list yours. Continued by your ordinary OpenCode, one would be sent to the provider of the next model you chose. Delete the folder to remove the launched ones.
+- Logins you have made in OpenCode 2 do not apply, so sign in again to any MCP server that needs it. If you still have a login file from OpenCode 1, OpenCode copies it into the new folder, but launched sessions do not use those providers.
+- OpenCode's request to `models.opencode.ai` for a list of models, which it makes each time it starts, is off.
+- OpenCode's own log, in its usual folder, records the text you give `--prompt`.
+- A conversation launched by an older version of Eidola is still in your ordinary OpenCode. To remove it, use `opencode session delete`.
+
 **pi** uses your own settings, extensions and logins from `~/.pi`, which Eidola does not change. The model is added for the session by a small extension that Eidola keeps in `eidola-launch/pi`, beside its own data folder:
 
 - Launched conversations are kept in that folder too, so your ordinary pi does not list them. pi continues a conversation whose model it cannot find with your default model, which would send it to that model's provider. Delete the folder to remove them.

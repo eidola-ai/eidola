@@ -100,7 +100,7 @@ impl Launch {
         match self.agent {
             Agent::Codex => codex::configure(&mut agent, &session),
             Agent::Goose => goose::configure(&mut agent, &session, &key)?,
-            Agent::Opencode => opencode::configure(&mut agent, &session),
+            Agent::Opencode => opencode::configure(&mut agent, &session)?,
             Agent::Pi => pi::configure(&mut agent, &session)?,
         }
         reach_directly(&mut agent, self.address);
