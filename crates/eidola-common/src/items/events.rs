@@ -22,13 +22,16 @@
 //! - **What.** Every token sampled since the last item given out, as text: the
 //!   segment's opening tag too, and each control token by its name. A cut inside
 //!   a message's or reasoning's text is that item's, as `incomplete`; the
-//!   unfinished item begins with the segment's first control token, or in a
-//!   header before any.
+//!   unfinished item begins with the segment's first control token and what the
+//!   format writes before it, or in a header before any.
 //! - **Empty.** Every item before it is finished and nothing has begun: a cut
 //!   right after a call, or after the end of reasoning. Given out only where it
 //!   makes the answer `continuable`.
 //! - **Token lengths** count every token of the text, control tokens included: a
-//!   request is priced by their number, and a declared prefix by the same.
+//!   request is priced by their number, and a declared prefix by the same. Where
+//!   no control token stands between a message and the raw text after it, a token
+//!   can hold some of both: the lengths of both up to the next control token are
+//!   then the message's, and the raw text's begin there.
 //! - **Taken back,** its control tokens are where the format's own grammar puts
 //!   them in the text, and nowhere else. Whatever leaves the grammar is
 //!   ordinary text, whatever it spells. Where that is not what was sampled, the

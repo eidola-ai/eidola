@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
-use eidola_common::items::Item;
 use eidola_common::items::events::Replay;
+use eidola_common::items::{Item, Request, prompt_tokens};
+use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::replay::Codec as _;
@@ -419,14 +420,24 @@ fn a_replay_covers_an_answer_that_went_on_from_a_call() {
                 {
                     continue;
                 }
-                let replay = first
-                    .checked
-                    .replay(&model, first.items.clone(), first.sent_back, &|| false)
-                    .expect("one that continues replays");
+                // DeepSeek's finished calls take no lengths.
+                let call = |item: &Item| matches!(item, Item::FunctionCall { .. });
+                let deepseek = model.codec().format() == PromptFormat::DeepSeekV41;
+                let untold = |items: &[Item]| deepseek && split && items.iter().any(call);
+                let replay =
+                    (first.checked).replay(&model, first.items.clone(), first.sent_back, &|| false);
+                assert_eq!(replay.is_none(), untold(&first.items), "{} {cut}", dev.id);
+                let Some(replay) = replay else {
+                    continue;
+                };
                 with_lengths += usize::from(replay.tokens.last().unwrap().is_some());
                 let next = continuing(&asked, &first.items, Some(&replay));
                 let held = [&prompt[..], &sampled[..cut]].concat();
                 assert_eq!(prepare(&model, &next).unwrap().0.request.prompt, held);
+                // And is priced for no fewer, beside what the format says of the tools.
+                let sent: Request = serde_json::from_value(next.clone()).unwrap();
+                let priced = prompt_tokens(&sent.input, sent.tools.as_deref());
+                assert!(priced + 400 >= held.len() as u64, "{} cut at {cut}", dev.id);
 
                 // Each of the turn's items before the unfinished one, as it was sent.
                 let before = &next["input"].as_array().unwrap()[1..first.items.len()];
@@ -440,7 +451,8 @@ fn a_replay_covers_an_answer_that_went_on_from_a_call() {
                     );
                     let continued = second.sent_back == SentBack::ToContinue;
                     let Some(replay) = replay else {
-                        assert!(!continued, "{}: cut at {cut}, then {to}", dev.id);
+                        let called = untold(&second.items);
+                        assert!(!continued || called, "{}: cut at {cut}, then {to}", dev.id);
                         continue;
                     };
                     let mut turn = asked.clone();
@@ -469,6 +481,42 @@ fn a_replay_covers_an_answer_that_went_on_from_a_call() {
             dev.id
         );
     }
+}
+
+/// An answer has no `replay` where a later request needs lengths of an item this one was
+/// sent without: nothing tells the client of them. Here the blank line before a block of
+/// calls was sampled in other tokens, which the raw text's lengths said; once the block is
+/// calls, they are those of the empty message before it.
+#[test]
+fn no_replay_where_an_item_sent_before_lacks_its_lengths() {
+    let model = DEEPSEEK.loaded();
+    let asked = asked();
+    let canonical = canonical(&model, &asked, "So.", "");
+    let bytes = |id: &u32| bytes_of(&model, *id).unwrap();
+    let added = |ids: &[u32]| ids.iter().position(|id| bytes(id).1).unwrap();
+    // The blank line is between the end of the reasoning and the block's first tag.
+    let line = added(&canonical) + 1;
+    let tag = line + added(&canonical[line..]);
+    let split: Vec<u32> = (canonical[line..tag].iter())
+        .flat_map(|id| bytes(id).0)
+        .map(|byte| ordinary(&model, &[byte]).unwrap())
+        .collect();
+    assert!(split.len() > tag - line);
+    let begun = [&canonical[..line], &split, &canonical[tag..tag + 4]].concat();
+    let first = read(&model, &asked, &begun).unwrap();
+    let replay = (first.checked)
+        .replay(&model, first.items.clone(), first.sent_back, &|| false)
+        .unwrap();
+    let mut next = continuing(&asked, &first.items, Some(&replay));
+    let input = next["input"].as_array_mut().unwrap();
+    let empty = json!({"type": "message", "role": "assistant", "content": ""});
+    input.insert(input.len() - 1, empty);
+    let second = read(&model, &next, &canonical[tag + 4..]).unwrap();
+    assert!(matches!(second.items[..], [Item::FunctionCall { .. }, ..]));
+    let replay = second
+        .checked
+        .replay(&model, second.items, second.sent_back, &|| false);
+    assert_eq!(replay, None);
 }
 
 /// What the check costs by the answer's length, its text in the tokenizer's own tokens

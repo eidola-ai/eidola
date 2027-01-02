@@ -89,11 +89,8 @@ impl PromptFormat {
     /// the node before it renders.
     pub const fn continues_unfinished(self) -> bool {
         match self {
-            PromptFormat::Qwen4 => true,
-            PromptFormat::MimoV26
-            | PromptFormat::DeepSeekV41
-            | PromptFormat::Qwen38
-            | PromptFormat::Qwen35 => false,
+            PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 => true,
+            PromptFormat::MimoV26 | PromptFormat::Qwen38 | PromptFormat::Qwen35 => false,
         }
     }
 
@@ -644,6 +641,17 @@ fn deepseek<J: JsonView>(request: &Conversation<'_, J>) -> Result<(), Refusal> {
     };
     let count = request.messages.len();
     let last = request.messages.last().and_then(role);
+    if request.unfinished {
+        // In the last message, or in one of its own after it.
+        let opener = match last {
+            Some("assistant") => count.checked_sub(2),
+            _ => count.checked_sub(1),
+        };
+        return match opener {
+            Some(at) if opens_a_turn(at) => Ok(()),
+            _ => Err(Refusal::new("messages", DEEPSEEK_CONTINUED)),
+        };
+    }
     match request.continuation {
         None if last == Some("assistant") || (count == 1 && last == Some("system")) => {
             Err(Refusal::new("messages", DEEPSEEK_ENDING))

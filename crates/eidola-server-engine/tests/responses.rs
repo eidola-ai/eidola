@@ -954,11 +954,17 @@ async fn a_cut_call_goes_on_from_the_ids_it_had() {
         let (mut unfinished, mut empty, mut lengths) = (0, 0, 0);
         for every in [usize::MAX, 3] {
             let ids = in_bytes(&model, &canonical, |at| at % every == 1);
+            // DeepSeek's finished calls take no lengths, so one replays only as it encodes.
+            let replays = |answer: &Answer| {
+                let deepseek = model.codec().format() == PromptFormat::DeepSeekV41;
+                !deepseek || every != 3 || called(&answer.items).is_empty()
+            };
             let mut uncut = Kept::default();
             uncut.join(&node.says(&ids, &asked).await);
             assert_eq!(called(&uncut.0).len(), 2);
             for cut in 1..ids.len() {
                 let case = format!("{} {every} cut {cut}", dev.id);
+                let mut exact = true;
                 let (mut kept, mut at, mut next) = (Kept::default(), 0, asked.clone());
                 for more in [cut, 5] {
                     if at + more >= ids.len() {
@@ -970,7 +976,8 @@ async fn a_cut_call_goes_on_from_the_ids_it_had() {
                     assert!(before.iter().all(|item| item["type"] != "unfinished"));
                     for item in part.items.iter().filter(|item| item["type"] == "message") {
                         let text = item["content"].as_str().unwrap();
-                        assert!(!text.contains('<'), "{case}: {text}");
+                        let tag = ["<tool_call>", "｜DSML｜"].iter().any(|t| text.contains(t));
+                        assert!(!tag, "{case}: {text}");
                     }
                     if last["type"] == "unfinished" {
                         unfinished += 1;
@@ -979,20 +986,34 @@ async fn a_cut_call_goes_on_from_the_ids_it_had() {
                         assert!(!before.iter().any(call), "{case}: {part:?}");
                     }
                     if part.continuable != Some(true) {
-                        // Half a character, and nothing else of this answer.
+                        // Half a character, what may yet open DeepSeek's block, or its
+                        // closing tag as far as a value spells it: nothing else of this
+                        // answer.
                         let bytes: Vec<u8> = (ids[..at + more].iter())
                             .flat_map(|id| token_of(&model, *id).0)
                             .collect();
-                        assert!(String::from_utf8(bytes).is_err(), "{case}: {part:?}");
+                        let begun = |text: String| {
+                            let deepseek = model.codec().format() == PromptFormat::DeepSeekV41;
+                            deepseek && ["\n", "\n\n", "\n\n<", "</｜DSML｜"].iter().any(|t| text.ends_with(t))
+                        };
+                        let held = String::from_utf8(bytes).map_or(true, begun);
+                        assert!(held, "{case}: {part:?}");
                         break;
                     }
-                    let replay = part.replay.as_ref().expect("it replays");
+                    let replay = part.replay.clone();
+                    assert_eq!(replay.is_some(), replays(&part), "{case}: {part:?}");
+                    exact &= replay.is_some();
+                    let replay = replay.unwrap_or_else(|| vec![None]);
                     lengths += usize::from(last["type"] == "unfinished" && replay.last().unwrap().is_some());
                     kept.join(&part);
                     at += more;
                     next = kept.going_on(&asked, 2000);
                     let held = [&start[..], &ids[..at]].concat();
-                    assert_eq!(prepared(&model, &next).0, held, "{case}");
+                    let sent = prepared(&model, &next).0;
+                    if exact {
+                        assert_eq!(sent, held, "{case}");
+                    }
+                    assert_eq!(read_as(&model, &sent), read_as(&model, &held), "{case}");
                 }
                 if at == 0 {
                     continue;
@@ -1000,7 +1021,8 @@ async fn a_cut_call_goes_on_from_the_ids_it_had() {
                 next["max_output_tokens"] = 2000.into();
                 let rest = node.says(&ids[at..], &next).await;
                 assert_eq!(rest.status, Status::Completed, "{case}");
-                assert!(rest.replay.is_some(), "{case}: {rest:?}");
+                assert_eq!(rest.replay.is_some(), replays(&rest), "{case}: {rest:?}");
+                exact &= rest.replay.is_some();
                 kept.join(&rest);
                 assert_eq!(called(&kept.0), called(&uncut.0), "{case}");
                 for kind in ["reasoning", "message"] {
@@ -1014,7 +1036,10 @@ async fn a_cut_call_goes_on_from_the_ids_it_had() {
                     input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "sun"}));
                 }
                 let held = [&start[..], &ids[..]].concat();
-                assert!(prompt(&model, &after).starts_with(&held), "{case}");
+                let sent = prompt(&model, &after);
+                assert!(sent.starts_with(&held) || !exact, "{case}");
+                let (sent, held) = (read_as(&model, &sent), read_as(&model, &held));
+                assert_eq!(sent[..held.len()], held, "{case}");
             }
         }
         eprintln!("{}: {unfinished} unfinished, {empty} empty, {lengths} with lengths", dev.id);

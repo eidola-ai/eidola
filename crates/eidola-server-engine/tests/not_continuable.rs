@@ -451,7 +451,7 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
     }
     // Nor does it say so of an answer that could be: what it went on to give out is not
     // what was sampled, or was held when it ended, or is in a block where a format takes
-    // none back.
+    // none back, or reads as one that was given out as text.
     if asked.get("stop").is_some() || whole.flushed {
         return;
     }
@@ -460,8 +460,12 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         PromptFormat::DeepSeekV41 => "<｜DSML｜ calls>",
         _ => "<tool_call>",
     };
-    let block = |item: &Value| item["type"] == "function_call" || item.to_string().contains(open);
+    let text = |item: &Value| item["type"] != "function_call" && item.to_string().contains(open);
+    let block = |item: &Value| item["type"] == "function_call" || text(item);
+    // Qwen4 reads a block by its tokens, so its text is no block.
+    let by_text = model.codec().format() != PromptFormat::Qwen4;
     let lost = (items.iter().any(block) && !takes_unfinished(asked["model"].as_str().unwrap()))
+        || (items.iter().any(text) && by_text)
         || prompt(model, &resuming(asked, items)).map(|ids| read_as(model, &ids))
             != Ok(sampled.clone());
     assert!(lost, "a needless event {warning}: {}", case());
