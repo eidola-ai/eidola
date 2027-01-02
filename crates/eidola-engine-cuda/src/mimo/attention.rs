@@ -315,6 +315,9 @@ impl Attention {
             return Ok(());
         }
         check_view_contract(shape, layer, num_qo_heads, partials)?;
+        if shape.windowed {
+            return Err(CudaError::new("attention: this image splits no windows"));
+        }
         let s = gpu.stream();
         let family = if shape.split {
             &self.split
