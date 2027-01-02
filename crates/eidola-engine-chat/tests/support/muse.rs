@@ -209,10 +209,10 @@ impl Answer {
                     status: None,
                     tokens: None,
                 }),
-                Part::Message => self.items.push(Item::Message {
+                Part::Message(phase) => self.items.push(Item::Message {
                     role: Role::Assistant,
                     content: Content::Text(String::new()),
-                    phase: None,
+                    phase,
                     status: None,
                     tokens: None,
                 }),

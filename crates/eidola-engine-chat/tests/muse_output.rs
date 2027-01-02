@@ -41,7 +41,7 @@ fn shown(text: &str, tools: Option<&Json>, cause: StopCause) -> (String, FinishR
         for part in parts {
             match part {
                 Part::Reasoning => out.push_str("[R "),
-                Part::Message => out.push_str("[M "),
+                Part::Message(_) => out.push_str("[M "),
                 Part::Text(text) => out.push_str(&text),
                 Part::End(None) => out.push(']'),
                 Part::End(Some(Phase::Commentary)) => out.push_str("]c"),
@@ -63,6 +63,32 @@ fn shown(text: &str, tools: Option<&Json>, cause: StopCause) -> (String, FinishR
         out.push_str(&format!("[U {text}]"));
     }
     (out, finished.reason)
+}
+
+/// A message says what it is as it begins, so that one whose end never comes can be sent
+/// back as that.
+#[test]
+fn a_message_says_what_it_is_before_its_text() {
+    for (header, phase) in [
+        (" to=commentary", Some(Phase::Commentary)),
+        (" to=user", Some(Phase::FinalAnswer)),
+        (" to=nobody", None),
+        ("", None),
+    ] {
+        let mut parser = parser(None);
+        let begins = written(&format!("{header}<|message|>Hi"), None);
+        let parts = begins
+            .iter()
+            .flat_map(|id| parser.push_token(tokenizer(), *id).unwrap());
+        let parts: Vec<Part> = parts.collect();
+        assert_eq!(
+            parts,
+            [Part::Message(phase), Part::Text("Hi".into())],
+            "{header:?}"
+        );
+        // What nothing says is what cannot be sent back either.
+        assert_eq!(parser.is_severed(), phase.is_none(), "{header:?}");
+    }
 }
 
 fn call(name: &str, arguments: &str) -> String {

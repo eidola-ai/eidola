@@ -49,8 +49,9 @@ use super::{EOM, EOT, MESSAGE, START, grammar};
 pub enum Part {
     /// A reasoning item begins.
     Reasoning,
-    /// A message begins.
-    Message,
+    /// A message begins: as what, where it is to a recipient that says so. One whose end
+    /// never comes is sent back as that.
+    Message(Option<Phase>),
     /// More of the item that began last, or that the prompt continues.
     Text(String),
     /// That item ends: of a message, as what.
@@ -330,11 +331,10 @@ impl OutputParser {
             return;
         }
         if !std::mem::replace(&mut self.begun, true) {
-            let reasoning = self.state == State::Body(Body::Reasoning);
-            out.push(if reasoning {
-                Part::Reasoning
-            } else {
-                Part::Message
+            out.push(match self.state {
+                State::Body(Body::Reasoning) => Part::Reasoning,
+                State::Body(Body::Said(phase)) => Part::Message(Some(phase)),
+                _ => Part::Message(None),
             });
             self.raw.clear();
         }
@@ -572,10 +572,11 @@ fn stray_phase(turn: bool) -> Phase {
 /// Gives out `text` as a message, unless it is blank.
 fn stray(text: &str, turn: bool, out: &mut Vec<Part>) {
     if !text.trim().is_empty() {
+        let phase = Some(stray_phase(turn));
         out.extend([
-            Part::Message,
+            Part::Message(phase),
             Part::Text(text.to_string()),
-            Part::End(Some(stray_phase(turn))),
+            Part::End(phase),
         ]);
     }
 }
