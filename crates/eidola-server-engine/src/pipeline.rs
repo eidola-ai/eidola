@@ -240,7 +240,7 @@ pub fn prepare_checked(
                     render_deepseek(messages, tools, parse_tools, continuation, thinks)?
                 }
                 TextPrompt::Qwen(template) => {
-                    render_qwen(template, messages, tools, parse_tools, thinks)?
+                    render_qwen(template, messages, tools, parse_tools, continuation, thinks)?
                 }
             };
             let tokens = tokenizer
@@ -531,16 +531,19 @@ pub fn qwen_options(thinks: Option<Thinks>) -> qwen::RenderOptions {
 }
 
 /// A Qwen model: its template over the request (string tool-call arguments decoded by
-/// the template's own rule), opening a new assistant turn, and its output parsed in the
-/// template's format. The template trims the field a continuation would continue, so none
-/// of its answers is continuable, and the shared rules refuse a continuation.
+/// the template's own rule), opening a new assistant turn, or for a continuation going on
+/// from that prompt with the final message's texts as they were sent, up to the field it
+/// continues; and its output parsed in the template's format, from there. The thinking
+/// setting renders on a continuation too, so it must be the one the answer began under.
 fn render_qwen(
     template: &qwen::ChatTemplate,
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    continuation: Option<ContinueField>,
     thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
+    let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let schemas = if parse_tools {
         tools.as_ref().map(ToolSchemas::from_tools)
     } else {
@@ -548,14 +551,24 @@ fn render_qwen(
     };
     let options = qwen_options(thinks);
     let input = ChatInput { messages, tools };
-    let prompt = template
-        .render_prompt(&input, &options)
-        .map_err(|e| ApiError::invalid(e.to_string()))?;
     let output = match template.kind() {
         qwen::TemplateKind::Qwen3_8 => OutputConfig::qwen3_8(options.enable_thinking, schemas),
         qwen::TemplateKind::Qwen3_5 => OutputConfig::qwen3_5(options.enable_thinking, schemas),
     };
-    Ok((prompt, output))
+    Ok(match continuation {
+        None => (
+            template.render_prompt(&input, &options).map_err(invalid)?,
+            output,
+        ),
+        Some(field) => {
+            let continued = template
+                .render_continued(&input, &options, field)
+                .map_err(invalid)?;
+            let existing = &continued.prompt.text()[continued.field];
+            let output = output.continuing_after(field.field(), existing);
+            (continued.prompt, output)
+        }
+    })
 }
 
 /// Qwen4's encoder options for a request's thinking setting: the format's request
@@ -618,8 +631,7 @@ pub enum RenderedAnswer {
 /// Renders `messages`, which end with an answer, as a prompt of `model`'s that holds the
 /// answer does, with the same `tools` and thinking setting: as an earlier turn, nothing
 /// after it; or, with a `continuation`, as the last, open at the end of that field, which is
-/// what [`prepare`] renders for a request that continues it. A format that continues no
-/// message refuses one.
+/// what [`prepare`] renders for a request that continues it.
 pub fn render_answer(
     model: &LoadedModel,
     messages: Json,
@@ -627,17 +639,13 @@ pub fn render_answer(
     reasoning_effort: Option<ReasoningEffort>,
     continuation: Option<ContinueField>,
 ) -> Result<RenderedAnswer, ApiError> {
-    let format = model.codec().format();
-    if continuation.is_some() && !format.continues_messages() {
-        return Err(ApiError::Internal("the format continues no message"));
-    }
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let thinking = Thinking {
         reasoning_effort,
         continuation,
     };
     let continuing = continuation.map(|field| field.field());
-    let thinks = prompt_rules::thinking(format, thinking)
+    let thinks = prompt_rules::thinking(model.codec().format(), thinking)
         .map_err(|refusal| ApiError::invalid(refusal.to_string()))?;
     let mut input = ChatInput { messages, tools };
     Ok(match model.codec() {
@@ -672,7 +680,12 @@ pub fn render_answer(
                         add_generation_prompt: false,
                         ..qwen_options(thinks)
                     };
-                    template.render_prompt(&input, &options)
+                    match continuation {
+                        None => template.render_prompt(&input, &options),
+                        Some(field) => template
+                            .render_continued(&input, &options, field)
+                            .map(|continued| continued.prompt),
+                    }
                 }
             }
             .map_err(invalid)?,

@@ -102,7 +102,7 @@ fn expected_output(tokens: &[u32], finish: FinishReason) -> (ChatDelta, &'static
     (all, reason.as_str())
 }
 
-api_suite!(&QWEN4, continues: true);
+api_suite!(&QWEN4);
 
 // ---------------------------------------------------------------------------------------
 // The served model.

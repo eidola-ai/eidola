@@ -273,24 +273,6 @@ fn qwen35_thinks_only_when_asked() {
         (d.reasoning_content.as_str(), d.content.as_str()),
         ("R\n", "\n\nThe answer")
     );
-    let mut p = parser_for(ChatFormat::Qwen3_5, None, false);
-    p.push_text("The answer");
-    p.finish(StopCause::MaxTokens);
-    assert!(!p.resumes_exactly());
-}
-
-/// A Qwen3.8 response is never continued from what it gave out.
-#[test]
-fn never_resumes_exactly() {
-    for chunks in [&["thinking about"][..], &["R\n</think>\n\nThe answer"]] {
-        let mut p = parser(None, false);
-        for c in chunks {
-            p.push_text(c);
-        }
-        p.finish(StopCause::MaxTokens);
-        assert!(!p.resumes_exactly());
-        assert!(!p.resumes_exactly_as_tokens(&[]));
-    }
 }
 
 const FRAGMENTS: &[&str] = &[

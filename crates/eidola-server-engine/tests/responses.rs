@@ -615,11 +615,11 @@ async fn an_answer_cut_off_says_why() {
     }
 }
 
-/// Where a format continues an answer, the one cut off and sent back `incomplete` goes on
-/// as output item 0, whose `replay` covers the whole of it.
+/// An answer cut off and sent back `incomplete` goes on as output item 0, whose `replay`
+/// covers the whole of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continued_item_is_the_first_output_item() {
-    for dev in continuing_models() {
+    for dev in MODELS {
         let model = dev.loaded();
         let node = scripted(dev, Duration::ZERO, 1).await;
         let mut asked = request(dev, vec![message("user", "What of the weather?")]);
@@ -679,12 +679,6 @@ async fn a_continued_item_is_the_first_output_item() {
     }
 }
 
-/// The models whose format continues a message.
-fn continuing_models() -> impl Iterator<Item = &'static DevModel> {
-    let continues = |dev: &&DevModel| dev.loaded().codec().format().continues_messages();
-    MODELS.into_iter().filter(continues)
-}
-
 /// An answer as a client keeps it while it goes on: its items, each with its `tokens`.
 #[derive(Clone, Default)]
 struct Kept(Vec<Value>);
@@ -735,7 +729,7 @@ fn prepared(model: &LoadedModel, body: &Value) -> (Vec<u32>, Vec<std::ops::Range
 async fn a_cut_answer_goes_on_from_the_ids_it_had() {
     const REASONING: &str = "\n  First:\n\n    x = [\n  ";
     const TEXT: &str = "\n\n```\nx = [\n\n\n  ]\n```\n</thin über 東京 🚀  \n";
-    futures_util::future::join_all(continuing_models().map(|dev| async move {
+    futures_util::future::join_all(MODELS.map(|dev| async move {
         let model = dev.loaded();
         let node = scripted(dev, Duration::ZERO, 1).await;
         let encode = |text: &str| match model.codec() {
@@ -816,6 +810,96 @@ async fn a_cut_answer_goes_on_from_the_ids_it_had() {
     .await;
 }
 
+/// **An answer cut before any text was given out does not continue**, whatever its
+/// setting: what it held back is not in what is sent back. Sent back all the same, as an
+/// empty reasoning, it is the prompt it was given to where that opened the reasoning;
+/// where it did not, as Qwen3.5's with no setting, the request is for a reasoning, and it
+/// opens one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_cut_before_any_text_does_not_continue() {
+    for dev in MODELS {
+        let model = dev.loaded();
+        let format = model.codec().format();
+        let qwen3 = matches!(format, PromptFormat::Qwen38 | PromptFormat::Qwen35);
+        let node = scripted(dev, Duration::ZERO, 1).await;
+        let mut empty = 0;
+        for effort in [None, Some("none"), Some("high")] {
+            let mut asked = request(dev, vec![message("user", "What of the weather?")]);
+            match effort {
+                Some(effort) => asked["reasoning_effort"] = effort.into(),
+                None => _ = asked.as_object_mut().unwrap().remove("reasoning_effort"),
+            }
+            // Tags, each as its token and spelled, and half a character.
+            for text in ["</think>", "<think>", "<tool_call>", "ü"] {
+                let token = match model.codec() {
+                    Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+                    Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
+                };
+                for mut ids in [token, spelled(&model, text)] {
+                    if text == "ü" {
+                        ids = spelled(&model, text)[..1].to_vec();
+                    }
+                    let more = spelled(&model, "So.");
+                    for cut in 1..=ids.len() {
+                        asked["max_output_tokens"] = cut.into();
+                        let whole = [&ids[..], &more].concat();
+                        let answer = node.says(&whole, &asked).await;
+                        let gave = |item: &Value| item["content"].as_str() != Some("");
+                        if answer.items.iter().any(gave) {
+                            continue;
+                        }
+                        empty += 1;
+                        let case = format!("{} {effort:?} {text:?} cut {cut}", dev.id);
+                        assert_eq!(answer.continuable, Some(false), "{case}");
+                    }
+                }
+            }
+
+            if effort == Some("none") || !qwen3 {
+                continue;
+            }
+            let (start, _) = prepared(&model, &asked);
+            let mut next = asked.clone();
+            let nothing = json!({"type": "reasoning", "content": "", "status": "incomplete"});
+            next["input"].as_array_mut().unwrap().push(nothing);
+            let (sent, _) = prepared(&model, &next);
+            if (format, effort) == (PromptFormat::Qwen35, None) {
+                asked["reasoning_effort"] = "high".into();
+                assert_eq!(sent, prepared(&model, &asked).0);
+                assert_ne!(sent, start);
+            } else {
+                assert_eq!(sent, start, "{} {effort:?}", dev.id);
+            }
+        }
+        eprintln!("{}: {empty} cuts gave nothing out", dev.id);
+        assert!(empty > 0 || !qwen3, "{}", dev.id);
+    }
+}
+
+/// **An answer that went on and composes with the text before its cut does not go on
+/// again**, on the models whose tokenizer composes a prompt's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_composes_across_its_cut_does_not_go_on_again() {
+    for dev in [&QWEN, &QWEN35] {
+        let model = dev.loaded();
+        let node = scripted(dev, Duration::ZERO, 1).await;
+        for (second, composes) in [("\u{301}s", true), (" \u{301}s", false)] {
+            let mut asked = request(dev, vec![message("user", "Where?")]);
+            asked["reasoning_effort"] = "none".into();
+            let first = spelled(&model, "A cafe");
+            let second = spelled(&model, second);
+            let ids = [first.clone(), second.clone(), plainly(&model)].concat();
+            asked["max_output_tokens"] = first.len().into();
+            let cut = node.says(&ids, &asked).await;
+            assert_eq!(cut.continuable, Some(true), "{}", dev.id);
+            let mut next = continuing(&asked, &cut);
+            next["max_output_tokens"] = second.len().into();
+            let again = node.says(&ids[first.len()..], &next).await;
+            assert_eq!(again.continuable, Some(!composes), "{} {second:?}", dev.id);
+        }
+    }
+}
+
 /// **Over the model's own executor a cut answer goes on as if it had not been cut**, under
 /// the request's seed: in the reasoning and in the text, its prompt and what it gave so
 /// far declared cached, which the node then holds.
@@ -824,7 +908,7 @@ async fn a_cut_answer_ends_as_the_uncut_one(temperature: f64, keys: u8) {
     // A declaration covers whole quanta: the second ends just inside the answer.
     const QUANTUM: usize = eidola_common::engine_protocol::CACHED_PREFIX_QUANTUM as usize;
     let mut key = keys;
-    for dev in continuing_models() {
+    for dev in MODELS {
         let model = dev.loaded();
         let node = dev.start(&[]).await;
         let mut went_on = 0;
@@ -1060,18 +1144,12 @@ async fn whether_an_answer_continues_is_the_decoders_verdict() {
             limited["max_output_tokens"] = (answer.usage.output_tokens - 1).into();
             let answer = node.agrees(&model, &vec![a; 1024], &limited).await;
             assert_eq!(answer.reason, Some(IncompleteReason::MaxOutputTokens));
-            let continues = model.codec().format().continues_messages();
-            assert_eq!(answer.continuable, Some(continues), "{} {room}", dev.id);
+            assert_eq!(answer.continuable, Some(true), "{} {room}", dev.id);
         }
 
-        let continues = model.codec().format().continues_messages();
-        assert_eq!(
-            verdicts.contains_key(&Some(true)),
-            continues,
-            "{} {verdicts:?}",
-            dev.id
-        );
-        assert!(verdicts.contains_key(&Some(false)) && verdicts.contains_key(&None));
+        for verdict in [Some(true), Some(false), None] {
+            assert!(verdicts.contains_key(&verdict), "{} {verdicts:?}", dev.id);
+        }
     }))
     .await;
 }
@@ -1116,11 +1194,7 @@ async fn an_answer_the_drain_cuts_continues_elsewhere() {
         limited["max_output_tokens"] = generated.into();
         let verdict = other.decoder_verdict(&model, &ids, cut.usage.output_tokens, &limited);
         assert_eq!(cut.continuable, verdict, "{}", dev.id);
-        let continues = model.codec().format().continues_messages();
-        assert_eq!(cut.continuable, Some(continues), "{}", dev.id);
-        if !continues {
-            return;
-        }
+        assert_eq!(cut.continuable, Some(true), "{}", dev.id);
         let next = continuing(&asked, &cut);
         let held = [prompt(&model, &asked), ids[..generated].to_vec()].concat();
         assert_eq!(
@@ -1148,7 +1222,6 @@ fn read_text(model: &LoadedModel, ids: &[u32]) -> String {
 async fn an_answer_that_is_not_checked_still_continues() {
     futures_util::future::join_all(MODELS.map(|dev| async move {
         let model = dev.loaded();
-        let continues = Some(model.codec().format().continues_messages());
         let node = scripted_within(dev, Duration::from_micros(300), 1, 1 << 16).await;
         let mut asked = request(dev, vec![message("user", "Hello?")]);
         asked["reasoning_effort"] = "none".into();
@@ -1156,19 +1229,19 @@ async fn an_answer_that_is_not_checked_still_continues() {
         let ids = spelled(&model, "So on and on and on.");
         let checked = node.agrees(&model, &ids, &asked).await;
         assert!(checked.replay.is_some(), "{} {checked:?}", dev.id);
-        assert_eq!(checked.continuable, continues, "{}", dev.id);
+        assert_eq!(checked.continuable, Some(true), "{}", dev.id);
 
         let busy = node.node.checks.clone().acquire_owned().await.unwrap();
         let waited = node.agrees(&model, &ids, &asked).await;
         assert_eq!(waited.replay, None, "{}", dev.id);
-        assert_eq!(waited.continuable, continues, "{}", dev.id);
+        assert_eq!(waited.continuable, Some(true), "{}", dev.id);
         drop(busy);
 
         let mut tooled = asked.clone();
         tooled["tools"][0]["description"] = " ".repeat(items::CHECKED_TOOLS_BYTES).into();
         let unkept = node.agrees(&model, &ids, &tooled).await;
         assert_eq!(unkept.replay, None, "{}", dev.id);
-        assert_eq!(unkept.continuable, continues, "{}", dev.id);
+        assert_eq!(unkept.continuable, Some(true), "{}", dev.id);
     }))
     .await;
 }

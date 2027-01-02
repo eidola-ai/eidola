@@ -18982,12 +18982,12 @@ impl TurnPrep {
     fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
         // A continuation carries the setting its answer began under: MiMo's
         // template renders none on a continuation (its prompt ends inside the
-        // final message), while DeepSeek's encoder still picks the generation
-        // header by it, and Qwen4's also writes it in the system turn. Each
-        // node refuses one that turns reasoning off while the reasoning is
-        // what is continued. An answer begun with reasoning off should have
-        // none to continue; where a server gave some anyway,
-        // its continuation is sent without a setting.
+        // final message), while DeepSeek's and the Qwen formats still pick the
+        // generation header by it, and Qwen3.8 and Qwen4 write it in the system
+        // turn. Each node refuses one that turns reasoning off while the
+        // reasoning is what is continued. An answer begun with reasoning off
+        // should have none to continue; where a server gave some anyway, its
+        // continuation is sent without a setting.
         let continues_reasoning = self.context.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
@@ -19273,14 +19273,6 @@ impl TurnPrep {
         u64::from(self.hold.max_completion_tokens).max(reported)
     }
 
-    /// A known format must allow the request that would resume the answer.
-    /// With older catalogs or unknown formats, defer to the engine's verdict.
-    fn format_allows_continuation(&self) -> bool {
-        self.route
-            .prompt_format()
-            .is_none_or(eidola_common::prompt_rules::PromptFormat::continues_messages)
-    }
-
     /// Whether this turn's requests offer the model any tool. A call cut off
     /// at its ceiling can never be continued, in any format.
     fn offers_tools(&self) -> bool {
@@ -19305,7 +19297,7 @@ impl TurnPrep {
     /// Only paid Eidola turns continue automatically. A direct engine gets the
     /// whole limit up front and can still offer manual continuation.
     fn continues_automatically(&self) -> bool {
-        self.route.upstream.pricing().is_some() && self.format_allows_continuation()
+        self.route.upstream.pricing().is_some()
     }
 
     /// Whether an answer that just stopped at its ceiling, exactly
@@ -20046,14 +20038,7 @@ impl TurnPrep {
                         .pricing()
                         .map(|_| (answer.credits + this_credits) as i64),
                     ending: if truncated {
-                        db::Ending::Truncated {
-                            // Never offer a continuation that paid prompt
-                            // preflight would refuse. Direct engines decide
-                            // for themselves.
-                            resumable: resumable
-                                && (self.route.upstream.pricing().is_none()
-                                    || self.format_allows_continuation()),
-                        }
+                        db::Ending::Truncated { resumable }
                     } else {
                         db::Ending::Finished
                     },
@@ -22504,12 +22489,11 @@ pub(crate) fn ladder_ceiling(
 }
 
 /// Every other paid request asks for what is left of the declared limit once
-/// `generated` is produced: one in a format that starts there, as every format
-/// that cannot resume an answer does, and one that offers tools, since a call
-/// cut off partway is resumed in no format. If that would exceed one standard token, use the
-/// highest public rung that fits. As in [`ladder_ceiling`], leave an oversized
-/// minimum rung for the normal funding checks. Neither choice consults the
-/// wallet.
+/// `generated` is produced: one in a format that starts there, and one that
+/// offers tools, since a call cut off partway is resumed in no format. If that
+/// would exceed one standard token, use the highest public rung that fits. As
+/// in [`ladder_ceiling`], leave an oversized minimum rung for the normal
+/// funding checks. Neither choice consults the wallet.
 pub(crate) fn whole_limit_ceiling(
     limit: u32,
     prompt: eidola_common::pricing::Prompt,
@@ -22915,15 +22899,15 @@ mod ceiling_and_continuation_tests {
         assert_eq!(ladder_ceiling(32_768, counted(10), &unpriced, 0), 32_768);
     }
 
-    /// A turn whose answers cannot be continued asks for its whole declared
-    /// limit, where the ladder would start low and continue: on the shipped
+    /// A turn that does not start below its model's limit asks for the whole of
+    /// it, where the ladder would start low and continue: on the shipped
     /// Qwen3.8-27B row any prompt in its window holds under one standard
     /// token at 65,536, so every request asks for all of it. A hold past one
     /// standard token steps down by the ladder's own fit, to the highest rung
     /// that fits, keeping the lowest whatever it holds; a flat or unpriceable
     /// model asks for its whole limit.
     #[test]
-    fn a_turn_that_cannot_continue_asks_for_its_whole_limit_fitted_under_a_standard_token() {
+    fn a_whole_limit_is_asked_for_fitted_under_a_standard_token() {
         let mut qwen38 = ChargePricing::per_token(150_000, Some(37_500), 2_200_000);
         qwen38.context_length = 262_144;
         assert_eq!(ladder_ceiling(65_536, counted(100), &qwen38, 0), 8_192);
@@ -28529,16 +28513,11 @@ mod tests {
             );
         }
 
-        // Continuation: accepted on MiMo-V2.6, DeepSeek-V4.1 and Qwen4, refused
-        // on Qwen3.8 and Qwen3.5; turning off reasoning while continuing
-        // reasoning is refused on each that accepts one.
+        // Continuation: accepted on every format, where it does not turn off
+        // the reasoning it continues.
         let begun = json!({"type": "reasoning", "content": "thought", "status": "incomplete"});
         let continued = build(json!([says("user", "hi"), begun]), Value::Null);
-        for format in [
-            PromptFormat::MimoV26,
-            PromptFormat::DeepSeekV41,
-            PromptFormat::Qwen4,
-        ] {
+        for format in PromptFormat::ALL {
             assert!(
                 preflight_eidola_prompt(format, &continued).is_ok(),
                 "{format:?}"
@@ -28551,11 +28530,6 @@ mod tests {
                 err.to_string().contains("reasoning_effort"),
                 "{format:?}: {err}"
             );
-        }
-        for format in [PromptFormat::Qwen35, PromptFormat::Qwen38] {
-            let err =
-                preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
-            assert!(err.to_string().contains("status"), "{format:?}: {err}");
         }
         // No format goes on from an unfinished item yet.
         let raw = json!({"type": "unfinished", "content": "<tool_call>"});

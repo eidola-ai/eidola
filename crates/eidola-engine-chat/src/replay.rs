@@ -361,7 +361,9 @@ pub fn asked_by<C: Codec>(
     None
 }
 
-/// How many of `ids` spell the start of `text`, control tokens by their names.
+/// How many of `ids` spell the start of `text`, control tokens by their names. One that
+/// spells the end of it and more is counted: the last of `text` and what was written after it
+/// may encode to one token, in the place of the one that ends `text` alone.
 fn spelled<C: Codec>(codec: &C, ids: &[u32], text: &str) -> usize {
     let mut left = text.as_bytes();
     ids.iter()
@@ -369,7 +371,10 @@ fn spelled<C: Codec>(codec: &C, ids: &[u32], text: &str) -> usize {
             let rest = codec
                 .token(id)
                 .filter(|_| !left.is_empty())
-                .and_then(|(bytes, _)| left.strip_prefix(bytes));
+                .and_then(|(bytes, _)| {
+                    let past = bytes.starts_with(left).then_some(&[][..]);
+                    past.or_else(|| left.strip_prefix(bytes))
+                });
             rest.inspect(|rest| left = rest).is_some()
         })
         .count()
