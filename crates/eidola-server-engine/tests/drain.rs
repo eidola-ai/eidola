@@ -582,11 +582,13 @@ fn child_node_stopped_by_sigterm() {
         ..
     } = parts(config, 4, Pace::stepping());
     // Only the router may keep the engine running, so it stops once serving ends.
+    let cleared = engine.cleared();
     drop((engine, state));
     let result = eidola_server_engine::run(
         "127.0.0.1:0".parse().unwrap(),
         router,
         engine_stopped,
+        cleared,
         drain,
         eidola_server_engine::os_shutdown_signal(),
         |addr| {

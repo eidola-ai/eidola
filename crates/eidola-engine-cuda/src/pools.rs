@@ -17,6 +17,7 @@ use eidola_engine::executor::{Maintenance, Slot, StepInput};
 use eidola_engine::kv_cipher::KvNonce;
 use eidola_engine::secret::KvKey;
 
+use crate::host_zero::zero_host;
 use crate::memory::{Alloc, CipherRange, DeviceMemory, HostAlloc};
 use crate::{CudaError, Result, narrow};
 
@@ -351,7 +352,7 @@ impl Pools {
     pub unsafe fn scrub_host(&mut self) {
         for h in self.host_kv.iter().flatten().chain(&self.host_states) {
             // SAFETY: the whole host allocation; the caller's.
-            unsafe { std::ptr::write_bytes(h.ptr, 0, h.bytes) };
+            unsafe { zero_host(h.ptr, h.bytes) };
         }
         for flags in &mut self.host_kv_encrypted {
             flags.fill(false);

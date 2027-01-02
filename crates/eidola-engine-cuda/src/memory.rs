@@ -383,7 +383,7 @@ impl DeviceMemory for GpuMemory {
         }?;
         let base = mem.as_mut_ptr()?;
         // SAFETY: the allocation just made.
-        unsafe { std::ptr::write_bytes(base, 0, bytes.max(1)) };
+        unsafe { crate::host_zero::zero_host(base, bytes.max(1)) };
         Ok((base, Box::new(mem)))
     }
 

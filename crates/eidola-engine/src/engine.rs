@@ -416,6 +416,12 @@ impl<E: Executor> Engine<E> {
         &self.exec
     }
 
+    /// Has the executor zero what it holds of any request ([`Executor::clear`]), for a
+    /// process about to end. The engine runs nothing afterwards.
+    pub fn clear(&mut self) -> Result<bool, ExecutorError> {
+        self.exec.clear()
+    }
+
     /// The KV manager (tests check invariants through this).
     pub fn kv(&self) -> &KvManager {
         &self.kv

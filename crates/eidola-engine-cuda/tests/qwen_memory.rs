@@ -178,7 +178,7 @@ fn nothing_of_a_request_is_left_in_any_allocation() {
     };
     leftovers::nothing_is_left(
         &make,
-        &|ex: &mut Ex| ex.scrub_all().expect("the scrub"),
+        &|ex: &mut Ex| assert!(ex.clear().expect("the clear")),
         &rng.tokens(6, VOCAB),
         &rng.tokens(5, VOCAB),
     );
@@ -243,7 +243,7 @@ fn a_failed_device_still_has_its_host_tier_zeroed() {
     let mut ex = executor(dev, 3, 4);
     used(&mut ex);
     counters.set_failed(true);
-    assert!(ex.scrub_all().is_err(), "the device's error is reported");
+    assert!(ex.clear().is_err(), "the device's error is reported");
     counters.set_failed(false);
     assert!(
         !ex.block_is_zero(0, 11),

@@ -290,7 +290,7 @@ fn scrub_device_zeroes_live_kv() {
     };
     assert!(nonzero(&ex.borrow()) > 0, "live blocks hold KV");
     assert!(!ex.borrow().residue_nonzero().unwrap().is_empty());
-    ex.borrow_mut().scrub_device().unwrap();
+    assert!(ex.borrow_mut().clear().unwrap());
     assert_eq!(nonzero(&ex.borrow()), 0, "live KV left after the scrub");
     let left = ex.borrow().residue_nonzero().unwrap();
     assert!(left.is_empty(), "data left after the scrub: {left:?}");

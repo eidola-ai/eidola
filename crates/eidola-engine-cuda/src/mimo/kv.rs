@@ -811,7 +811,7 @@ impl KvStore {
             let base = mem.as_mut_ptr()?;
             // SAFETY: `base` is the start of the `bytes`-long allocation just made,
             // which nothing else references yet.
-            unsafe { std::ptr::write_bytes(base, 0, bytes) };
+            unsafe { crate::host_zero::zero_host(base, bytes) };
             host.push(HostTier {
                 mem,
                 base: base as usize,
@@ -862,7 +862,7 @@ impl KvStore {
         for tier in &self.host {
             // SAFETY: the whole of the group's live pinned allocation; no copy
             // is running against it.
-            unsafe { std::ptr::write_bytes(tier.base as *mut u8, 0, tier.mem.len()) };
+            unsafe { crate::host_zero::zero_host(tier.base as *mut u8, tier.mem.len()) };
         }
         Ok(drained?)
     }

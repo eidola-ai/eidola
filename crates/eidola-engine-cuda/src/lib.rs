@@ -30,6 +30,7 @@ pub mod deltanet;
 pub mod device;
 pub mod fa2;
 pub(crate) mod grid;
+mod host_zero;
 pub mod kv_cipher;
 pub mod launch;
 pub mod live_state;

@@ -7,6 +7,7 @@
 mod leftovers;
 mod qwen4_common;
 
+use eidola_engine::executor::Executor;
 use eidola_engine_cuda::qwen::host::HostDevice;
 use eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutor;
 use qwen4_common::pair::{self, Geometry, TestRng, VOCAB};
@@ -39,7 +40,7 @@ fn nothing_of_a_request_is_left_in_any_allocation() {
         };
         leftovers::nothing_is_left(
             &make,
-            &|ex: &mut Ex| ex.scrub_all().expect("the scrub"),
+            &|ex: &mut Ex| assert!(ex.clear().expect("the clear")),
             &rng.tokens(6, VOCAB),
             &rng.tokens(5, VOCAB),
         );

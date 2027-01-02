@@ -1502,6 +1502,11 @@ impl<D: QwenDevice> Executor for QwenCudaExecutor<D> {
         &self.spec
     }
 
+    fn clear(&mut self) -> std::result::Result<bool, ExecutorError> {
+        self.scrub_all().map_err(|e| ExecutorError(e.to_string()))?;
+        Ok(true)
+    }
+
     fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {
         self.steps += 1;
         if n32(step.seqs.len()) > step.bucket.max_seqs

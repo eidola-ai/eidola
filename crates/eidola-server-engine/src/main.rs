@@ -74,11 +74,13 @@ fn run(otel: Option<&telemetry::OtelGuard>) -> Result<(), Box<dyn std::error::Er
         checks: _,
         telemetry: _,
     } = node;
+    let cleared = engine.cleared();
     drop(engine);
     eidola_server_engine::run(
         bind,
         router,
         engine_stopped,
+        cleared,
         drain,
         eidola_server_engine::os_shutdown_signal(),
         |addr| tracing::info!(%addr, "listening"),

@@ -7,6 +7,7 @@
 mod leftovers;
 mod muse_exec;
 
+use eidola_engine::executor::Executor;
 use eidola_engine_cuda::muse::MuseCudaExecutor;
 use eidola_engine_cuda::qwen::host::HostDevice;
 use muse_exec::pair::{self, TestRng, VOCAB};
@@ -39,7 +40,7 @@ fn nothing_of_a_request_is_left_in_any_allocation() {
             };
             leftovers::nothing_is_left(
                 &make,
-                &|ex: &mut Ex| ex.scrub_all().expect("the scrub"),
+                &|ex: &mut Ex| assert!(ex.clear().expect("the clear")),
                 &rng.tokens(6, VOCAB),
                 &rng.tokens(5, VOCAB),
             );
@@ -79,7 +80,6 @@ fn dropping_the_executor_frees_only_constants_unzeroed() {
 /// zeroes before it is freed, and reports the device's error.
 #[test]
 fn a_failed_device_still_has_its_host_tier_zeroed() {
-    use eidola_engine::executor::Executor;
     let Some(lib) = muse_exec::library() else {
         return;
     };
@@ -91,7 +91,7 @@ fn a_failed_device_still_has_its_host_tier_zeroed() {
     let groups = (0..).zip(ex.spec().kv_groups.clone());
     assert!(ex.host_block_is_encrypted(0, 2));
     counters.set_failed(true);
-    assert!(ex.scrub_all().is_err(), "the device's error is reported");
+    assert!(ex.clear().is_err(), "the device's error is reported");
     counters.set_failed(false);
     assert!(!ex.block_is_zero(0, 11), "the device was not reached");
     for (g, group) in groups {

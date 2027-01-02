@@ -114,7 +114,7 @@ pub trait Device {
     /// `dst .. dst + bytes` lies inside one live [`DeviceMemory::alloc_host`] allocation.
     unsafe fn zero_host(&self, dst: *mut u8, bytes: usize) {
         // SAFETY: the caller's range.
-        unsafe { std::ptr::write_bytes(dst, 0, bytes) }
+        unsafe { crate::host_zero::zero_host(dst, bytes) }
     }
     /// Copies host memory out; the caller has synchronized.
     ///
