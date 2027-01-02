@@ -8,6 +8,64 @@
 //!
 //! Where a request continues its last item, output item 0 is that item: its
 //! deltas carry only what is new, and its token lengths cover the whole of it.
+//! An unfinished item is replaced instead: the client drops the one it sent, and
+//! output item 0 is what it became, its text and lengths whole.
+//!
+//! # The unfinished item
+//!
+//! What a node owes an [`Item::Unfinished`](super::Item::Unfinished):
+//!
+//! - **When.** As the last output item, where a length ended the answer and the
+//!   model's format takes one back
+//!   ([`PromptFormat::continues_unfinished`](crate::prompt_rules::PromptFormat::continues_unfinished)).
+//!   Never mid-stream, nor in an answer that ended any other way.
+//! - **What.** Every token sampled since the last item given out, as text: the
+//!   segment's opening tag too, and each control token by its name. A cut inside
+//!   a message's or reasoning's text is that item's, as `incomplete`; the
+//!   unfinished item begins with the segment's first control token, or in a
+//!   header before any.
+//! - **Empty.** Every item before it is finished and nothing has begun: a cut
+//!   right after a call, or after the end of reasoning. Given out only where it
+//!   makes the answer `continuable`.
+//! - **Token lengths** count every token of the text, control tokens included: a
+//!   request is priced by their number, and a declared prefix by the same.
+//! - **Taken back,** its control tokens are where the format's own grammar puts
+//!   them in the text, and nowhere else. Whatever leaves the grammar is
+//!   ordinary text, whatever it spells. Where that is not what was sampled, the
+//!   answer is not `continuable`.
+//!
+//! # When an answer can no longer be continued
+//!
+//! [`Event::NotContinuable`] says so as soon as it is true, once, and **before
+//! the event that makes it true**: everything ahead of it can be resumed from,
+//! whether or not the stream lives to its end. It is sent for what never
+//! passes:
+//!
+//! - bytes given out that are not UTF-8;
+//! - a control token sampled where the format writes none, or one left out of
+//!   the text;
+//! - a tag spelled in ordinary tokens and read as the tag;
+//! - reasoning that ended without its closing tag;
+//! - a malformed block, or a call of a tool that was not declared, given out as
+//!   text;
+//! - a finished call that does not render back, from its name and arguments, to
+//!   the text and control tokens it was sampled in: checked when the call
+//!   closes, and said **before the call is given out**;
+//! - whitespace dropped for good;
+//! - an image placeholder completed, in a format that refuses one;
+//! - text after calls that the format renders elsewhere.
+//!
+//! Never for what may pass while a node holds the text back: half a character,
+//! tag or stop sequence, whitespace not yet decided, or no room left. At an
+//! ending nothing passes any more, so held text that cannot be resumed is given
+//! out after the event. So where a format takes an unfinished item back,
+//! `continuable` is true exactly when a length ended the answer, this was never
+//! said and there is room. A format that never continues says it right after
+//! `response.created`.
+//!
+//! A client that lost the stream goes on from the last thing it can be sure of:
+//! a run of calls at the end may be part of a block still being written, and is
+//! whole only once a later item starts or the answer ends.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +111,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase: Option<Phase>,
     },
+    /// The answer cannot be continued from here on. What came before it can
+    /// still be resumed from; what follows cannot. At most once.
+    #[serde(rename = "response.not_continuable")]
+    NotContinuable,
     /// The tokens generated so far, where no text came of them. Only a node
     /// sends it, to the gateway.
     #[serde(rename = "usage")]
@@ -65,7 +127,8 @@ pub enum Event {
         reason: Option<IncompleteReason>,
         usage: Usage,
         /// Whether the answer can be continued, where a length ended it: the
-        /// output items, sent back with the last one `incomplete`, resume it
+        /// output items, sent back with a last message or reasoning
+        /// `incomplete` and an unfinished item as it came, resume it
         /// exactly, by its text and its format's added tokens, and there is room
         /// to. Absent on any other ending.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +203,8 @@ pub enum StartedItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         namespace: Option<String>,
     },
+    /// The raw text of a segment a length cut off: always the last item.
+    Unfinished,
 }
 
 /// Whether the model ended its answer.

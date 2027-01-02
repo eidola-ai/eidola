@@ -963,12 +963,19 @@ impl Writer {
     /// it has been read, `event` included.
     pub(crate) fn write(&mut self, event: &Event, items: &[Item]) -> Vec<u8> {
         match event {
+            // An unfinished item is the model's markup, which a caller is not shown:
+            // the item before it is whole, and the response ends `incomplete`.
+            Event::ItemStarted {
+                item: StartedItem::Unfinished,
+                ..
+            } => self.close(items, false),
             Event::ItemStarted { index, item } => {
                 let mut out = self.close(items, false);
                 let id = new_id(match item {
                     StartedItem::Message => "msg",
                     StartedItem::Reasoning => "rs",
                     StartedItem::FunctionCall { .. } => "fc",
+                    StartedItem::Unfinished => "",
                 });
                 self.ids.push(id.clone());
                 let Some(begun) = items.get(*index as usize) else {
@@ -1015,11 +1022,13 @@ impl Writer {
                 }
                 self.event(kind, event)
             }
-            Event::ItemDone { .. } => {
-                self.closing = true;
+            Event::ItemDone { index, .. } => {
+                // One for which there is an item.
+                self.closing = self.ids.len() > *index as usize;
                 Vec::new()
             }
             Event::Created { .. }
+            | Event::NotContinuable
             | Event::Usage { .. }
             | Event::Done { .. }
             | Event::Refund { .. } => Vec::new(),
@@ -1064,7 +1073,10 @@ impl Writer {
 
     /// The events that end the stream of a whole `answer`.
     pub(crate) fn finish(&mut self, answer: &WholeAnswer) -> Vec<u8> {
-        let mut out = self.close(&answer.answer.items, answer.answer.ending.truncated);
+        let mut out = self.close(
+            &answer.answer.items,
+            answer.answer.ending.cut_its_last_item(),
+        );
         let response = self.whole(answer);
         let kind = match response["status"].as_str() {
             Some("incomplete") => "response.incomplete",
@@ -1087,7 +1099,8 @@ impl Writer {
     /// The response object of a whole `answer`.
     pub(crate) fn whole(&mut self, answer: &WholeAnswer) -> Value {
         let items = &answer.answer.items;
-        let cut = answer.answer.ending.truncated;
+        let truncated = answer.answer.ending.truncated;
+        let cut = answer.answer.ending.cut_its_last_item();
         let output = items
             .iter()
             .enumerate()
@@ -1104,7 +1117,7 @@ impl Writer {
                 self.item(item, &id, if cut { "incomplete" } else { "completed" })
             })
             .collect();
-        let why = match (cut, answer.filtered) {
+        let why = match (truncated, answer.filtered) {
             (true, _) => Some("max_output_tokens"),
             (false, true) => Some("content_filter"),
             (false, false) => None,
@@ -1178,7 +1191,7 @@ impl Writer {
                 value
             }
             // No answer holds one.
-            Item::FunctionCallOutput { .. } => Value::Null,
+            Item::FunctionCallOutput { .. } | Item::Unfinished { .. } => Value::Null,
         }
     }
 

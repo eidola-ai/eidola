@@ -130,11 +130,17 @@ pub fn as_chat(body: &Value, request: &items::Request) -> Value {
 #[derive(Clone, Debug, Default)]
 pub struct Script {
     /// The output items, as a request lists them. An item's `tokens` are what
-    /// its entry in `replay` says.
+    /// its entry in `replay` says. [`not_continuable`] among them is that event,
+    /// in its place.
     pub items: Vec<Value>,
     pub output_tokens: u64,
     /// Whether it stopped at the ceiling, and can be gone on from.
     pub cut: bool,
+}
+
+/// The notice that an answer cannot be continued from here on.
+pub fn not_continuable() -> Value {
+    json!({"type": "response.not_continuable"})
 }
 
 impl Script {
@@ -144,7 +150,13 @@ impl Script {
             "type": "response.created", "id": "resp-mock", "model": model,
             "input_tokens": input, "cached_tokens": 0,
         })];
-        for (index, item) in self.items.iter().enumerate() {
+        let notice = not_continuable();
+        let mut index = 0;
+        for item in &self.items {
+            if *item == notice {
+                out.push(notice.clone());
+                continue;
+            }
             let mut started = json!({"type": item["type"]});
             for member in ["call_id", "name", "namespace"] {
                 if let Some(value) = item.get(member) {
@@ -165,6 +177,7 @@ impl Script {
                 done["phase"] = phase.clone();
             }
             out.push(done);
+            index += 1;
         }
         let mut done = json!({
             "type": "response.done",
@@ -179,7 +192,12 @@ impl Script {
             done["continuable"] = json!(true);
         }
         if replays {
-            let tokens: Vec<_> = self.items.iter().map(|i| i["tokens"].clone()).collect();
+            let tokens: Vec<_> = self
+                .items
+                .iter()
+                .filter(|i| **i != notice)
+                .map(|i| i["tokens"].clone())
+                .collect();
             done["replay"] = json!({"tokens": tokens});
         }
         out.push(done);
@@ -448,8 +466,9 @@ impl Answer {
                 "prompt_tokens": super::reported_prompt_tokens(),
                 "completion_tokens": script.output_tokens,
             });
-            let gave = script.items.iter().cloned().map(|item| {
-                let mut item = item;
+            let notice = not_continuable();
+            let items = script.items.into_iter().filter(|item| *item != notice);
+            let gave = items.map(|mut item| {
                 if item["type"] == "message" {
                     item["role"] = json!("assistant");
                 }

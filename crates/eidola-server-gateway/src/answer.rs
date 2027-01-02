@@ -7,7 +7,7 @@
 //! off what it passes on ([`Chunk::for_client`]); a count alone goes no
 //! further ([`Chunk::counts_only`]).
 
-use eidola_common::items::events::{Event, Replay};
+use eidola_common::items::events::{Event, Replay, StartedItem, Status};
 use serde::{Serialize, Serializer};
 
 use crate::coalesce;
@@ -111,6 +111,10 @@ pub struct Reading {
     items: u32,
     /// The last of them has not ended.
     open: bool,
+    /// The last of them is unfinished, which ends the answer's items.
+    unfinished: bool,
+    /// The answer has said it can no longer be continued.
+    not_continuable: bool,
     done: bool,
 }
 
@@ -154,10 +158,11 @@ impl Reading {
         }
         let input_tokens = self.input_tokens?;
         let counted = match event {
-            Event::ItemStarted { index, .. } => {
-                if self.open || *index != self.items {
+            Event::ItemStarted { index, item } => {
+                if self.open || self.unfinished || *index != self.items {
                     return None;
                 }
+                self.unfinished = *item == StartedItem::Unfinished;
                 self.items = self.items.checked_add(1)?;
                 self.open = true;
                 None
@@ -175,11 +180,23 @@ impl Reading {
                 self.open = false;
                 None
             }
+            Event::NotContinuable => {
+                if std::mem::replace(&mut self.not_continuable, true) {
+                    return None;
+                }
+                None
+            }
             Event::Usage { output_tokens } => Some(*output_tokens),
-            Event::Done { usage, replay, .. } => {
+            Event::Done {
+                status,
+                usage,
+                replay,
+                ..
+            } => {
                 // A replay says what to send back with each item.
                 let whole = |replay: &Replay| replay.tokens.len() == self.items as usize;
                 if self.open
+                    || (self.unfinished && *status != Status::Incomplete)
                     || usage.input_tokens != input_tokens
                     || !replay.as_ref().is_none_or(whole)
                 {

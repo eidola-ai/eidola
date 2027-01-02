@@ -94,6 +94,21 @@ impl PromptFormat {
         matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
     }
 
+    /// Whether a request may end with an unfinished item
+    /// ([`crate::items::Item::Unfinished`]) in this format, and so whether a
+    /// node gives one out. [`check`] refuses one in every other format: in the
+    /// client before it pays, in the gateway before it takes a spend, and in
+    /// the node before it renders.
+    pub const fn continues_unfinished(self) -> bool {
+        match self {
+            PromptFormat::MimoV26
+            | PromptFormat::DeepSeekV41
+            | PromptFormat::Qwen38
+            | PromptFormat::Qwen35
+            | PromptFormat::Qwen4 => false,
+        }
+    }
+
     /// Whether the format renders a system message only as the first message
     /// ([`check`] refuses a later one).
     pub const fn system_only_first(self) -> bool {
@@ -244,6 +259,8 @@ pub struct Conversation<'a, J> {
     /// The final message's field a continuation extends
     /// ([`crate::engine_protocol::check_continuation`]), or `None`.
     pub continuation: Option<ContinueField>,
+    /// The request ends with an unfinished item, which is in no message.
+    pub unfinished: bool,
 }
 
 /// Why a format refuses a request: the member refused, by its path in the
@@ -274,6 +291,7 @@ impl std::error::Error for Refusal {}
 
 const NEVER_CONTINUES: &str =
     "this model's format cannot continue a message: its answers are never continuable";
+const NEVER_UNFINISHED: &str = "this model's format cannot continue an unfinished item";
 const TOOLS_ARRAY: &str = "tools must be an array";
 const TOOL_OBJECT: &str = "a tool must be an object";
 const CALLS_ARRAY: &str = "tool_calls must be an array";
@@ -320,6 +338,9 @@ pub fn check<J: JsonView>(
 ) -> Result<(), Refusal> {
     if request.continuation.is_some() && !format.continues_messages() {
         return Err(Refusal::new("continue_final_message", NEVER_CONTINUES));
+    }
+    if request.unfinished && !format.continues_unfinished() {
+        return Err(Refusal::new("unfinished", NEVER_UNFINISHED));
     }
     match format {
         PromptFormat::MimoV26 => mimo(request),
@@ -1080,6 +1101,7 @@ mod tests {
                 messages: &messages,
                 tools: tools.as_ref(),
                 continuation,
+                unfinished: false,
             },
         )
     }

@@ -268,8 +268,8 @@ pub(crate) fn check_hold_equals_worst_case(
     tag = "Unlinked",
     request_body = ResponseRequest,
     responses(
-        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ClientEvent),
-        (status = 400, description = "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
+        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), at most one `response.not_continuable` among them, `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ClientEvent),
+        (status = 400, description = "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` or `unfinished` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
         (status = 401, description = "Authentication failed", body = ErrorResponse),
         (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),
         (status = 404, description = "The model reference names no model (`model_not_found`); charged the request fee", body = ErrorResponse),
@@ -836,6 +836,50 @@ pub(crate) mod tests {
             matches!(served, ServerError::Unauthorized { .. }),
             "a request a node serves reaches its credential's checks: {served:?}"
         );
+    }
+
+    /// **A request that ends with an unfinished item is refused before any spend**
+    /// for every model the gateway serves, and so is one with an unfinished item
+    /// elsewhere or with a member it does not have: none reaches the checks of its
+    /// credential, which would itself be refused.
+    #[tokio::test]
+    async fn an_unfinished_item_is_refused_before_any_spend() {
+        let state = crate::credentials::tests::unreachable_state(Default::default());
+        let raw = r#"{"type":"unfinished","content":"<tool_call>"}"#;
+        let asks = r#"{"type":"message","role":"user","content":"hi"}"#;
+        let body = |model: &str, input: &str| {
+            axum::body::Bytes::from(format!(
+                r#"{{"model":"{model}","input":[{input}],"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
+                "0".repeat(64)
+            ))
+        };
+        let ask = |model: String, input: String| {
+            let request = ValidatedRequest::from_bytes(body(&model, &input)).unwrap();
+            responses(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                PaidRequest(request, BodyPermit(None)),
+            )
+        };
+        for row in crate::models::MODEL_CATALOG {
+            let model = format!("sha256:{}", row.sha256);
+            for input in [format!("{asks},{raw}"), format!("{asks},{raw},{asks}")] {
+                let refused = ask(model.clone(), input).await.unwrap_err();
+                assert!(
+                    matches!(&refused, ServerError::BadRequest { message } if message.contains("unfinished")),
+                    "{}: {refused:?}",
+                    row.sha256
+                );
+            }
+            let served = ask(model.clone(), asks.to_string()).await.unwrap_err();
+            assert!(
+                matches!(served, ServerError::Unauthorized { .. }),
+                "without one it reaches its credential's checks: {served:?}"
+            );
+            let marked = raw.replace('}', r#","status":"incomplete"}"#);
+            let marked = body(&model, &format!("{asks},{marked}"));
+            assert!(ValidatedRequest::from_bytes(marked).is_err());
+        }
     }
 
     /// **A malformed model reference is refused before any spend**, ahead of

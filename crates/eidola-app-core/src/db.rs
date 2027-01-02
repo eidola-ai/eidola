@@ -3971,8 +3971,8 @@ pub async fn insert_item_blocks(
     action_id: &str,
     items: &[Item],
 ) -> Result<(), AppError> {
-    for (ordinal, item) in items.iter().enumerate() {
-        let block = crate::turn_items::to_block(item);
+    let blocks = items.iter().filter_map(crate::turn_items::to_block);
+    for (ordinal, block) in blocks.enumerate() {
         conn.execute(
             "INSERT INTO content_block (id, action_id, ordinal, block_type, text_content, data, \
                  tool_name, tool_call_id, phase, tool_namespace, token_lengths) \

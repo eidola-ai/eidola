@@ -216,6 +216,7 @@ impl Answer {
                             json!({"type": "message", "role": "assistant", "content": ""})
                         }
                         StartedItem::Reasoning => json!({"type": "reasoning", "content": ""}),
+                        StartedItem::Unfinished => panic!("no format gives one out yet"),
                         StartedItem::FunctionCall { call_id, name, .. } => {
                             json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": ""})
                         }
@@ -244,6 +245,7 @@ impl Answer {
                         item["phase"] = json!(phase);
                     }
                 }
+                Event::NotContinuable => panic!("no format says it yet"),
                 Event::Usage { output_tokens } => counts.push(output_tokens),
                 Event::Done {
                     status,
@@ -1371,4 +1373,32 @@ async fn what_is_not_an_items_request_is_refused() {
         assert!(!refusal.to_string().contains("c3BlbmQ"), "{refusal}");
     }
     assert_eq!(node.stats().submitted, 0);
+}
+
+/// **A request that ends with an unfinished item is refused by every format a node
+/// serves**, before it reaches the engine, and so is one anywhere else or with a member
+/// the type does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_item_is_refused_before_the_engine() {
+    for dev in MODELS {
+        let node = dev.start(&[]).await;
+        let raw = json!({"type": "unfinished", "content": "<tool_call>"});
+        let mut marked = raw.clone();
+        marked["status"] = "incomplete".into();
+        let asks = message("user", "Hi");
+        for (input, needle) in [
+            (
+                vec![asks.clone(), raw.clone()],
+                "cannot continue an unfinished item",
+            ),
+            (vec![asks.clone(), raw, asks.clone()], "unfinished"),
+            (vec![asks, marked], "status"),
+        ] {
+            let sent = node.respond(&request(dev, input)).send().await.unwrap();
+            let status = sent.status().as_u16();
+            let refusal: Value = sent.json().await.unwrap();
+            common::api_suite::assert_invalid(status, &refusal, needle);
+        }
+        assert_eq!(node.stats().submitted, 0, "{}", dev.id);
+    }
 }

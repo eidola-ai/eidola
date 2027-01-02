@@ -135,7 +135,7 @@ impl Checked {
         }
         // A continued message's reasoning is not among them: it is the prompt's, which is
         // not compared.
-        let slots = slots(&items);
+        let slots = slots(&items)?;
         let continuation = sent_back.continuation(&items).ok()?;
         let mut messages = chat_messages(&items);
         drop(items);
@@ -181,7 +181,7 @@ fn text_bytes(item: &Item) -> usize {
             Content::Text(text) => text.len(),
             Content::Parts(parts) => parts.iter().map(|part| part.text.len()).sum(),
         },
-        Item::Reasoning { content, .. } => content.len(),
+        Item::Reasoning { content, .. } | Item::Unfinished { content, .. } => content.len(),
         Item::FunctionCall {
             name, arguments, ..
         } => name.len() + arguments.len(),

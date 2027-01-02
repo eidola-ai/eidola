@@ -43,6 +43,10 @@ fn call(id: &str) -> Value {
     json!({"type": "function_call", "call_id": id, "name": "f", "arguments": "{}"})
 }
 
+fn unfinished(text: &str) -> Value {
+    json!({"type": "unfinished", "content": text})
+}
+
 fn output(id: &str) -> Value {
     json!({"type": "function_call_output", "call_id": id, "output": "ok"})
 }
@@ -189,7 +193,7 @@ fn an_item_takes_exactly_its_own_types_members() {
         ("output", json!("o")),
     ];
     // Each type's required members, then its optional ones.
-    let types: [(&str, &[&str], &[&str]); 4] = [
+    let types: [(&str, &[&str], &[&str]); 5] = [
         (
             "message",
             &["role", "content"],
@@ -202,6 +206,7 @@ fn an_item_takes_exactly_its_own_types_members() {
             &["namespace", "tokens"],
         ),
         ("function_call_output", &["call_id", "output"], &[]),
+        ("unfinished", &["content"], &["tokens"]),
     ];
     for (kind, required, optional) in types {
         let mut whole = json!({"type": kind});
@@ -246,6 +251,7 @@ fn what_is_not_an_item_is_refused() {
         json!({"type": "message", "role": "assistant", "content": "x", "tokens": ["B"]}),
         json!({"type": "reasoning", "content": [{"type": "text", "text": "x"}]}),
         json!({"type": "function_call", "call_id": "1", "name": "f", "arguments": {}}),
+        json!({"type": "unfinished", "content": [{"type": "text", "text": "x"}]}),
         json!({"type": "web_search_call"}),
         json!("x"),
     ] {
@@ -333,6 +339,14 @@ fn check_refuses_by_member() {
             )),
             "input[1].status",
         ),
+        (
+            request(json!([unfinished("<"), user("q")])),
+            "input[0].type",
+        ),
+        (
+            request(json!([user("q"), unfinished("<"), unfinished("<")])),
+            "input[1].type",
+        ),
         (set("max_output_tokens", json!(0)), "max_output_tokens"),
         (set("stop", json!([""])), "stop"),
         (set("temperature", json!(-1)), "temperature"),
@@ -365,6 +379,7 @@ fn check_refuses_by_member() {
     for (last, continuation) in [
         (user("x"), None),
         (assistant("x"), None),
+        (unfinished("<"), None),
         (
             with(reasoning("r"), "status", json!("incomplete")),
             Some(ContinueField::ReasoningContent),
@@ -564,8 +579,12 @@ fn any_tokens() -> impl Strategy<Value = Option<TokenLengths>> {
     )
 }
 
-/// Any item a request can hold, in any order: the last may be cut off, which
-/// changes no grouping.
+fn any_unfinished() -> impl Strategy<Value = Item> {
+    (any_text(), any_tokens()).prop_map(|(content, tokens)| Item::Unfinished { content, tokens })
+}
+
+/// Any item a request can hold before its last, in any order: the last may be
+/// cut off, which changes no grouping, or an [`any_unfinished`].
 fn any_item() -> impl Strategy<Value = Item> {
     let phase = prop::option::of(prop_oneof![
         Just(Phase::Commentary),
@@ -624,7 +643,7 @@ fn stripped(item: &Item) -> Item {
             ..
         } => (*phase, *status, *tokens) = (None, None, None),
         Item::Reasoning { status, tokens, .. } => (*status, *tokens) = (None, None),
-        Item::FunctionCall { tokens, .. } => *tokens = None,
+        Item::FunctionCall { tokens, .. } | Item::Unfinished { tokens, .. } => *tokens = None,
         Item::FunctionCallOutput { .. } => {}
     }
     item
@@ -773,6 +792,7 @@ proptest! {
             let lent = check_prompt(format, &items, tools.as_deref(), None);
             let written = prompt_rules::check(format, &prompt_rules::Conversation {
                 messages: &messages, tools: chat_tools.as_ref(), continuation: None,
+                unfinished: false,
             });
             prop_assert_eq!(
                 lent.as_ref().map_err(|r| r.reason),
@@ -849,6 +869,31 @@ fn a_refusal_names_the_item() {
         None,
     );
     assert_eq!(refusal.unwrap_err().param, "tools[0]");
+}
+
+/// No format takes a request that ends with an unfinished item yet, whatever it
+/// says and whatever comes before it. It is in no message, and a refusal names it.
+#[test]
+fn an_unfinished_item_is_refused_by_every_format() {
+    for before in [
+        json!([user("q")]),
+        json!([user("q"), reasoning("r")]),
+        json!([user("q"), call("1")]),
+    ] {
+        for text in ["", "<tool_call>\n<fun"] {
+            let without = items(before.clone());
+            let mut input = without.clone();
+            input.extend(items(json!([unfinished(text)])));
+            assert_eq!(chat_messages(&input), chat_messages(&without));
+            for format in PromptFormat::ALL {
+                assert!(!format.continues_unfinished());
+                let refusal = check_prompt(format, &input, None, None).unwrap_err();
+                let last = without.len();
+                assert_eq!(refusal.param, format!("input[{last}]"), "{format:?}");
+                assert!(refusal.reason.contains("unfinished"), "{format:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1130,6 +1175,47 @@ fn a_prompt_is_counted_by_the_contracts_formula() {
     );
 }
 
+/// An unfinished item is priced for no fewer tokens than it is: its text may be
+/// all one-byte tokens, and its control tokens are counted beside them. Left out
+/// of its lengths, they would be priced at less than they are.
+#[test]
+fn an_unfinished_item_is_held_for_all_its_tokens() {
+    const CONTROL: &str = "\u{ff5c}DSML\u{ff5c}";
+    let rates = TokenRates {
+        prompt: 1_000_000,
+        cached_prompt: None,
+        completion: 1_000_000,
+    };
+    let pricing = TokenPricing::new(rates, &[]).unwrap();
+    for (controls, letters) in [(0, 0), (1, 0), (1, 1), (802, 126), (5_000, 300)] {
+        let (mut content, mut lengths) = (String::new(), Vec::new());
+        for _ in 0..controls {
+            content.push_str(CONTROL);
+            lengths.push(CONTROL.len());
+            content.push_str(&"a".repeat(letters));
+            lengths.extend(vec![1; letters]);
+        }
+        let real = lengths.len() as u64;
+        let item = |lengths: Vec<usize>| Item::Unfinished {
+            content: content.clone(),
+            tokens: TokenLengths::from_lengths(lengths),
+        };
+        let counted = prompt_tokens(&[item(lengths.clone())], None);
+        assert!(counted >= 32 + 8 + real, "{controls} {letters}");
+
+        let prompt = Prompt::counted(counted, u64::MAX);
+        let hold = pricing.hold(prompt, 10).unwrap();
+        let worst = pricing.charge(prompt, 10, 32 + 8 + real, 10).unwrap();
+        assert!(hold >= worst);
+        // And the charge is for all of them: none is above what it is clamped to.
+        assert!(prompt.token_limit() >= 32 + 8 + real);
+
+        lengths.retain(|length| *length == 1);
+        let without = prompt_tokens(&[item(lengths)], None);
+        assert_eq!(without < 32 + 8 + real, controls > 1 && letters > 100);
+    }
+}
+
 #[test]
 fn a_declaration_budgets_the_items_after_its_anchor() {
     let added = items(json!([output("1"), user("abc")]));
@@ -1180,6 +1266,7 @@ proptest! {
     #[test]
     fn a_hold_covers_every_charge(
         items in prop::collection::vec(any_item(), 1..6),
+        unfinished in prop::option::of(any_unfinished()),
         pricing in pricing(),
         context in 1u64..400,
         anchor in 257u64..600,
@@ -1187,6 +1274,7 @@ proptest! {
         reported in 0u64..1000,
         generated in 0u64..100,
     ) {
+        let items: Vec<Item> = items.into_iter().chain(unfinished).collect();
         let counted = Prompt::counted(prompt_tokens(&items, None), context);
         let declared = declared_prompt(anchor, &items, 0).unwrap();
         let declared = Prompt::Declared {
@@ -1208,9 +1296,11 @@ proptest! {
     #[test]
     fn a_count_never_falls(
         items in prop::collection::vec(any_item(), 1..6),
+        unfinished in prop::option::of(any_unfinished()),
         at in any::<prop::sample::Index>(),
         extra in any_item(),
     ) {
+        let items: Vec<Item> = items.into_iter().chain(unfinished).collect();
         let count = prompt_tokens(&items, None);
         let named: u64 = items.iter().filter_map(Item::tokens).map(TokenLengths::count).sum();
         let bytes: u64 = items.iter().map(Item::priced_bytes).sum();
@@ -1229,6 +1319,7 @@ proptest! {
         match &mut longer[at] {
             Item::Message { content: Content::Text(text), tokens, .. }
             | Item::Reasoning { content: text, tokens, .. }
+            | Item::Unfinished { content: text, tokens }
             | Item::FunctionCall { arguments: text, tokens, .. } => {
                 text.push('x');
                 let lengths = tokens.iter().flat_map(TokenLengths::iter).chain([1]);
@@ -1316,6 +1407,17 @@ fn events_are_exactly_this() {
                 phase: None,
             },
             json!({"type": "item.done", "index": 0}),
+        ),
+        (
+            Event::ItemStarted {
+                index: 3,
+                item: StartedItem::Unfinished,
+            },
+            json!({"type": "item.started", "index": 3, "item": {"type": "unfinished"}}),
+        ),
+        (
+            Event::NotContinuable,
+            json!({"type": "response.not_continuable"}),
         ),
         (
             Event::Usage { output_tokens: 4 },
@@ -1409,6 +1511,7 @@ fn a_clients_schema_has_only_what_it_is_sent() {
             "item.started",
             "item.delta",
             "item.done",
+            "response.not_continuable",
             "response.done",
             "response.refund"
         ]

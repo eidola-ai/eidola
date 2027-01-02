@@ -28557,6 +28557,15 @@ mod tests {
                 preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
             assert!(err.to_string().contains("status"), "{format:?}: {err}");
         }
+        // No format goes on from an unfinished item yet.
+        let raw = json!({"type": "unfinished", "content": "<tool_call>"});
+        let unfinished = build(json!([says("user", "hi"), raw]), Value::Null);
+        for format in PromptFormat::ALL {
+            let err = preflight_eidola_prompt(format, &unfinished)
+                .expect_err("no format continues an unfinished item");
+            assert!(err.to_string().contains("input[1]"), "{format:?}: {err}");
+        }
+
         // DeepSeek continues only an item right after the turn it opens.
         let not_after_a_user = build(json!([says("system", "sys"), begun]), Value::Null);
         assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &not_after_a_user).is_ok());
@@ -28936,6 +28945,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     continuation: None,
+                    unfinished: false,
                 },
             )
         };
