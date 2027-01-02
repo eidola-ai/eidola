@@ -46,9 +46,9 @@ use uuid::Uuid;
 
 use super::LocalExposure;
 use super::answer::{AnswerReader, WholeAnswer as Answered};
+use super::api::Writer;
 use super::contract::RequestRefusal;
 pub use super::request::ProxyRequest;
-use super::responses::Writer;
 use crate::changes::Change;
 use crate::error::AppError;
 use crate::keyed::{CACHE_KEY_PLACEHOLDER, KeyedBody};
@@ -1401,7 +1401,7 @@ impl Inner {
             note_answer(&exchange.route, &exchange.request, &exchange.body, &answer);
             let canonical = &exchange.route.to.canonical;
             return Ok(ProxyResponse {
-                body: Writer::new(&exchange.request.reply, canonical).whole(&answer),
+                body: exchange.request.reply.writer(canonical).whole(&answer),
             });
         }
     }
@@ -1507,10 +1507,11 @@ impl Inner {
             // an upstream that answers and closes with nothing in it would
             // otherwise leave the ending classified as a complete delivery to a
             // caller who was not there.
-            let mut writer = Writer::new(&request.reply, &exchange.route.to.canonical);
+            let mut writer = request.reply.writer(&exchange.route.to.canonical);
+            let writer = writer.as_mut();
             let mut out = Delivery::open(&sender).await;
             let opening = writer.open();
-            out.send(opening, &mut writer).await;
+            out.send(opening, writer).await;
 
             let mut byte_stream = response.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
@@ -1640,7 +1641,7 @@ impl Inner {
                         // which a caller waiting on a long prompt may need to
                         // hear.
                         None => {
-                            out.keep_alive(&mut writer).await;
+                            out.keep_alive(writer).await;
                             continue;
                         }
                         Some(NodeEvent::Done) => {
@@ -1648,7 +1649,7 @@ impl Inner {
                             // **The answer's end is sent here**, not when the
                             // body ends: what follows it is padding.
                             if let Some(reader) = reader.take() {
-                                ending = Some(out.end(reader, true, &mut writer, keep).await);
+                                ending = Some(out.end(reader, true, writer, keep).await);
                             }
                             continue;
                         }
@@ -1668,8 +1669,8 @@ impl Inner {
                         let read = answer.read(&json, |event, items| {
                             events.extend(writer.write(event, items));
                         });
-                        out.send(events, &mut writer).await;
-                        out.keep_alive(&mut writer).await;
+                        out.send(events, writer).await;
+                        out.keep_alive(writer).await;
                         read.err()
                     };
                     if let Some(error) = failed {
@@ -1721,7 +1722,7 @@ impl Inner {
             // finish reason; one that says neither was cut short
             // ([`AnswerReader::end`]).
             if read_to_end && let Some(reader) = reader.take() {
-                ending = Some(out.end(reader, false, &mut writer, keep).await);
+                ending = Some(out.end(reader, false, writer, keep).await);
             }
             // An answer that failed says why, whatever then stopped its stream.
             // One given whole stays whole: its end has been sent, and nothing
@@ -1734,7 +1735,7 @@ impl Inner {
             // that could not be read — for a whole one.
             if let Some(Err(error)) = &ending {
                 let failed = writer.fail(&crate::proxy::http::error_answer(error));
-                out.send(failed, &mut writer).await;
+                out.send(failed, writer).await;
             }
             // **The in-band token first, recovery only for its absence.** The
             // server closes an Eidola stream with a metadata event carrying the
@@ -2082,12 +2083,28 @@ fn declared_prefix_refusal(status: u16, body: Option<&Value>) -> Option<String> 
     ))
 }
 
-/// Say a later system message as the user's, where `to`'s model renders none
-/// there and the caller's key lets a request be changed.
+/// Change what `to` would refuse, where the caller's key lets a request be
+/// changed: a later system message is said as the user's where the model
+/// renders none there, and an effort the tool sends by habit is left out where
+/// none is taken.
 fn soften_for(request: &mut ProxyRequest, to: &Route) {
     let ours = to.upstream.listed().is_some() || matches!(to.upstream, Upstream::Local { .. });
     if ours && !request.is_strict() {
         request.soften_later_system(to.prompt_format());
+    }
+    if request.effort_is_optional && !request.is_strict() && !takes_effort(to) {
+        request.reasoning_effort = None;
+    }
+}
+
+/// Whether `to` takes a `reasoning_effort`. **A setting goes only where it
+/// applies**: it is an external backend's own member, for its reader to judge;
+/// an Eidola model whose format is not known, and a local engine's template, say
+/// nothing of what they render.
+fn takes_effort(to: &Route) -> bool {
+    match &to.upstream {
+        Upstream::OpenAi { .. } => true,
+        _ => to.prompt_format().is_some(),
     }
 }
 
@@ -2103,25 +2120,15 @@ fn hold_to_route(
     let refuse =
         |param: &str, message: &str| Err(RequestRefusal::unsupported(param, message.to_string()));
     let eidola = to.upstream.listed().is_some();
-    // **A setting goes only where it applies.** `reasoning_effort` is an
-    // external backend's own member, for its reader to judge; an Eidola model
-    // whose format is not known, and a local engine's template, say nothing of
-    // what they render.
-    let takes_effort = match &to.upstream {
-        Upstream::OpenAi { .. } => true,
-        _ => to.prompt_format().is_some(),
-    };
-    if request.reasoning_effort.is_some() && !takes_effort {
+    if request.reasoning_effort.is_some() && !takes_effort(to) {
         return refuse(
-            &request.reply.param("reasoning_effort"),
+            &request.param("reasoning_effort"),
             "this model's route does not take a reasoning effort: leave it out",
         );
     }
     if request.begun().is_some() && !eidola {
         return refuse(
-            &request
-                .reply
-                .param(&format!("input[{}].status", request.input.len() - 1)),
+            &request.param(&format!("input[{}].status", request.input.len() - 1)),
             "this backend is asked with chat completions, which cannot go on with an item: \
              leave it out",
         );
@@ -2139,7 +2146,7 @@ fn hold_to_route(
         };
         super::contract::check_items(items.as_ref().unwrap_or(&body), values, to.prompt_format())
             .map_err(|refusal| RequestRefusal {
-            param: request.reply.param(&refusal.param),
+            param: request.param(&refusal.param),
             ..refusal
         })?;
     }
@@ -2433,7 +2440,8 @@ struct Delivery<'a> {
 }
 
 /// How long a caller is left with nothing while the upstream is at work before
-/// it is sent a comment: well inside the silence HTTP clients bound a body by.
+/// it is sent word of that
+/// ([`Writer::keep_alive`]): well inside the silence HTTP clients bound a body by.
 const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl<'a> Delivery<'a> {
@@ -2456,7 +2464,7 @@ impl<'a> Delivery<'a> {
         }
     }
 
-    async fn send(&mut self, events: Vec<u8>, writer: &mut Writer) {
+    async fn send(&mut self, events: Vec<u8>, writer: &mut dyn Writer) {
         if self.gone || events.is_empty() {
             return;
         }
@@ -2478,9 +2486,10 @@ impl<'a> Delivery<'a> {
         }
     }
 
-    async fn keep_alive(&mut self, writer: &mut Writer) {
+    async fn keep_alive(&mut self, writer: &mut dyn Writer) {
         if self.last_sent.elapsed() >= KEEP_ALIVE {
-            self.send(b": keep-alive\n\n".to_vec(), writer).await;
+            let alive = writer.keep_alive();
+            self.send(alive, writer).await;
         }
     }
 
@@ -2492,7 +2501,7 @@ impl<'a> Delivery<'a> {
         &mut self,
         mut reader: AnswerReader,
         said_so: bool,
-        writer: &mut Writer,
+        writer: &mut dyn Writer,
         keep: impl FnOnce(&Answered),
     ) -> Result<Answered, AppError> {
         let mut last = Vec::new();
@@ -2827,8 +2836,8 @@ mod tests {
         assert!(!answer.over_ceiling);
     }
 
-    fn writer() -> Writer {
-        Writer::new(&Default::default(), "m@acme")
+    fn writer() -> Box<dyn Writer> {
+        super::super::api::Reply::default().writer("m@acme")
     }
 
     /// **Every send downstream updates the ending the Record will state.**
@@ -2839,11 +2848,12 @@ mod tests {
     async fn a_send_to_a_caller_that_has_gone_is_not_a_delivery() {
         let (sender, receiver) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(4);
         let mut out = Delivery::open(&sender).await;
-        out.send(b"data: hi\n\n".to_vec(), &mut writer()).await;
+        out.send(b"data: hi\n\n".to_vec(), writer().as_mut()).await;
         assert!(!out.gone, "a caller that is there receives it");
 
         drop(receiver);
-        out.send(b"data: more\n\n".to_vec(), &mut writer()).await;
+        out.send(b"data: more\n\n".to_vec(), writer().as_mut())
+            .await;
         assert!(out.gone, "a send that could not land is not a delivery");
         assert_eq!(
             stream_delivery(out.gone, false),
@@ -2876,12 +2886,12 @@ mod tests {
         let (sender, mut unread) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(3);
         let mut out = Delivery::open(&sender).await;
         out.stall_limit = std::time::Duration::from_millis(50);
-        out.send(b"data: one\n\n".to_vec(), &mut writer()).await;
+        out.send(b"data: one\n\n".to_vec(), writer().as_mut()).await;
         assert!(!out.gone, "there was room for the first");
 
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            out.send(b"data: two\n\n".to_vec(), &mut writer()),
+            out.send(b"data: two\n\n".to_vec(), writer().as_mut()),
         )
         .await
         .expect("the send gives up at the stall limit");
@@ -2914,11 +2924,12 @@ mod tests {
         let chunk =
             serde_json::json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]});
         reader.read(&chunk, |_, _| {}).expect("a chunk");
-        out.end(reader, true, &mut writer(), |_| {})
+        out.end(reader, true, writer().as_mut(), |_| {})
             .await
             .expect("a whole answer");
         for _ in 0..2 {
-            out.send(b": keep-alive\n\n".to_vec(), &mut writer()).await;
+            out.send(b": keep-alive\n\n".to_vec(), writer().as_mut())
+                .await;
         }
         assert!(out.gone);
 
@@ -2940,17 +2951,17 @@ mod tests {
         let (sender, mut read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(4);
         let mut out = Delivery::open(&sender).await;
         read.recv().await.expect("the opening");
-        out.keep_alive(&mut writer()).await;
+        out.keep_alive(writer().as_mut()).await;
         assert!(read.try_recv().is_err(), "nothing is owed yet");
         out.last_sent = std::time::Instant::now()
             .checked_sub(KEEP_ALIVE)
             .expect("the machine has been up that long");
-        out.keep_alive(&mut writer()).await;
+        out.keep_alive(writer().as_mut()).await;
         let ProxyStreamEvent::Chunk(bytes) = read.try_recv().expect("a comment") else {
             panic!("not a chunk");
         };
         assert_eq!(bytes, b": keep-alive\n\n");
-        out.keep_alive(&mut writer()).await;
+        out.keep_alive(writer().as_mut()).await;
         assert!(read.try_recv().is_err(), "once");
     }
 

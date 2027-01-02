@@ -4,9 +4,9 @@ Eidola is not limited to its own chat window. You can connect coding editors, wr
 
 ## The local inference proxy
 
-Many third-party apps — code editors, terminal assistants, browser extensions, and custom scripts — let you plug in an "OpenAI-compatible API" by entering a base URL and an API key.
+Many third-party apps — code editors, terminal assistants, browser extensions, and custom scripts — let you plug in a model provider by entering a base URL and an API key.
 
-Eidola's **local inference proxy** gives tools that speak OpenAI's **Responses API** that endpoint right on your own computer (`http://127.0.0.1:11437` by default). Requests sent through the proxy go through Eidola's normal privacy pipeline:
+Eidola's **local inference proxy** is such a provider, right on your own computer (`http://127.0.0.1:11437` by default), for tools that speak OpenAI's **Responses API** or Anthropic's **Messages API**. Requests sent through the proxy go through Eidola's normal privacy pipeline:
 
 - Hosted requests still verify hardware attestation on every connection and pay with your anonymous credit tokens.
 - Requests are logged in your local **Record** so you can audit attestations and spending.
@@ -19,28 +19,63 @@ Open **Settings → Proxy** in the desktop app:
 1. **Create an API key.** Give the key a memorable label (such as the name of the editor or tool) and generate it. Every key starts with `eid-` and is **shown only once** — Eidola stores only a one-way digest, so copy it into your tool right away. You can create separate keys per tool and revoke any key individually anytime.
 2. **Choose which backends to expose.** Every backend starts **unchecked** on purpose, so no external tool can spend your hosted credits until you explicitly check the box for that backend.
 3. **Choose on-device model availability (optional).** If you expose your local models, decide whether external tools may use only **currently loaded models**, or **all downloaded models** (which lets a request load a model into memory automatically).
-4. **Turn on "Serve requests."** Once active, point your tool at the base URL `http://127.0.0.1:11437/v1` and paste your `eid-...` API key.
+4. **Turn on "Serve requests."** Once active, point your tool at the base URL `http://127.0.0.1:11437/v1` and paste your `eid-...` API key. A tool made for Anthropic's API, such as Claude Code, usually adds the `/v1` itself: give it `http://127.0.0.1:11437`.
 
 ### What the proxy answers
 
-Tools ask for answers with `POST /v1/responses`, streamed or whole. The older Chat Completions API (`/v1/chat/completions`) is not served: in a tool that offers both, choose Responses.
+Tools ask for answers with `POST /v1/responses` (OpenAI's Responses API) or `POST /v1/messages` (Anthropic's Messages API), streamed or whole. OpenAI's older Chat Completions API (`/v1/chat/completions`) is not served: in a tool that offers both, choose Responses. The key goes in `Authorization: Bearer` or in `x-api-key`.
 
-The proxy keeps no conversations, so a tool sends the whole conversation in `input` each time, as tools that set `store` to `false` do. It reads text messages, reasoning, and function tools with their calls and results. What a request asks for beyond that is handled in one of two ways:
+The proxy keeps no conversations, so a tool sends the whole conversation each time, as tools that set `store` to `false` do. It reads text messages, reasoning, and function tools with their calls and results. What a request asks for beyond that is handled in one of two ways:
 
-- **Refused, whatever the key's setting:** anything that would change the answer and that the proxy cannot do. Examples are a stored conversation (`store: true`, `previous_response_id`), images and files, a required output format, and penalties. The `400` error names the field in `param`. Spelling out a default, such as `store: false`, is accepted.
+- **Refused, whatever the key's setting:** anything that would change the answer and that the proxy cannot do. Examples are a stored conversation (`store: true`, `previous_response_id`), a required output format, and penalties. The `400` error names the field: in `param`, or in the message on `/v1/messages`. Spelling out a default, such as `store: false`, is accepted.
 - **Left out:** what a model can answer without, such as a hosted tool like `web_search`, or a field the API does not have. Turn on **Refuse unknown fields** for a key, or run `eidola proxy key fields <id> strict`, to have such a request refused instead.
+
+**Images and files.** The models are shown only text. `/v1/responses` refuses a request with an image or a file. On `/v1/messages` a short note takes its place, which tells the model that something was there and cannot be shown, so a conversation with a screenshot in it can go on. A key that refuses unknown fields refuses it there too.
 
 Some models take a system message only at the start of a conversation. The proxy gives such a model a later one as a user message, or refuses the request under a key that refuses unknown fields.
 
-**Continuing an answer.** An answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped.
+**Continuing an answer.** On `/v1/responses`, an answer that reached its length limit ends with an item whose `status` is `incomplete`. Send that item back as the last one in `input`, and a model that can continue exactly picks up where it stopped. On `/v1/messages`, a conversation that ends with an assistant message is continued from there.
 
-**Reasoning.** A tool that lists `reasoning.encrypted_content` in `include` gets each reasoning item's text in that field as well, so it can send the reasoning back later. Despite OpenAI's name for the field, Eidola's value is **encoded, not encrypted**: anyone who has it can read the reasoning. Treat it like the rest of the conversation.
+**Reasoning.** A tool that lists `reasoning.encrypted_content` in `include` gets each reasoning item's text in that field as well, so it can send the reasoning back later. On `/v1/messages`, each `thinking` block's `signature` holds its text in the same way, even where the tool asked for the thinking itself to be left out. Despite the names of these fields, Eidola's value is **encoded, not encrypted**: anyone who has it can read the reasoning. Treat it like the rest of the conversation. Reasoning that another provider signed or encrypted is left out.
+
+### Claude Code
+
+Claude Code works with a model from Eidola once it is told where to find it. Start it with these environment variables, with the name of a model from `GET /v1/models`:
+
+```sh
+unset ANTHROPIC_API_KEY
+CLAUDE_CONFIG_DIR="$HOME/.claude-eidola" \
+ANTHROPIC_BASE_URL=http://127.0.0.1:11437 \
+ANTHROPIC_AUTH_TOKEN=eid-... \
+ANTHROPIC_MODEL=<model> \
+ANTHROPIC_DEFAULT_OPUS_MODEL=<model> \
+ANTHROPIC_DEFAULT_SONNET_MODEL=<model> \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=<model> \
+CLAUDE_CODE_SUBAGENT_MODEL=<model> \
+CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=<the model's context_length> \
+ENABLE_TOOL_SEARCH=false \
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+CLAUDE_CODE_DISABLE_AGENT_VIEW=1 \
+CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1 \
+claude
+```
+
+- `CLAUDE_CONFIG_DIR` keeps these conversations in a folder of their own. In the usual one, a plain `claude --resume` could pick one up later and send it to Anthropic. The cost is that your own instructions, hooks, MCP servers and login do not apply.
+- `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1` keeps a settings file, even one in a project you do not trust, from sending your key and prompts to another address.
+- Unset `ANTHROPIC_API_KEY`: Claude Code would send it along with the proxy's key.
+- The model is named in several places because Claude Code uses smaller models for some of its work, and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` holds its subagents to it. The proxy does not translate names: one it does not know, such as `claude-…`, is refused.
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` lets it shorten a conversation in time. Otherwise it assumes a much longer limit than many models have. If a conversation does outgrow the model, the proxy says so in the words Claude Code recognizes, and it shortens the conversation by itself.
+- `ENABLE_TOOL_SEARCH=false` gives the model all its tools from the start. Tools added partway change how the prompt begins, and the cached part is lost.
+- `CLAUDE_CODE_DISABLE_AGENT_VIEW=1` turns off background sessions, which might run without these settings.
+- Only requests to the model go through Eidola. Claude Code still contacts Anthropic for some other things, such as checking a web address before it fetches it.
 
 ### Prompt caching
 
 Coding agents and similar tools resend a long, growing conversation on every request. For Eidola models whose engines keep a prefix cache, the proxy lets those requests reuse the work already done on their earlier turns, which makes them faster and cheaper:
 
 - **A tool that names a cache** with OpenAI's `prompt_cache_key` field is cached automatically. Eidola never sends the tool's value: it keeps a random key of its own for each tool, model, cache name and way a prompt begins, holds it only in memory, and replaces it on the same schedule as your conversations' keys.
+- **Claude Code** names its session in a header (`X-Claude-Code-Session-Id`), which counts as naming a cache. It is not sent on either. The API's own `cache_control` is ignored.
 - **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**, or run `eidola proxy key cache <id> auto` (`named` turns it off again; `eidola proxy key list` shows each key's ID and setting). Its requests are then grouped by how each prompt begins.
 - A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are. Where the model is shown its earlier answer exactly as it wrote it, and the tool sends that answer back unchanged, the answer is included.
 
@@ -66,7 +101,7 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 
 ### Errors from a model's server
 
-When a model's server refuses a request, the proxy answers with the server's status and an OpenAI-style error. `code` names a problem with the request itself, such as `context_length_exceeded` when a conversation no longer fits the model, so a tool can shorten it and try again. It is `null` when the server gave no code, and when the refusal concerns something the proxy handles for the tool, such as paying for the request or the backend's own API key.
+When a model's server refuses a request, the proxy answers with the server's status and an error in the shape of the API the tool used. In OpenAI's, `code` names a problem with the request itself, such as `context_length_exceeded` when a conversation no longer fits the model, so a tool can shorten it and try again. It is `null` when the server gave no code, and when the refusal concerns something the proxy handles for the tool, such as paying for the request or the backend's own API key. On `/v1/messages`, a conversation that no longer fits is a `400` whose message begins `prompt is too long`.
 
 ### Reasoning effort
 
@@ -80,9 +115,11 @@ Eidola's hosted models reason before they answer at a level you can set per requ
 | MiMo-V2.6 | off | on | on | on | on | on | on |
 | Qwen3.5 | off | on | on | on | on | on | off |
 
+On `/v1/messages` the level is `output_config.effort`, whose `max` is asked as `xhigh`, and `thinking` of type `disabled` is `none`. A `thinking` budget only chooses a level where no effort is given: it is not a limit.
+
 MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. DeepSeek's levels are its own release's reading of OpenAI's. Any other value is refused. Reasoning is generated output: it is charged as output tokens and counts toward `max_output_tokens`.
 
-On an external OpenAI-compatible backend, the proxy sends the effort as you wrote it, and that backend decides what it means. It refuses one on an on-device model, because it cannot say what the model's template does with it.
+On an external OpenAI-compatible backend, the proxy sends the effort as you wrote it, and that backend decides what it means. On an on-device model it cannot say what the model's template does with a level: `/v1/responses` refuses one, and `/v1/messages`, whose tools send one with every request, leaves it out unless the key refuses unknown fields.
 
 ### Top-k and min-p sampling
 

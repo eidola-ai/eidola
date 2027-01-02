@@ -1,6 +1,9 @@
 use super::super::contract::RefusalKind;
+use super::super::reading::SEALED;
 use super::*;
 use crate::turn_items::Wire;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 fn read_ok(body: &Value) -> ProxyRequest {
     read(body).unwrap_or_else(|refusal| panic!("{body}: {refusal}"))
@@ -14,6 +17,13 @@ fn with(member: &str, value: Value) -> Value {
 
 fn input(items: Value) -> Value {
     json!({"model": "m", "input": items})
+}
+
+fn reply(request: &ProxyRequest) -> &Reply {
+    match &request.reply {
+        api::Reply::Responses(reply) => reply,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn items(request: &ProxyRequest) -> Value {
@@ -255,13 +265,10 @@ fn opening_system_messages_are_joined() {
         ])
     );
     // A refusal of what was built names what the caller wrote.
-    assert_eq!(
-        request.reply.param("input[0].content"),
-        "instructions.content"
-    );
-    assert_eq!(request.reply.param("input[1].content"), "input[2].content");
-    assert_eq!(request.reply.param("reasoning_effort"), "reasoning.effort");
-    assert_eq!(request.reply.param("top_p"), "top_p");
+    assert_eq!(request.param("input[0].content"), "instructions.content");
+    assert_eq!(request.param("input[1].content"), "input[2].content");
+    assert_eq!(request.param("reasoning_effort"), "reasoning.effort");
+    assert_eq!(request.param("top_p"), "top_p");
     // One alone is as it came.
     let alone = read_ok(&json!({"model": "m", "instructions": "one", "input": "q"}));
     assert_eq!(items(&alone)[0]["content"], "one");
@@ -358,10 +365,7 @@ fn a_namespace_s_tools_are_named_by_it_both_ways() {
         request.tool_choice,
         Some(json!({"type": "function", "name": "n__g"}))
     );
-    assert_eq!(
-        request.reply.param("tools[2].name"),
-        "tools[1].tools[1].name"
-    );
+    assert_eq!(request.param("tools[2].name"), "tools[1].tools[1].name");
     let chat = request.body(Wire::Chat, "m", 64, true);
     assert_eq!(
         chat["tool_choice"],
@@ -372,7 +376,7 @@ fn a_namespace_s_tools_are_named_by_it_both_ways() {
         "type": "function_call", "call_id": "c", "name": "n__f", "arguments": "{}",
     }))
     .unwrap();
-    let writer = Writer::new(&request.reply, "m");
+    let writer = Writer::new(reply(&request), "m");
     let said = writer.item(&call, "fc_1", "completed");
     assert_eq!(
         (&said["namespace"], &said["name"]),
@@ -434,7 +438,7 @@ fn a_name_says_something() {
 fn recorded_requests_are_read() {
     let codex: Value = serde_json::from_str(include_str!("fixtures/codex-0.180.0.json")).unwrap();
     let request = read_ok(&codex);
-    assert!(request.stream && request.reply.seals);
+    assert!(request.stream && reply(&request).seals);
     assert!(request.prompt_cache_key.is_some());
     let read = items(&request);
     let kinds: Vec<&str> = read
@@ -530,7 +534,7 @@ fn answered(request: &ProxyRequest, chunks: &[Value]) -> (Vec<Value>, Value) {
 
 fn answered_by(wire: Wire, request: &ProxyRequest, chunks: &[Value]) -> (Vec<Value>, Value) {
     let mut reader = super::super::answer::AnswerReader::new(wire, request.begun(), "m");
-    let mut writer = Writer::new(&request.reply, "m@b");
+    let mut writer = request.reply.writer("m@b");
     let mut out = writer.open();
     for chunk in chunks {
         reader
@@ -542,10 +546,7 @@ fn answered_by(wire: Wire, request: &ProxyRequest, chunks: &[Value]) -> (Vec<Val
         .unwrap();
     let answer = reader.finish().unwrap();
     out.extend(writer.finish(&answer));
-    (
-        events(&out),
-        Writer::new(&request.reply, "m@b").whole(&answer),
-    )
+    (events(&out), request.reply.writer("m@b").whole(&answer))
 }
 
 fn delta(delta: Value) -> Value {
@@ -775,7 +776,7 @@ fn a_filtered_answer_and_a_failed_one_say_so() {
     let response = &events.last().unwrap()["response"];
     assert_eq!(response["incomplete_details"]["reason"], "content_filter");
 
-    let mut writer = Writer::new(&request.reply, "m");
+    let mut writer = request.reply.writer("m");
     let error = crate::error::AppError::Network {
         message: "gone".into(),
     };

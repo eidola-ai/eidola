@@ -1,0 +1,995 @@
+{
+ "from": "Claude Code 2.1.358, -p then --continue, against a server on loopback; long text shortened, ids and paths replaced",
+ "requests": [
+  {
+   "path": "/v1/messages?beta=true",
+   "headers": [
+    [
+     "Authorization",
+     "Bearer KEY"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "User-Agent",
+     "claude-cli/2.1.358 (external, sdk-cli)"
+    ],
+    [
+     "X-Claude-Code-Session-Id",
+     "00000000-0000-4000-8000-000000000000"
+    ],
+    [
+     "anthropic-beta",
+     "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24"
+    ],
+    [
+     "anthropic-version",
+     "2023-06-01"
+    ]
+   ],
+   "body": {
+    "model": "eidola-test",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a […]"
+       },
+       {
+        "type": "text",
+        "text": "read a.txt"
+       }
+      ]
+     },
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /work/project\n - Is a git repository: false\n - Platform: darwin […]",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2.1.358.81b; cc_entrypoint=sdk-cli;"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\nIMPORTANT: Assist with authorized security testing, defensiv […]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacement in a file.\n\n- You must Read the file in this conversatio […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be different from old_stri […]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (default false)",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.\n\n- `file_path` must be an absolute path.\n- By defa […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. Only provide if the f […]",
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provide if the file is too […]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only a […]",
+         "type": "string"
+        },
+        "allow_large": {
+         "description": "Set to true to read a text file, or a line range of one, tha […]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ToolSearch",
+      "description": "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools  […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "Query to find deferred tools. Use \"select:<tool_name>\" for d […]",
+         "type": "string"
+        },
+        "max_results": {
+         "description": "Maximum number of results to return (default: 5)",
+         "default": 5,
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "DeferredToolPlaceholder",
+      "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      },
+      "defer_loading": true
+     }
+    ],
+    "metadata": {
+     "user_id": "{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"00000000-0000-4000-8000-000000000000\",\"cc_entrypoint\":\"sdk-cli\"}"
+    },
+    "max_tokens": 32000,
+    "thinking": {
+     "type": "adaptive",
+     "display": "omitted"
+    },
+    "context_management": {
+     "edits": [
+      {
+       "type": "clear_thinking_20251015",
+       "keep": "all"
+      }
+     ]
+    },
+    "output_config": {
+     "effort": "high"
+    },
+    "stream": true
+   }
+  },
+  {
+   "path": "/v1/messages?beta=true",
+   "headers": [
+    [
+     "Authorization",
+     "Bearer KEY"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "User-Agent",
+     "claude-cli/2.1.358 (external, sdk-cli)"
+    ],
+    [
+     "X-Claude-Code-Session-Id",
+     "00000000-0000-4000-8000-000000000000"
+    ],
+    [
+     "anthropic-beta",
+     "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24"
+    ],
+    [
+     "anthropic-version",
+     "2023-06-01"
+    ]
+   ],
+   "body": {
+    "model": "eidola-test",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a […]"
+       },
+       {
+        "type": "text",
+        "text": "read a.txt"
+       }
+      ]
+     },
+     {
+      "role": "system",
+      "content": "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /work/project\n - Is a git repository: false\n - Platform: darwin […]"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "\n raw reasoning one  \n",
+        "signature": "eidola1.CiByYXcgcmVhc29uaW5nIG9uZSAgCg"
+       },
+       {
+        "type": "text",
+        "text": "  Looking now. \n\n"
+       },
+       {
+        "type": "thinking",
+        "thinking": "",
+        "signature": "eidola1.IHJhdyB0d28gPHx4fD4gCgo"
+       },
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "Read",
+        "input": {
+         "file_path": "/work/project/a.txt"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "tool_use_id": "toolu_1",
+        "type": "tool_result",
+        "content": "1\thello\n2\t",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2.1.358.81b; cc_entrypoint=sdk-cli;"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\nIMPORTANT: Assist with authorized security testing, defensiv […]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacement in a file.\n\n- You must Read the file in this conversatio […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be different from old_stri […]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (default false)",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.\n\n- `file_path` must be an absolute path.\n- By defa […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. Only provide if the f […]",
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provide if the file is too […]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only a […]",
+         "type": "string"
+        },
+        "allow_large": {
+         "description": "Set to true to read a text file, or a line range of one, tha […]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ToolSearch",
+      "description": "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools  […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "Query to find deferred tools. Use \"select:<tool_name>\" for d […]",
+         "type": "string"
+        },
+        "max_results": {
+         "description": "Maximum number of results to return (default: 5)",
+         "default": 5,
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "DeferredToolPlaceholder",
+      "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      },
+      "defer_loading": true
+     }
+    ],
+    "metadata": {
+     "user_id": "{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"00000000-0000-4000-8000-000000000000\",\"cc_entrypoint\":\"sdk-cli\"}"
+    },
+    "max_tokens": 32000,
+    "thinking": {
+     "type": "adaptive",
+     "display": "omitted"
+    },
+    "context_management": {
+     "edits": [
+      {
+       "type": "clear_thinking_20251015",
+       "keep": "all"
+      }
+     ]
+    },
+    "output_config": {
+     "effort": "high"
+    },
+    "stream": true
+   }
+  },
+  {
+   "path": "/v1/messages?beta=true",
+   "headers": [
+    [
+     "Authorization",
+     "Bearer KEY"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "User-Agent",
+     "claude-cli/2.1.358 (external, sdk-cli)"
+    ],
+    [
+     "X-Claude-Code-Session-Id",
+     "00000000-0000-4000-8000-000000000000"
+    ],
+    [
+     "anthropic-beta",
+     "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24"
+    ],
+    [
+     "anthropic-version",
+     "2023-06-01"
+    ]
+   ],
+   "body": {
+    "model": "eidola-test",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a […]"
+       },
+       {
+        "type": "text",
+        "text": "read a.txt"
+       }
+      ]
+     },
+     {
+      "role": "system",
+      "content": "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /work/project\n - Is a git repository: false\n - Platform: darwin […]"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "\n raw reasoning one  \n",
+        "signature": "eidola1.CiByYXcgcmVhc29uaW5nIG9uZSAgCg"
+       },
+       {
+        "type": "text",
+        "text": "  Looking now. \n\n"
+       },
+       {
+        "type": "thinking",
+        "thinking": "",
+        "signature": "eidola1.IHJhdyB0d28gPHx4fD4gCgo"
+       },
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "Read",
+        "input": {
+         "file_path": "/work/project/a.txt"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "tool_use_id": "toolu_1",
+        "type": "tool_result",
+        "content": "1\thello\n2\t"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": " raw two <|x|> \n\n",
+        "signature": "eidola1.IHJhdyB0d28gPHx4fD4gCgo"
+       },
+       {
+        "type": "text",
+        "text": "ok. "
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "read it again",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2.1.358.81b; cc_entrypoint=sdk-cli;"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\nIMPORTANT: Assist with authorized security testing, defensiv […]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacement in a file.\n\n- You must Read the file in this conversatio […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be different from old_stri […]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (default false)",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.\n\n- `file_path` must be an absolute path.\n- By defa […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. Only provide if the f […]",
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provide if the file is too […]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only a […]",
+         "type": "string"
+        },
+        "allow_large": {
+         "description": "Set to true to read a text file, or a line range of one, tha […]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ToolSearch",
+      "description": "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools  […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "Query to find deferred tools. Use \"select:<tool_name>\" for d […]",
+         "type": "string"
+        },
+        "max_results": {
+         "description": "Maximum number of results to return (default: 5)",
+         "default": 5,
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "DeferredToolPlaceholder",
+      "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      },
+      "defer_loading": true
+     }
+    ],
+    "metadata": {
+     "user_id": "{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"00000000-0000-4000-8000-000000000000\",\"cc_entrypoint\":\"sdk-cli\"}"
+    },
+    "max_tokens": 32000,
+    "thinking": {
+     "type": "adaptive",
+     "display": "omitted"
+    },
+    "context_management": {
+     "edits": [
+      {
+       "type": "clear_thinking_20251015",
+       "keep": "all"
+      }
+     ]
+    },
+    "output_config": {
+     "effort": "high"
+    },
+    "stream": true
+   }
+  },
+  {
+   "path": "/v1/messages?beta=true",
+   "headers": [
+    [
+     "Authorization",
+     "Bearer KEY"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ],
+    [
+     "User-Agent",
+     "claude-cli/2.1.358 (external, sdk-cli)"
+    ],
+    [
+     "X-Claude-Code-Session-Id",
+     "00000000-0000-4000-8000-000000000000"
+    ],
+    [
+     "anthropic-beta",
+     "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24"
+    ],
+    [
+     "anthropic-version",
+     "2023-06-01"
+    ]
+   ],
+   "body": {
+    "model": "eidola-test",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a […]"
+       },
+       {
+        "type": "text",
+        "text": "read a.txt"
+       }
+      ]
+     },
+     {
+      "role": "system",
+      "content": "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /work/project\n - Is a git repository: false\n - Platform: darwin […]"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "\n raw reasoning one  \n",
+        "signature": "eidola1.CiByYXcgcmVhc29uaW5nIG9uZSAgCg"
+       },
+       {
+        "type": "text",
+        "text": "  Looking now. \n\n"
+       },
+       {
+        "type": "thinking",
+        "thinking": "",
+        "signature": "eidola1.IHJhdyB0d28gPHx4fD4gCgo"
+       },
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "Read",
+        "input": {
+         "file_path": "/work/project/a.txt"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "tool_use_id": "toolu_1",
+        "type": "tool_result",
+        "content": "1\thello\n2\t"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": " raw two <|x|> \n\n",
+        "signature": "eidola1.IHJhdyB0d28gPHx4fD4gCgo"
+       },
+       {
+        "type": "text",
+        "text": "ok. "
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "read it again"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "\n raw reasoning one  \n",
+        "signature": "eidola1.CiByYXcgcmVhc29uaW5nIG9uZSAgCg"
+       },
+       {
+        "type": "text",
+        "text": "  Looking now. \n\n"
+       },
+       {
+        "type": "thinking",
+        "thinking": "",
+        "signature": "eidola1.IHJhdyB0d28gPHx4fD4gCgo"
+       },
+       {
+        "type": "tool_use",
+        "id": "toolu_3",
+        "name": "Read",
+        "input": {
+         "file_path": "/work/project/a.txt"
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "tool_use_id": "toolu_3",
+        "type": "tool_result",
+        "content": "1\thello\n2\t",
+        "cache_control": {
+         "type": "ephemeral"
+        }
+       }
+      ]
+     }
+    ],
+    "system": [
+     {
+      "type": "text",
+      "text": "x-anthropic-billing-header: cc_version=2.1.358.81b; cc_entrypoint=sdk-cli;"
+     },
+     {
+      "type": "text",
+      "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     },
+     {
+      "type": "text",
+      "text": "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\nIMPORTANT: Assist with authorized security testing, defensiv […]",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ],
+    "tools": [
+     {
+      "name": "Edit",
+      "description": "Performs exact string replacement in a file.\n\n- You must Read the file in this conversatio […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to modify",
+         "type": "string"
+        },
+        "old_string": {
+         "description": "The text to replace",
+         "type": "string"
+        },
+        "new_string": {
+         "description": "The text to replace it with (must be different from old_stri […]",
+         "type": "string"
+        },
+        "replace_all": {
+         "description": "Replace all occurrences of old_string (default false)",
+         "default": false,
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path",
+        "old_string",
+        "new_string"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "Read",
+      "description": "Reads a file from the local filesystem.\n\n- `file_path` must be an absolute path.\n- By defa […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "file_path": {
+         "description": "The absolute path to the file to read",
+         "type": "string"
+        },
+        "offset": {
+         "description": "The line number to start reading from. Only provide if the f […]",
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "limit": {
+         "description": "The number of lines to read. Only provide if the file is too […]",
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "maximum": 9007199254740991
+        },
+        "pages": {
+         "description": "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only a […]",
+         "type": "string"
+        },
+        "allow_large": {
+         "description": "Set to true to read a text file, or a line range of one, tha […]",
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "file_path"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "ToolSearch",
+      "description": "Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools  […]",
+      "input_schema": {
+       "$schema": "https://json-schema.org/draft/2020-12/schema",
+       "type": "object",
+       "properties": {
+        "query": {
+         "description": "Query to find deferred tools. Use \"select:<tool_name>\" for d […]",
+         "type": "string"
+        },
+        "max_results": {
+         "description": "Maximum number of results to return (default: 5)",
+         "default": 5,
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ],
+       "additionalProperties": false
+      }
+     },
+     {
+      "name": "DeferredToolPlaceholder",
+      "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      },
+      "defer_loading": true
+     }
+    ],
+    "metadata": {
+     "user_id": "{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"00000000-0000-4000-8000-000000000000\",\"cc_entrypoint\":\"sdk-cli\"}"
+    },
+    "max_tokens": 32000,
+    "thinking": {
+     "type": "adaptive",
+     "display": "omitted"
+    },
+    "context_management": {
+     "edits": [
+      {
+       "type": "clear_thinking_20251015",
+       "keep": "all"
+      }
+     ]
+    },
+    "output_config": {
+     "effort": "high"
+    },
+    "stream": true
+   }
+  }
+ ]
+}

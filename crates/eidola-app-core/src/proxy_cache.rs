@@ -230,16 +230,35 @@ impl Generated {
     }
 }
 
-/// The JSON `arguments` are, written without spaces; `None` where they are no
-/// JSON.
+/// The JSON `arguments` are, written one way: without spaces, and a whole
+/// number without the fraction or exponent a caller that reads numbers as
+/// JavaScript does leaves off. `None` where they are no JSON.
 fn compact(arguments: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(arguments).ok()?;
+    /// The largest whole number every integer below is one of, as a double.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    fn whole(value: &mut Value) {
+        match value {
+            Value::Number(number) if number.is_f64() => {
+                if let Some(n) = number
+                    .as_f64()
+                    .filter(|n| n.fract() == 0.0 && n.abs() < EXACT)
+                {
+                    *value = Value::from(n as i64);
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(whole),
+            Value::Object(values) => values.values_mut().for_each(whole),
+            _ => {}
+        }
+    }
+    let mut value: Value = serde_json::from_str(arguments).ok()?;
+    whole(&mut value);
     Some(value.to_string())
 }
 
 /// The digest of each run of `items` from the first, from none of them to all,
 /// without what a caller does not give back as it was: token lengths, whether
-/// the last was cut off, and how a call's arguments are spaced.
+/// the last was cut off, and how a call's arguments are written ([`compact`]).
 fn bare_digests(items: &[Item]) -> Vec<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut digests = vec![[0u8; 32]];
@@ -757,6 +776,16 @@ mod tests {
         }
         for other in [r#"{"path":"b.txt","lines":[1,2]}"#, r#"{"path": "a.txt""#] {
             assert_eq!(restored(other), call(other));
+        }
+        for (one, other, same) in [
+            ("[1.0, -2.50, 1e5]", "[1,-2.5,100000]", true),
+            ("[1.5]", "[1]", false),
+            // Past what a double holds exactly.
+            ("[9007199254740993]", "[9007199254740992]", false),
+            ("[9007199254740994.0]", "[9007199254740994]", false),
+            ("[1e300]", "[1]", false),
+        ] {
+            assert_eq!(compact(one) == compact(other), same, "{one} {other}");
         }
     }
 

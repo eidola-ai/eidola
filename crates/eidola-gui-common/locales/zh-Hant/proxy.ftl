@@ -1,6 +1,6 @@
 # 設定 ▸ 代理 —— 本機推論代理（src/proxy_settings.rs），繁體中文。
 
-proxy-lead = 讓這台電腦上的其他工具使用你透過 Eidola 取用的模型。它們使用 OpenAI API，請求的每次補全都會寫入「紀錄」。其餘取決於請求前往何處：Eidola 託管服務經過證明，由你的錢包付費；裝置端模型在這台電腦上執行，不產生費用；你自己加入的伺服器會被直接存取，沒有證明，適用該伺服器自己的條款。
+proxy-lead = 讓這台電腦上的其他工具使用你透過 Eidola 取用的模型。它們使用 OpenAI 或 Anthropic 的 API，請求的每次補全都會寫入「紀錄」。其餘取決於請求前往何處：Eidola 託管服務經過證明，由你的錢包付費；裝置端模型在這台電腦上執行，不產生費用；你自己加入的伺服器會被直接存取，沒有證明，適用該伺服器自己的條款。
 
 proxy-serve = 處理請求
 proxy-serve-name = 透過 Eidola 處理本機請求
@@ -29,8 +29,8 @@ proxy-exposure-downloaded = 全部已下載
 proxy-exposure-note = 「全部已下載」會在第一個指定該模型的請求到來時啟動引擎，這需要一段時間並佔用記憶體。「僅已載入」只提供正在執行的模型。
 
 proxy-keys = API 金鑰
-proxy-keys-note = 工具以 Bearer 權杖傳送金鑰。Eidola 只保存它的雜湊，因此金鑰只顯示一次，之後無法再次顯示。
-proxy-keys-cache-note = 指明 prompt_cache_key 的請求會以 Eidola 自己的金鑰快取，絕不使用工具的，該金鑰依 Eidola 的時間表更換。「自動快取」也會快取工具的其他請求，依每個提示詞的開頭分組。作答的伺服器能看出同一金鑰下的請求屬於一組。
+proxy-keys-note = 工具以 Bearer 權杖或 x-api-key 傳送金鑰。Eidola 只保存它的雜湊，因此金鑰只顯示一次，之後無法再次顯示。
+proxy-keys-cache-note = 指明快取（prompt_cache_key 或 Claude Code 的工作階段）的請求會以 Eidola 自己的金鑰快取，絕不使用工具的，該金鑰依 Eidola 的時間表更換。「自動快取」也會快取工具的其他請求，依每個提示詞的開頭分組。作答的伺服器能看出同一金鑰下的請求屬於一組。
 proxy-keys-empty = 尚無金鑰——在你建立之前，任何東西都無法存取代理。
 proxy-key-label-placeholder = 什麼將使用這個金鑰？
 proxy-key-create = 產生金鑰

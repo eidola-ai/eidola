@@ -1,6 +1,6 @@
 # Ajustes ▸ Proxy — el proxy de inferencia local (src/proxy_settings.rs), español.
 
-proxy-lead = Permite que otras herramientas de este ordenador usen los modelos a los que llegas con Eidola. Hablan la API de OpenAI, y cada respuesta que piden queda anotada en el Registro. Lo demás depende de adónde vaya: el servicio alojado de Eidola está atestiguado y se paga desde tu monedero; un modelo en el dispositivo se ejecuta en este ordenador y no cuesta nada; a un servidor que añadiste tú se llega directamente, sin atestación, bajo las condiciones de ese servidor.
+proxy-lead = Permite que otras herramientas de este ordenador usen los modelos a los que llegas con Eidola. Hablan la API de OpenAI o la de Anthropic, y cada respuesta que piden queda anotada en el Registro. Lo demás depende de adónde vaya: el servicio alojado de Eidola está atestiguado y se paga desde tu monedero; un modelo en el dispositivo se ejecuta en este ordenador y no cuesta nada; a un servidor que añadiste tú se llega directamente, sin atestación, bajo las condiciones de ese servidor.
 
 proxy-serve = Atender solicitudes
 proxy-serve-name = Atender solicitudes locales a través de Eidola
@@ -29,8 +29,8 @@ proxy-exposure-downloaded = Todos los descargados
 proxy-exposure-note = «Todos los descargados» inicia un motor con la primera solicitud que nombre un modelo, lo que tarda un rato y ocupa memoria. «Solo los cargados» ofrece lo que ya está en ejecución.
 
 proxy-keys = Claves de API
-proxy-keys-note = Una herramienta envía su clave como token de portador. Eidola solo guarda un hash, así que una clave se muestra una vez y no se puede volver a mostrar.
-proxy-keys-cache-note = Una solicitud que indica un prompt_cache_key se guarda en caché con una clave propia de Eidola, nunca la de la herramienta, y esa clave cambia según el calendario de Eidola. «Caché automática» guarda también las demás solicitudes de la herramienta, agrupadas por cómo empieza cada prompt. El servidor que responde puede saber que las solicitudes con una misma clave van juntas.
+proxy-keys-note = Una herramienta envía su clave como token de portador o en x-api-key. Eidola solo guarda un hash, así que una clave se muestra una vez y no se puede volver a mostrar.
+proxy-keys-cache-note = Una solicitud que indica su caché (un prompt_cache_key o la sesión de Claude Code) se guarda en caché con una clave propia de Eidola, nunca la de la herramienta, y esa clave cambia según el calendario de Eidola. «Caché automática» guarda también las demás solicitudes de la herramienta, agrupadas por cómo empieza cada prompt. El servidor que responde puede saber que las solicitudes con una misma clave van juntas.
 proxy-keys-empty = Aún no hay claves: nada puede llegar al proxy hasta que crees una.
 proxy-key-label-placeholder = ¿Qué va a usar esta clave?
 proxy-key-create = Generar una clave

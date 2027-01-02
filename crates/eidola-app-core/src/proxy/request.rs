@@ -3,7 +3,7 @@
 //!
 //! One module per API a caller may speak reads its bodies into a
 //! [`ProxyRequest`] and writes the answer back in that API's shape
-//! ([`super::responses`] is the one there is). Everything between, from the
+//! ([`super::api`]). Everything between, from the
 //! route to the record, reads only what is here, and every route is sent what
 //! is built here: items for an Eidola route that takes them, and otherwise the
 //! chat completion they group into ([`crate::turn_items::chat_messages`]).
@@ -15,8 +15,9 @@ use eidola_common::pricing::Prompt;
 use eidola_common::prompt_rules::{PromptFormat, ReasoningEffort};
 use serde_json::{Value, json};
 
+use super::api::{Api, Reply};
 use super::contract::RequestRefusal;
-use super::responses;
+use super::reading::Paths;
 use crate::error::AppError;
 use crate::turn_items::{self, Wire};
 
@@ -34,6 +35,10 @@ pub struct ProxyRequest {
     pub(crate) tool_choice: Option<Value>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) reasoning_effort: Option<Value>,
+    /// Whether the effort is one a tool sends with every request rather than a
+    /// choice of its user's: a flexible key's is then left out where the route
+    /// takes none.
+    pub(crate) effort_is_optional: bool,
     /// The sampling members, as sent: `temperature`, `top_p`, `top_k`, `min_p`,
     /// `seed` and `stop`. A local route holds them to what its `llama-server`
     /// takes, an Eidola one to the shared type's ranges, and an external
@@ -52,14 +57,29 @@ pub struct ProxyRequest {
     /// it refuses the request where the caller's key refuses what cannot be
     /// honored ([`super::ProxyCaller::strict_fields`]).
     pub(crate) left_out: Option<RequestRefusal>,
+    /// Where its items and tools are in the caller's body.
+    pub(crate) paths: Paths,
     /// How the answer is written back.
-    pub(crate) reply: responses::Reply,
+    pub(crate) reply: Reply,
 }
 
 impl ProxyRequest {
-    /// Read a `/v1/responses` body ([`responses::read`]).
+    /// Read a `/v1/responses` body.
     pub fn from_json(body: &Value) -> Result<Self, AppError> {
-        responses::read(body).map_err(|refusal| AppError::UnsupportedRequest { refusal })
+        Self::read(Api::Responses, body)
+    }
+
+    /// Read a body written for `api`.
+    pub(crate) fn read(api: Api, body: &Value) -> Result<Self, AppError> {
+        api.read(body)
+            .map_err(|refusal| AppError::UnsupportedRequest { refusal })
+    }
+
+    /// The caller's own path to what this request calls `param`.
+    pub(crate) fn param(&self, param: &str) -> String {
+        self.paths
+            .of(param)
+            .unwrap_or_else(|| self.reply.member(param).to_string())
     }
 
     /// Whether the caller's key refuses what cannot be honored.

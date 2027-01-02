@@ -1,6 +1,6 @@
 # 设置 ▸ 代理 —— 本地推理代理（src/proxy_settings.rs），简体中文。
 
-proxy-lead = 让这台电脑上的其他工具使用你通过 Eidola 访问的模型。它们使用 OpenAI API，请求的每次补全都会写入“记录”。其余取决于请求去往哪里：Eidola 托管服务经过证明，由你的钱包付费；设备端模型在这台电脑上运行，不产生费用；你自己添加的服务器会被直接访问，没有证明，适用该服务器自己的条款。
+proxy-lead = 让这台电脑上的其他工具使用你通过 Eidola 访问的模型。它们使用 OpenAI 或 Anthropic 的 API，请求的每次补全都会写入“记录”。其余取决于请求去往哪里：Eidola 托管服务经过证明，由你的钱包付费；设备端模型在这台电脑上运行，不产生费用；你自己添加的服务器会被直接访问，没有证明，适用该服务器自己的条款。
 
 proxy-serve = 处理请求
 proxy-serve-name = 通过 Eidola 处理本地请求
@@ -29,8 +29,8 @@ proxy-exposure-downloaded = 全部已下载
 proxy-exposure-note = “全部已下载”会在第一个指定该模型的请求到来时启动引擎，这需要一段时间并占用内存。“仅已加载”只提供正在运行的模型。
 
 proxy-keys = API 密钥
-proxy-keys-note = 工具以 Bearer 令牌发送密钥。Eidola 只保存它的哈希，因此密钥只显示一次，之后无法再次显示。
-proxy-keys-cache-note = 指明 prompt_cache_key 的请求会以 Eidola 自己的密钥缓存，绝不使用工具的，该密钥按 Eidola 的时间表更换。“自动缓存”也会缓存工具的其他请求，按每个提示词的开头分组。作答的服务器能看出同一密钥下的请求属于一组。
+proxy-keys-note = 工具以 Bearer 令牌或 x-api-key 发送密钥。Eidola 只保存它的哈希，因此密钥只显示一次，之后无法再次显示。
+proxy-keys-cache-note = 指明缓存（prompt_cache_key 或 Claude Code 的会话）的请求会以 Eidola 自己的密钥缓存，绝不使用工具的，该密钥按 Eidola 的时间表更换。“自动缓存”也会缓存工具的其他请求，按每个提示词的开头分组。作答的服务器能看出同一密钥下的请求属于一组。
 proxy-keys-empty = 尚无密钥——在你创建之前，任何东西都无法访问代理。
 proxy-key-label-placeholder = 什么将使用这个密钥？
 proxy-key-create = 生成密钥

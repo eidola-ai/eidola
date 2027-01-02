@@ -9,12 +9,14 @@
 //!
 //! ## What it exposes, and what it refuses to
 //!
-//! Three routes, and they are the whole surface:
+//! Four routes, and they are the whole surface:
 //!
 //! - `GET /v1/models` — what the exposed backends offer.
 //! - `GET /v1/models/{id}` — one of them.
 //! - `POST /v1/responses` — inference, streaming or not, in the Responses API
 //!   ([`super::responses`]).
+//! - `POST /v1/messages` — the same, in Anthropic's Messages API
+//!   ([`super::messages`]).
 //!
 //! Everything else is a `404`, and that is a **capability** statement rather
 //! than a gap, the same one [`crate::ipc`]'s verb surface makes: what has no
@@ -26,12 +28,12 @@
 //!
 //! ## Authentication
 //!
-//! `Authorization: Bearer <key>`, checked against the digests in `proxy_key`.
+//! `Authorization: Bearer <key>` or `x-api-key: <key>`, checked against the digests in `proxy_key`.
 //! **A proxy with no live keys refuses everything** rather than running open:
 //! "no keys yet" and "everyone welcome" must not be the same state, and the
 //! first is what a freshly enabled proxy is.
 //!
-//! That header is consumed here and **never forwarded** — see
+//! Those headers are consumed here and **never forwarded** — see
 //! [`super::route::UpstreamHeaders`], which is the enumeration of what does go.
 
 use std::convert::Infallible;
@@ -46,6 +48,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use super::api::Api;
 use super::route::{ProxyRequest, ProxyStreamEvent};
 use crate::AppCore;
 use crate::error::AppError;
@@ -214,8 +217,9 @@ pub(crate) async fn serve_admitted<I>(
             // is answered as the newcomer would have been at capacity, and
             // the connection then closes.
             let response = if in_hand.began_after_leave() && !shutdown.is_latched() {
+                let api = spoken(&request);
                 discard_body(request).await;
-                overloaded_response()
+                overloaded_response(api)
             } else {
                 answer(core, request, shutdown, tenancy).await
             };
@@ -307,8 +311,9 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let service = service_fn(|request: Request<Incoming>| async move {
+        let api = spoken(&request);
         discard_body(request).await;
-        Ok::<_, Infallible>(overloaded_response())
+        Ok::<_, Infallible>(overloaded_response(api))
     });
     let refusing = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
@@ -343,8 +348,9 @@ const OVERLOAD_RETRY_AFTER_SECS: u64 = 5;
 /// The proxy is at capacity: every connection has a request in hand, or
 /// [`super::work::MAX_ACTIVE_COMPLETIONS`] completions are running. Nothing
 /// was started, so a retry is a fresh request.
-fn overloaded_response() -> Response<ProxyBody> {
+fn overloaded_response(api: Api) -> Response<ProxyBody> {
     let mut response = error_response(
+        api,
         StatusCode::SERVICE_UNAVAILABLE,
         "server_error",
         "This proxy is at capacity; try again shortly.",
@@ -364,18 +370,24 @@ async fn answer(
     shutdown: Shutdown,
     tenancy: Arc<super::listener::Tenancy>,
 ) -> Response<ProxyBody> {
+    let api = spoken(&request);
     if shutdown.is_latched() {
-        return shutting_down_response();
+        return shutting_down_response(api);
     }
 
-    let lookup = match bearer_token(&request) {
-        Some(key) => Some(core.authenticate_proxy_key(key).await),
-        None => None,
-    };
-    let caller = match admit(lookup) {
+    // **Either header may hold the key**: Claude Code sends both where it was
+    // given both, and the other is then a key to Anthropic's own API.
+    let mut admission = admit(None);
+    for key in presented_keys(&request) {
+        admission = admit(Some(core.authenticate_proxy_key(key).await));
+        if !matches!(admission, Admission::InvalidKey) {
+            break;
+        }
+    }
+    let caller = match admission {
         Admission::Admit(caller) => caller,
-        Admission::InvalidKey => return invalid_key_response(),
-        Admission::Failed(e) => return app_error_response(&e),
+        Admission::InvalidKey => return invalid_key_response(api),
+        Admission::Failed(e) => return app_error_response(api, &e),
     };
 
     // **The latch is asked at the door and again on the last line before
@@ -383,11 +395,11 @@ async fn answer(
     //
     // A third point check was the tempting fix and the wrong one. This function
     // grew an `await` between the check and the dispatch twice (authentication,
-    // then the body collection inside `responses_response`), and each time the
+    // then the body collection inside `inference_response`), and each time the
     // gap re-opened: a request that had passed the check resumed after teardown
     // began and went on to spend. Answering that with one more check at
     // whichever line happens to be last today only moves the next gap. So the
-    // authoritative question is asked **inside `responses_response`,
+    // authoritative question is asked **inside `inference_response`,
     // immediately before each of its two dispatch points** (`proxy_respond`,
     // `proxy_respond_stream`), which is where the spending actually starts — every
     // future await added upstream of them is covered without anyone
@@ -403,21 +415,24 @@ async fn answer(
             let id = percent_decode(&path["/v1/models/".len()..]);
             until_shutdown(&tenancy, &shutdown, models_response(&core, Some(id))).await
         }
-        (&Method::POST, "/v1/responses") => {
-            responses_response(core, request, caller, shutdown, tenancy).await
+        (&Method::POST, path) if Api::at(path) == Some(api) => {
+            inference_response(core, api, request, caller, shutdown, tenancy).await
         }
         // Where most tools first look: told where to go instead.
         (_, "/v1/chat/completions") => error_response(
+            api,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "Eidola's local proxy does not serve chat completions: set the tool to use the \
-             Responses API (/v1/responses).",
+             Responses API (/v1/responses) or the Messages API (/v1/messages).",
             None,
         ),
         _ => error_response(
+            api,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "Eidola's local proxy serves model listing and the Responses API only.",
+            "Eidola's local proxy serves model listing, the Responses API and the Messages API \
+             only.",
             None,
         ),
     }
@@ -457,8 +472,9 @@ pub(crate) fn admit(lookup: Option<Result<Option<super::ProxyCaller>, AppError>>
 /// One answer for "no key", "wrong key" and "revoked key". Which of the three
 /// it was is not something a caller holding the wrong one is owed, and the
 /// reader can see every key's standing in Settings.
-fn invalid_key_response() -> Response<ProxyBody> {
+fn invalid_key_response(api: Api) -> Response<ProxyBody> {
     error_response(
+        api,
         StatusCode::UNAUTHORIZED,
         "invalid_request_error",
         "Invalid API key. Generate one in Eidola under Settings ▸ Proxy.",
@@ -468,8 +484,9 @@ fn invalid_key_response() -> Response<ProxyBody> {
 
 /// The process is going away. Written from two places — before the request is
 /// looked at, and again before it is dispatched — so the two cannot drift.
-fn shutting_down_response() -> Response<ProxyBody> {
+fn shutting_down_response(api: Api) -> Response<ProxyBody> {
     error_response(
+        api,
         StatusCode::SERVICE_UNAVAILABLE,
         "server_error",
         "Eidola is shutting down",
@@ -497,8 +514,24 @@ async fn until_shutdown(
 ) -> Response<ProxyBody> {
     tokio::select! {
         response = answer => response,
-        () = shutdown_asked(tenancy, shutdown) => shutting_down_response(),
+        () = shutdown_asked(tenancy, shutdown) => shutting_down_response(Api::Responses),
     }
+}
+
+/// The API a request is answered in.
+fn spoken<B>(request: &Request<B>) -> Api {
+    Api::spoken_at(request.uri().path())
+}
+
+/// The keys a request presents: its bearer token, then its `x-api-key`, where
+/// Anthropic's clients put one.
+fn presented_keys<B>(request: &Request<B>) -> Vec<String> {
+    let header = request.headers().get("x-api-key");
+    let key = header
+        .and_then(|value| value.to_str().ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    bearer_token(request).into_iter().chain(key).collect()
 }
 
 /// The bearer token a request presents, if it presents one in that form.
@@ -538,7 +571,7 @@ fn percent_decode(segment: &str) -> String {
 async fn models_response(core: &AppCore, one: Option<String>) -> Response<ProxyBody> {
     let models = match core.proxy_models().await {
         Ok(models) => models,
-        Err(e) => return app_error_response(&e),
+        Err(e) => return app_error_response(Api::Responses, &e),
     };
     match one {
         // A model its backend lists with nothing serving it now is one every
@@ -561,8 +594,9 @@ async fn models_response(core: &AppCore, one: Option<String>) -> Response<ProxyB
             Some(model) if model.listed_available() => {
                 json_response(StatusCode::OK, model_entry(model))
             }
-            Some(_) => app_error_response(&AppError::ModelNotServing { model: id }),
+            Some(_) => app_error_response(Api::Responses, &AppError::ModelNotServing { model: id }),
             None => error_response(
+                Api::Responses,
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
                 &format!("The model `{id}` does not exist or is not exposed by this proxy."),
@@ -605,9 +639,10 @@ fn backend_of(id: &str) -> String {
     crate::backends::parse_model_ref(id).backend_id
 }
 
-/// `POST /v1/responses`.
-async fn responses_response(
+/// An answer asked for in `api`.
+async fn inference_response(
     core: Arc<AppCore>,
+    api: Api,
     request: Request<Incoming>,
     caller: super::ProxyCaller,
     shutdown: Shutdown,
@@ -618,6 +653,7 @@ async fn responses_response(
     // that will be refused once it arrives, so it is refused now and the
     // drain's time goes to the completions already running.
     let shutting_down = shutdown_asked(&tenancy, &shutdown);
+    let cache_name = api.cache_name(request.headers());
     // **Bounded in both dimensions, because they are different dimensions.**
     // `Limited` bounds the bytes; the deadline bounds the clock. Hyper's own
     // deadline ended with the head, so a caller that declares a body under the
@@ -629,16 +665,17 @@ async fn responses_response(
     );
     let read = tokio::select! {
         read = reading => read,
-        () = shutting_down => return shutting_down_response(),
+        () = shutting_down => return shutting_down_response(api),
     };
     let collected = match read {
         Ok(Ok(collected)) => collected.to_bytes(),
         Ok(Err(error)) => {
             let (status, message) = unread_body_answer(error.as_ref());
-            return error_response(status, "invalid_request_error", message, None);
+            return error_response(api, status, "invalid_request_error", message, None);
         }
         Err(_) => {
             return error_response(
+                api,
                 StatusCode::REQUEST_TIMEOUT,
                 "invalid_request_error",
                 "The request body did not arrive in time.",
@@ -650,6 +687,7 @@ async fn responses_response(
         Ok(body) => body,
         Err(e) => {
             return error_response(
+                api,
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 &format!("The request body is not valid JSON: {e}"),
@@ -657,12 +695,15 @@ async fn responses_response(
             );
         }
     };
-    let mut parsed = match ProxyRequest::from_json(&body) {
+    let mut parsed = match ProxyRequest::read(api, &body) {
         Ok(parsed) => parsed,
-        Err(e) => return app_error_response(&e),
+        Err(e) => return app_error_response(api, &e),
     };
     // Who asked: what scopes the request's prefix-cache lineage.
     parsed.caller = Some(caller);
+    if cache_name.is_some() {
+        parsed.prompt_cache_key = cache_name;
+    }
 
     // **The last line before either kind of spending.** Everything above this
     // — reading a body a slow client is still uploading, parsing it, reading
@@ -678,7 +719,7 @@ async fn responses_response(
     // check — which is the whole reason this sits at the dispatch rather than
     // at the door.
     if shutdown.is_latched() {
-        return shutting_down_response();
+        return shutting_down_response(api);
     }
     // **Admission is counted on the work, not the socket**, and the ticket
     // travels into the task that runs the turn on the core's runtime: a caller
@@ -688,14 +729,14 @@ async fn responses_response(
     // awaited before either dispatch, for the latch's reason.
     let ticket = match core.proxy_work.admit() {
         Ok(ticket) => ticket,
-        Err(super::work::Refusal::AtCapacity) => return overloaded_response(),
-        Err(super::work::Refusal::Closed) => return shutting_down_response(),
+        Err(super::work::Refusal::AtCapacity) => return overloaded_response(api),
+        Err(super::work::Refusal::Closed) => return shutting_down_response(api),
     };
 
     if !parsed.stream {
         return match core.proxy_respond(parsed, ticket).await {
             Ok(answer) => json_response(StatusCode::OK, answer.body),
-            Err(e) => app_error_response(&e),
+            Err(e) => app_error_response(api, &e),
         };
     }
 
@@ -740,14 +781,16 @@ async fn responses_response(
         // The channel closed with no `Open`: the turn never reached the
         // upstream, so its error is the whole answer.
         _ => match streaming.await {
-            Ok(Err(e)) => app_error_response(&e),
+            Ok(Err(e)) => app_error_response(api, &e),
             Ok(Ok(())) => error_response(
+                api,
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "The upstream closed before answering.",
                 None,
             ),
             Err(_) => error_response(
+                api,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "The request could not be completed.",
@@ -757,16 +800,27 @@ async fn responses_response(
     }
 }
 
-/// Map a typed failure onto the OpenAI error shape.
+/// Map a typed failure onto the error shape of the caller's `api`.
 ///
 /// **Routing is on the variant, never on a message** — the same rule the GUI's
 /// error copy follows. What a caller can do about a failure is a property of
 /// its kind: a funding problem is the reader's to fix in Eidola, an unexposed
 /// model is the tool's request to change, and an upstream's own status is
 /// passed through so a client's retry logic sees what really happened.
-pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
-    let answer = error_answer(error);
-    json_response(answer.status, answer.body())
+fn app_error_response(api: Api, error: &AppError) -> Response<ProxyBody> {
+    refusal(api, &error_answer(error))
+}
+
+fn refusal(api: Api, answer: &ErrorAnswer<'_>) -> Response<ProxyBody> {
+    let (status, document) = api.error(answer);
+    let mut response = json_response(status, document);
+    if api.says_not_to_retry(status) {
+        response.headers_mut().insert(
+            "x-should-retry",
+            hyper::header::HeaderValue::from_static("false"),
+        );
+    }
+    response
 }
 
 /// What a caller is told of a failure: its status, the OpenAI error `type`
@@ -782,19 +836,20 @@ pub(crate) struct ErrorAnswer<'a> {
     pub(crate) param: Option<String>,
 }
 
-impl ErrorAnswer<'_> {
-    /// The OpenAI error document: `{"error": {...}}`, with `param` where the
-    /// failure names a member of the request.
-    fn body(&self) -> Value {
-        let mut error = json!({
-            "message": self.message,
-            "type": self.kind,
-            "code": self.code,
-        });
-        if let Some(param) = &self.param {
-            error["param"] = json!(param);
+impl ErrorAnswer<'static> {
+    fn new(
+        status: StatusCode,
+        kind: &'static str,
+        message: impl Into<String>,
+        code: Option<&'static str>,
+    ) -> Self {
+        Self {
+            status,
+            kind,
+            code,
+            message: message.into(),
+            param: None,
         }
-        json!({ "error": error })
     }
 }
 
@@ -1146,21 +1201,13 @@ fn unread_body_answer(
 }
 
 fn error_response(
+    api: Api,
     status: StatusCode,
-    kind: &str,
+    kind: &'static str,
     message: &str,
-    code: Option<&str>,
+    code: Option<&'static str>,
 ) -> Response<ProxyBody> {
-    json_response(
-        status,
-        json!({
-            "error": {
-                "message": message,
-                "type": kind,
-                "code": code,
-            }
-        }),
-    )
+    refusal(api, &ErrorAnswer::new(status, kind, message, code))
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response<ProxyBody> {
@@ -1228,6 +1275,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_read_from_either_header() {
+        let request = |bearer: Option<&str>, key: Option<&str>| {
+            let mut request = request_with_auth(bearer);
+            if let Some(key) = key {
+                let key = key.parse().expect("a header");
+                request.headers_mut().insert("x-api-key", key);
+            }
+            presented_keys(&request)
+        };
+        assert_eq!(request(Some("Bearer a"), Some("b")), ["a", "b"]);
+        assert_eq!(request(None, Some(" b ")), ["b"]);
+        assert_eq!(request(Some("Basic a"), Some("")), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_model_id_survives_the_path() {
         assert_eq!(percent_decode("gemma%40local"), "gemma@local");
         assert_eq!(percent_decode("org%2Fmodel"), "org/model");
@@ -1276,7 +1338,7 @@ mod tests {
 
     #[test]
     fn failures_route_on_the_variant() {
-        let status = |e: AppError| app_error_response(&e).status();
+        let status = |e: AppError| app_error_response(Api::Responses, &e).status();
         assert_eq!(
             status(AppError::ModelUnavailable { model: "m".into() }),
             StatusCode::NOT_FOUND
@@ -1300,10 +1362,13 @@ mod tests {
         );
         // No balance lifts it, so it is not a funding refusal: the caller's
         // way out is a smaller request.
-        let refused = app_error_response(&AppError::HoldExceedsDenomination {
-            hold: 1_400_000,
-            denomination: 1_000_000,
-        });
+        let refused = app_error_response(
+            Api::Responses,
+            &AppError::HoldExceedsDenomination {
+                hold: 1_400_000,
+                denomination: 1_000_000,
+            },
+        );
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             status(AppError::Server {
@@ -1363,7 +1428,7 @@ mod tests {
             assert_eq!(answer.code, Some("funding_pending"), "{error:?}");
             assert!(!answer.message.contains("67890"), "{}", answer.message);
             assert!(
-                app_error_response(&error)
+                app_error_response(Api::Responses, &error)
                     .headers()
                     .get(RETRY_AFTER)
                     .is_none()
@@ -1373,7 +1438,7 @@ mod tests {
 
     #[test]
     fn an_overloaded_proxy_says_when_to_come_back() {
-        let response = overloaded_response();
+        let response = overloaded_response(Api::Responses);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             response
@@ -1462,7 +1527,7 @@ mod tests {
     #[test]
     fn a_failure_about_this_machine_says_nothing_about_it() {
         let text = |e: AppError| -> String {
-            let response = app_error_response(&e);
+            let response = app_error_response(Api::Responses, &e);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("runtime");
@@ -1543,7 +1608,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            app_error_response(&e).status(),
+            app_error_response(Api::Responses, &e).status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
@@ -1551,6 +1616,7 @@ mod tests {
     #[test]
     fn an_error_body_is_the_shape_an_openai_client_reads() {
         let response = error_response(
+            Api::Responses,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "nope",
