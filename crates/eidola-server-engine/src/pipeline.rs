@@ -36,7 +36,9 @@ use std::sync::Arc;
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
 use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
-use eidola_common::prompt_rules::{self, Conversation, ReasoningEffort, Thinking, Thinks};
+use eidola_common::prompt_rules::{
+    self, Conversation, PromptFormat, ReasoningEffort, Thinking, Thinks,
+};
 use eidola_engine::engine::{CacheScope, FinishReason as EngineFinish, Request, RequestId};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
@@ -46,6 +48,7 @@ use eidola_engine_chat::mimo::RenderOptions;
 use eidola_engine_chat::qwen;
 use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer};
 use eidola_engine_chat::reasoning::ReasoningTokens;
+use eidola_engine_chat::replay::asked_by;
 use eidola_engine_chat::{
     ChatDelta, ChatInput, Detokenizer, FinishReason, OutputConfig, OutputParser, PrefixedCallIds,
     Prompt, StopCause, Tokenizer, ToolSchemas,
@@ -202,6 +205,8 @@ pub fn prepare_checked(
     };
     drop(cache_key);
 
+    let reasoned = first_reasoned(model.codec().format(), &messages);
+
     // Only the template's own text becomes control tokens: one spelled by the
     // request's data is encoded as the text it is.
     let limit = max_model_len as usize;
@@ -253,6 +258,12 @@ pub fn prepare_checked(
             "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
         )))?;
     let prompt_tokens = tokens.len() as u32;
+    let resumed = reasoned.and_then(|answer| match model.codec() {
+        Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continuation.is_some()),
+        Codec::Text { tokenizer, .. } => {
+            asked_by(&**tokenizer, &tokens, answer, continuation.is_some())
+        }
+    });
     // The declaration prices the prompt at `cached_tokens + new_tokens` at most: a longer
     // one is refused here, before the engine sees it.
     if cached_prefix.is_some_and(|p| u64::from(prompt_tokens) > p.prompt_limit()) {
@@ -277,6 +288,7 @@ pub fn prepare_checked(
             cache,
             required_cached_tokens: cached_prefix.map_or(0, |p| p.cached_tokens),
             generated_spans,
+            resumed_prompt_tokens: resumed.map_or(0, |tokens| tokens as u32),
         },
         prompt_tokens,
         output,
@@ -284,6 +296,33 @@ pub fn prepare_checked(
         window_bound,
         declared: cached_prefix.is_some(),
     })
+}
+
+/// The first assistant message of the running turn whose reasoning the request sends,
+/// counted among its assistant messages. A later turn goes without that reasoning, left out
+/// by the client or dropped by the template once a user message follows, so it goes on from
+/// the prompt that asked for this message and from none after it. Reasoning of earlier turns
+/// says nothing of the kind: this request has it too.
+///
+/// A turn begins at the last user message; in DeepSeek's format a system message after the
+/// first begins one too, as its encoder has it (`find_last_user_index`).
+fn first_reasoned(format: PromptFormat, messages: &Json) -> Option<usize> {
+    let Json::Array(messages) = messages else {
+        return None;
+    };
+    let role = |message: &Json, is: &str| message.get("role").and_then(Json::as_str) == Some(is);
+    let begins = (messages.iter().enumerate()).rposition(|(at, message)| {
+        let system = format == PromptFormat::DeepSeekV41 && at > 0;
+        role(message, "user") || (system && role(message, "system"))
+    });
+    (messages.iter().enumerate())
+        .filter(|(_, message)| role(message, "assistant"))
+        .enumerate()
+        .find_map(|(answer, (at, message))| {
+            let reasoning = message.get("reasoning_content").and_then(Json::as_str);
+            let sent = reasoning.is_some_and(|text| !text.is_empty());
+            (sent && begins.is_none_or(|begins| at > begins)).then_some(answer)
+        })
 }
 
 /// The `enable_thinking` a template is rendered with for a request's setting: undefined

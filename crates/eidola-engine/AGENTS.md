@@ -22,7 +22,8 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 
 - Sliding-window layers are paged (not rings) so blocks can be shared.
 - A hit of `m` blocks needs full blocks `0..m`, attached sliding windows, and (if stateful) a snapshot at `m - 1`.
-- Keyed sequences retain windows/snapshots at three points: **branch**, **regeneration**, **continuation**.
+- Keyed sequences retain windows/snapshots at three points (**branch**, **regeneration**, **continuation**), and a window at a fourth the request names: `resumed_prompt_tokens`, the prompt the next turn goes on from after a tool loop.
+- Window blocks no current point or branch needs are *superseded* and go first under pressure, to a free host block if there is one, before any eviction or demotion; a wrong mark or hint may cost hits, never correctness.
 - `required_cached_tokens` checks once at first admission via side-effect-free `KvManager::lookup` before compute, promotion, or decryption.
 - Shorter hits refuse (`FinishReason::CachedPrefixMissing`) without blocking peers; never re-checked after preemption.
 - Observed cache hits never feed into pricing.

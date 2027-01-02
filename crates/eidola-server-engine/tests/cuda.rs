@@ -539,6 +539,7 @@ fn greedy<E: eidola_engine::executor::Executor>(
             max_tokens,
             required_cached_tokens: 0,
             generated_spans: Vec::new(),
+            resumed_prompt_tokens: 0,
             stop_token_ids: Vec::new(),
             cache: CacheScope::Private,
         })
@@ -976,6 +977,7 @@ fn qwen_greedy<E: eidola_engine::executor::Executor>(
             max_tokens,
             required_cached_tokens: 0,
             generated_spans: Vec::new(),
+            resumed_prompt_tokens: 0,
             stop_token_ids: Vec::new(),
             cache: CacheScope::Private,
         })
@@ -1441,6 +1443,7 @@ async fn real_flash_serves_what_the_executor_computes() {
                 max_tokens,
                 required_cached_tokens: 0,
                 generated_spans: Vec::new(),
+                resumed_prompt_tokens: 0,
                 stop_token_ids: Vec::new(),
                 cache: CacheScope::Private,
             })
@@ -1684,6 +1687,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
                     max_tokens,
                     required_cached_tokens: 0,
                     generated_spans: Vec::new(),
+                    resumed_prompt_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Private,
                 })

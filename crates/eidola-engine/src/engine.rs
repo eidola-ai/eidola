@@ -91,6 +91,12 @@ pub struct Request {
     /// grid runs serially ([`crate::span`]); with no grid they are not read. A wrong
     /// report can only cost the request prefix-cache hits.
     pub generated_spans: Vec<Range<u32>>,
+    /// The length of the prompt, one this prompt begins with, that a later request is
+    /// expected to go on from instead of from this one: where the prompt's first content
+    /// no later turn repeats begins (the reasoning of a tool loop's earlier rounds). The
+    /// prefix cache keeps that boundary as long as this request's own. 0 if later requests
+    /// go on from this prompt. A wrong report can only cost prefix-cache hits.
+    pub resumed_prompt_tokens: u32,
 }
 
 /// Why a request finished.
@@ -741,6 +747,10 @@ impl<E: Executor> Engine<E> {
                     required == 0 || hit == Some(cached),
                     "admission mapped the hit the lookup reported"
                 );
+                if seq.req.resumed_prompt_tokens > 0 {
+                    self.kv
+                        .hold_point(id, seq.req.resumed_prompt_tokens.min(seq.prompt_len));
+                }
                 if cached < required {
                     // Unreachable while the lookup reports admission's hit; were it to
                     // fall short, what was mapped is given back.

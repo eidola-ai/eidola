@@ -225,6 +225,7 @@ pub fn spanned(
 ) -> Request {
     Request {
         generated_spans: spans,
+        resumed_prompt_tokens: 0,
         ..request(id, prompt, sampling, max_tokens, cache)
     }
 }
@@ -238,6 +239,7 @@ pub fn copy(r: &Request) -> Request {
         max_tokens: r.max_tokens,
         required_cached_tokens: r.required_cached_tokens,
         generated_spans: r.generated_spans.clone(),
+        resumed_prompt_tokens: 0,
         stop_token_ids: r.stop_token_ids.clone(),
         cache: match &r.cache {
             CacheScope::Keyed(l) => CacheScope::Keyed(l.clone()),
