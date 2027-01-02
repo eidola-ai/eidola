@@ -1,0 +1,699 @@
+//! **Whatever an answer gave out before `response.not_continuable` can be resumed from**,
+//! in every format and at every event, with no `response.done` to say so: sent back, it is
+//! the prompt and the tokens the model had sampled by then, and the answer that goes on is
+//! the one that was not cut. And an answer a length ended without that event is
+//! `continuable`, where there is room.
+//!
+//! Held over written cases and over random output made to break it: tags as tokens and
+//! spelled, whole and in pieces; calls, and blocks that are none; control tokens where none
+//! belong; bytes that are no text; characters that compose; and stop sequences. The
+//! events are the node's own, read from tokens in process.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
+use eidola_common::items::events::{Event, StartedItem};
+use eidola_common::prompt_rules::PromptFormat;
+use eidola_engine::engine::FinishReason as Finish;
+use eidola_engine::secret::SaltDeriver;
+use eidola_engine_chat::replay::Codec as _;
+use eidola_server_engine::items::{self, Answer};
+use eidola_server_engine::model::{Codec, LoadedModel};
+use eidola_server_engine::pipeline::{self, Decoder};
+use serde_json::{Value, json};
+
+const WINDOW: u32 = 1 << 20;
+
+// ---------------------------------------------------------------------------------------
+// What a node says of an answer, and what its client makes of it.
+// ---------------------------------------------------------------------------------------
+
+/// An answer a model gave: its events, and how it ended.
+struct Said {
+    events: Vec<Event>,
+    /// On an ending at a length.
+    continuable: Option<bool>,
+    /// The ending gave out text it had held.
+    flushed: bool,
+}
+
+impl Said {
+    /// Where the event is, which comes once at most.
+    fn warning(&self) -> Option<usize> {
+        let warns = |event: &Event| *event == Event::NotContinuable;
+        let count = self.events.iter().filter(|event| warns(event)).count();
+        assert!(count <= 1, "{:?}", self.events);
+        self.events.iter().position(warns)
+    }
+
+    /// How many of the events can be resumed from.
+    fn resumable(&self) -> usize {
+        self.warning().unwrap_or(self.events.len())
+    }
+}
+
+/// The events of the answer `ids` are to `asked`, ended by `finish`.
+fn say(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], finish: Finish) -> Said {
+    let body = asked.to_string();
+    let (request, mut answer_of) =
+        items::parse_request(body.as_bytes(), asked["model"].as_str().unwrap()).unwrap();
+    let prepared = pipeline::prepare(model, &SaltDeriver::new(), WINDOW, 1, request).unwrap();
+    let mut decoder = Decoder::new(model.clone(), prepared.output, prepared.stop, "c".into());
+    let mut events = Vec::new();
+    if decoder.starts_severed() {
+        events.push(Event::NotContinuable);
+    }
+    let mut answer = match answer_of.continued.take() {
+        Some(item) => Answer::continuing(item, &mut events),
+        None => Answer::default(),
+    };
+    let (before, last) = match finish {
+        Finish::Stop => ids.split_at(ids.len() - 1),
+        _ => (ids, &[][..]),
+    };
+    let mut step = (answer.read(&mut decoder, before, None, &mut events)).unwrap();
+    let mut flushed = false;
+    if step.finish.is_none() {
+        let given = events.len();
+        step = (answer.read(&mut decoder, last, Some(finish), &mut events)).unwrap();
+        flushed = (events[given..].iter()).any(|e| !matches!(e, Event::NotContinuable));
+    }
+    answer.finish(&mut events);
+    Said {
+        events,
+        continuable: step.continuable,
+        flushed,
+    }
+}
+
+/// The items a client has of the answer to `asked` after `events`, each as it is sent
+/// back, those the request sent of it first. One that has only started is not kept.
+fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
+    // All but the user's message, the last going on with the answer's first.
+    let mut items = asked["input"].as_array().unwrap()[1..].to_vec();
+    let base = items.len().saturating_sub(1);
+    let resumes = usize::from(!items.is_empty());
+    for event in events {
+        match event {
+            Event::ItemStarted { index, item } => {
+                if (*index as usize) < resumes {
+                    continue;
+                }
+                items.push(match item {
+                    StartedItem::Message => {
+                        json!({"type": "message", "role": "assistant", "content": ""})
+                    }
+                    StartedItem::Reasoning => json!({"type": "reasoning", "content": ""}),
+                    StartedItem::FunctionCall { call_id, name, .. } => {
+                        json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": ""})
+                    }
+                    StartedItem::Unfinished => panic!("no format gives one out"),
+                });
+            }
+            Event::ItemDelta { index, delta, .. } => {
+                assert_eq!(base + *index as usize + 1, items.len());
+                let item = items.last_mut().unwrap();
+                let name = match item["type"].as_str() {
+                    Some("function_call") => "arguments",
+                    _ => "content",
+                };
+                item[name] = (item[name].as_str().unwrap().to_string() + delta).into();
+            }
+            _ => {}
+        }
+    }
+    for item in &mut items {
+        item.as_object_mut().unwrap().remove("status");
+    }
+    items.pop_if(|item| item["content"] == "");
+    items
+}
+
+/// The request that goes on with `items`, an answer to `asked` so far.
+fn resuming(asked: &Value, mut items: Vec<Value>) -> Value {
+    let Some(last) = items.last_mut() else {
+        return asked.clone();
+    };
+    last["status"] = "incomplete".into();
+    let mut next = asked.clone();
+    let input = next["input"].as_array_mut().unwrap();
+    input.truncate(1);
+    input.extend(items);
+    next
+}
+
+/// What an answer's items say, but for the ids of its calls.
+fn told(items: Vec<Value>) -> Vec<(String, String, String)> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let told = items.iter().map(|item| {
+        let said = text(&item["content"]) + &text(&item["arguments"]);
+        (text(&item["type"]), text(&item["name"]), said)
+    });
+    told.collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// Tokens.
+// ---------------------------------------------------------------------------------------
+
+fn prompt(model: &LoadedModel, asked: &Value) -> Result<Vec<u32>, String> {
+    let body = asked.to_string();
+    let (request, _) = items::parse_request(body.as_bytes(), asked["model"].as_str().unwrap())
+        .map_err(|e| e.to_string())?;
+    pipeline::prepare(model, &SaltDeriver::new(), WINDOW, 1, request)
+        .map(|prepared| prepared.request.prompt)
+        .map_err(|e| e.to_string())
+}
+
+fn token(model: &LoadedModel, id: u32) -> (&[u8], bool) {
+    match model.codec() {
+        Codec::Text { tokenizer, .. } => tokenizer.token(id),
+        Codec::Qwen4(tokenizer) => tokenizer.token(id),
+    }
+    .unwrap()
+}
+
+/// What a model reads `ids` as: each byte of their text, and each added token as itself.
+fn read_as(model: &LoadedModel, ids: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for id in ids {
+        match token(model, *id) {
+            (_, true) => out.push(256 + id),
+            (bytes, false) => out.extend(bytes.iter().map(|b| u32::from(*b))),
+        }
+    }
+    out
+}
+
+/// `text` as its format encodes it, its tags as their tokens.
+fn tagged(model: &LoadedModel, text: &str) -> Vec<u32> {
+    match model.codec() {
+        Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+        Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
+    }
+}
+
+/// `bytes`, a token to each.
+fn spelled(model: &LoadedModel, bytes: &[u8]) -> Vec<u32> {
+    let id = |b: &u8| match model.codec() {
+        Codec::Text { tokenizer, .. } => tokenizer.ordinary_token(&[*b]).unwrap(),
+        Codec::Qwen4(tokenizer) => tokenizer.ordinary_token(&[*b]).unwrap(),
+    };
+    bytes.iter().map(id).collect()
+}
+
+fn eos(model: &LoadedModel) -> u32 {
+    model.codec().eos_token_ids()[0]
+}
+
+fn request(dev: &DevModel, effort: Option<&str>, stop: Option<&str>) -> Value {
+    let mut asked = json!({
+        "model": dev.id,
+        "input": [{"type": "message", "role": "user", "content": "What of the weather?"}],
+        "tools": [{
+            "type": "function",
+            "name": "weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }],
+    });
+    if let Some(effort) = effort {
+        asked["reasoning_effort"] = effort.into();
+    }
+    if let Some(stop) = stop {
+        asked["stop"] = json!([stop]);
+    }
+    asked
+}
+
+// ---------------------------------------------------------------------------------------
+// The rule.
+// ---------------------------------------------------------------------------------------
+
+/// What was seen, so that a test can say it saw enough.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Places an answer was resumed from, and how many of them were the sampled ids
+    /// themselves rather than only their text and control tokens.
+    resumed: usize,
+    same_ids: usize,
+    /// Of those places, the ones inside a token's text.
+    inside: usize,
+    /// Answers that said they could no longer be continued: partway, and at their end.
+    warned: usize,
+    warned_at_end: usize,
+    /// Length endings that can be continued.
+    continuable: usize,
+}
+
+/// Holds the answer `ids` are to `asked` to the rule, and what it goes on to be from up
+/// to `deep` of the places it can be resumed from.
+fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen: &mut Seen) {
+    let first = asked["input"].as_array().unwrap().len() == 1;
+    let case = || {
+        let text: Vec<u8> = ids
+            .iter()
+            .flat_map(|id| token(model, *id).0.to_vec())
+            .collect();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        format!("{} {text:?} {ids:?} to {asked}", asked["model"])
+    };
+    let ends = ids.last() == Some(&eos(model));
+    let finish = if ends { Finish::Stop } else { Finish::Length };
+    let whole = say(model, asked, ids, finish);
+    let start = prompt(model, asked).unwrap();
+    let begins = read_as(model, &start);
+    let said = &ids[..ids.len() - usize::from(ends)];
+    let sampled = [&begins[..], &read_as(model, said)].concat();
+
+    // At every event, as a client that lost the stream there has it.
+    let mut places: BTreeSet<usize> = BTreeSet::new();
+    for at in 0..=whole.resumable() {
+        let events = &whole.events[..at];
+        let next = resuming(asked, kept(asked, events));
+        let sent = prompt(model, &next)
+            .unwrap_or_else(|e| panic!("refused at event {at}, {e}: {}", case()));
+        let read = read_as(model, &sent);
+        assert!(
+            read.len() >= begins.len() && sampled.starts_with(&read),
+            "not what was sampled at event {at} of {:?}: {}",
+            whole.events,
+            case()
+        );
+        let new = read.len() - begins.len();
+        // Nor is it another if an item that has only started is sent back empty.
+        let items = kept(asked, events);
+        if let Some(Event::ItemStarted { item, .. }) = events.last()
+            && items.last().is_none_or(|last| last["type"] == "reasoning")
+            && *item == StartedItem::Message
+        {
+            let empty = json!({"type": "message", "role": "assistant", "content": ""});
+            let next = resuming(asked, [items, vec![empty]].concat());
+            let read = read_as(model, &prompt(model, &next).unwrap());
+            assert!(read.len() >= begins.len() + new && sampled.starts_with(&read));
+        }
+        if !places.insert(new) {
+            continue;
+        }
+        seen.resumed += 1;
+        // The tokens it is the text of, where it does not end inside one.
+        let mut length = 0;
+        let mut ends_at = (0..=said.len()).map(|n| {
+            length += match n {
+                0 => 0,
+                n => read_as(model, &said[n - 1..n]).len(),
+            };
+            (n, length)
+        });
+        let Some((tokens, _)) = ends_at.find(|(_, length)| *length == new) else {
+            seen.inside += 1;
+            continue;
+        };
+        seen.same_ids += usize::from(sent == [&start[..], &said[..tokens]].concat());
+        if tokens == 0 {
+            continue;
+        }
+        // The model goes on as it did.
+        let rest = &ids[tokens..];
+        if rest.is_empty() {
+            continue;
+        }
+        let again = say(model, &next, rest, finish);
+        assert_eq!(
+            told(kept(&next, &again.events)),
+            told(kept(asked, &whole.events)),
+            "resumed at event {at}, token {tokens}: {}",
+            case()
+        );
+        if deep > 0 && places.len() % 3 == 2 {
+            hold(model, &next, rest, deep - 1, seen);
+        }
+    }
+
+    // Cut after every token; of an answer that goes on, after its first ones.
+    for cut in (1..=said.len()).take(if first { usize::MAX } else { 8 }) {
+        let cut_off = say(model, asked, &ids[..cut], Finish::Length);
+        let Some(continuable) = cut_off.continuable else {
+            break; // A stop sequence ended it before.
+        };
+        let warning = cut_off.warning();
+        assert_eq!(
+            continuable,
+            warning.is_none(),
+            "cut at {cut}, {:?}: {}",
+            cut_off.events,
+            case()
+        );
+        let events = &cut_off.events[..cut_off.resumable()];
+        let next = resuming(asked, kept(asked, events));
+        let sent = prompt(model, &next)
+            .unwrap_or_else(|e| panic!("refused when cut at {cut}, {e}: {}", case()));
+        let had = [&begins[..], &read_as(model, &ids[..cut])].concat();
+        let read = read_as(model, &sent);
+        assert!(had.starts_with(&read), "cut at {cut}: {}", case());
+        if continuable {
+            assert_eq!(read, had, "cut at {cut}: {}", case());
+            seen.continuable += 1;
+        }
+    }
+
+    let Some(warning) = whole.warning() else {
+        return;
+    };
+    if whole.flushed {
+        seen.warned_at_end += 1;
+    } else {
+        seen.warned += 1;
+    }
+    // Nor does it say so of an answer that could be: what it went on to give out is not
+    // what was sampled, or is in a block, or was held when it ended.
+    if asked.get("stop").is_some() || whole.flushed {
+        return;
+    }
+    let items = kept(asked, &whole.events);
+    let open = match model.codec().format() {
+        PromptFormat::DeepSeekV41 => "<｜DSML｜ calls>",
+        _ => "<tool_call>",
+    };
+    let block = |item: &Value| item["type"] == "function_call" || item.to_string().contains(open);
+    let lost = items.iter().any(block)
+        || prompt(model, &resuming(asked, items)).map(|ids| read_as(model, &ids))
+            != Ok(sampled.clone());
+    assert!(lost, "a needless event {warning}: {}", case());
+}
+
+// ---------------------------------------------------------------------------------------
+// Answers.
+// ---------------------------------------------------------------------------------------
+
+/// A call as the model's format writes it.
+fn call(format: PromptFormat, name: &str, city: &str) -> String {
+    match format {
+        PromptFormat::MimoV26 => format!(
+            "<tool_call><function={name}><parameter=city>{city}</parameter></function></tool_call>"
+        ),
+        PromptFormat::DeepSeekV41 => format!(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">{city}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ),
+        _ => format!(
+            "<tool_call>\n<function={name}>\n<parameter=city>\n{city}\n</parameter>\n</function>\n</tool_call>"
+        ),
+    }
+}
+
+/// What a new answer that thinks opens with.
+fn opening(format: PromptFormat) -> &'static str {
+    match format {
+        PromptFormat::MimoV26 => "<think>",
+        _ => "",
+    }
+}
+
+/// Answers written for each cause the event has, and for what only looks like one.
+fn written(dev: &DevModel) {
+    let model = dev.loaded();
+    let format = model.codec().format();
+    let open = opening(format);
+    let end = eos(&model);
+    let text = |text: &str| tagged(&model, text);
+    let bytes = |text: &[u8]| spelled(&model, text);
+    let sunny = call(format, "weather", "Zürich");
+    let unknown = call(format, "tide", "Zürich");
+    let image = "<｜deepseek_image｜>".as_bytes();
+    let prose = "\n\nLet me look — über\n ";
+    let thought = [
+        text(&format!("{open}\n The café…  </think>{prose}{sunny}")),
+        text(&format!("{open}So.</think>A.\n\n{sunny}\n{sunny}\n then")),
+        text(&format!("{open}So.</think>{unknown} then {sunny}")),
+        // No closing tag, a spelled one, and one with nothing before or after it.
+        text(&format!("{open}So{sunny}")),
+        [text(&format!("{open}So.")), bytes(b"</think>Yes, so.")].concat(),
+        text(&format!("{open}</think>Straight to it.")),
+        text(&format!("{open}So.</think>")),
+        // The opening tag again, missing, and spelled.
+        text(&format!("{open}<think>So.</think>Yes.")),
+        text("So.</think>Yes."),
+        [bytes(b"<think><thi"), text("So.</think>Yes.")].concat(),
+        // Half a tag when it ends, and one that came to nothing.
+        text(&format!("{open}So</thi")),
+        text(&format!("{open}So</thinner.</think>A <tool_box.")),
+    ];
+    let plain = [
+        text(&format!("{prose}{sunny}")),
+        text(&format!("{sunny}{unknown}")),
+        [text("A "), bytes(unknown.as_bytes()), text(" B")].concat(),
+        [text("A "), bytes(sunny.as_bytes()), text(" B")].concat(),
+        text("A <think>b</think> c"),
+        [text("A "), bytes(b"<think>b</think> c")].concat(),
+        text("A <tool_call>\n<func"),
+        text("A \n\n<｜DSML｜ calls>\n</｜DSML｜ calls> B"),
+        text("A \n\n"),
+        // Not text: a stray byte, and a character that never ends.
+        [text("A "), bytes(&[0xff]), text(" B")].concat(),
+        [text("A "), bytes(&[0xe2, 0x82])].concat(),
+        [text("A "), bytes("€".as_bytes()), text(" B")].concat(),
+        // A control token the text leaves out, or shows.
+        text("A <|im_start|>B"),
+        text("A <｜User｜>B"),
+        // Characters that compose, and the image DeepSeek refuses.
+        text("A cafe\u{301} B"),
+        [text("A cafe"), bytes("\u{301}".as_bytes())].concat(),
+        text("A q\u{323}\u{301} B"),
+        [text("A "), bytes(image), text(" B")].concat(),
+        [text("A "), bytes(&image[..9]), text(" B")].concat(),
+    ];
+    let mut seen = Seen::default();
+    for (effort, answers) in [("high", &thought[..]), ("none", &plain[..])] {
+        for stop in [None, Some("über\n quick"), Some("B")] {
+            let asked = request(dev, Some(effort), stop);
+            for ids in answers {
+                let deep = if stop.is_none() { 2 } else { 1 };
+                hold(
+                    &model,
+                    &asked,
+                    &[&ids[..], &[end]].concat(),
+                    deep,
+                    &mut seen,
+                );
+                hold(&model, &asked, ids, 0, &mut seen);
+            }
+        }
+    }
+    eprintln!("{}: {seen:?}", dev.id);
+    assert!(seen.warned > 20 && seen.warned_at_end > 5, "{seen:?}");
+    assert!(seen.continuable > 200, "{seen:?}");
+}
+
+/// A generator of `u64`s: SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn of<'a, T: ?Sized>(&mut self, all: &[&'a T]) -> &'a T {
+        all[self.below(all.len())]
+    }
+}
+
+const WORDS: [&str; 18] = [
+    "So", " the", "e", "\u{301}", "\u{323}", "é", " ", "\n", "\n\n", "  \n", "<", "</", "｜",
+    "東京", "🚀", ".", "가", "\u{11a8}",
+];
+const TAGS: [&str; 12] = [
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<function=weather>",
+    "</function>",
+    "<|im_start|>",
+    "<｜User｜>",
+    "｜DSML｜",
+    "<｜DSML｜ calls>",
+    "</｜DSML｜ calls>",
+    "<｜deepseek_image｜>",
+];
+
+/// Random output of `pieces` pieces, no end-of-sequence in it.
+fn hostile(model: &LoadedModel, random: &mut Random, thinks: bool) -> Vec<u32> {
+    let format = model.codec().format();
+    let mut ids = Vec::new();
+    if thinks && random.below(8) > 0 {
+        ids.extend(tagged(model, opening(format)));
+    }
+    let pieces = 1 + random.below(9);
+    for at in 0..pieces {
+        let part = |text: &'static str, random: &mut Random| -> Vec<u8> {
+            let bytes = text.as_bytes();
+            let from = random.below(bytes.len());
+            bytes[from..from + 1 + random.below(bytes.len() - from)].to_vec()
+        };
+        let piece = match random.below(16) {
+            0..6 => tagged(model, random.of(&WORDS)),
+            6 => tagged(model, random.of(&TAGS)),
+            7 | 8 => spelled(model, random.of(&TAGS).as_bytes()),
+            9 => spelled(model, &part(random.of(&TAGS), random)),
+            10 => spelled(model, &part(random.of(&WORDS), random)),
+            11 => tagged(model, &call(format, "weather", random.of(&WORDS))),
+            12 => tagged(model, &call(format, "tide", "x")),
+            13 => {
+                let call = call(format, random.of(&["weather", "tide"]), "x");
+                spelled(model, call.as_bytes())
+            }
+            14 if thinks && at > 0 => tagged(model, "</think>"),
+            _ => tagged(model, " word and"),
+        };
+        ids.extend(piece);
+    }
+    // And often an end inside something held back.
+    let held = ["</thi", "<tool_ca", "\n\n<｜DSML｜ ca", "\n", "<", "a wo"];
+    match random.below(8) {
+        0 => ids.extend(spelled(model, random.of(&held).as_bytes())),
+        1 => ids.extend(tagged(model, "<tool_call>\n<func")),
+        2 => ids.extend(tagged(model, "\n\n<｜DSML｜ calls>\n")),
+        3 => ids.extend(spelled(model, &"東".as_bytes()[..2])),
+        _ => {}
+    }
+    let ends = model.codec().eos_token_ids();
+    ids.retain(|id| !ends.contains(id));
+    ids
+}
+
+/// Random answers, as many as `EIDOLA_TEST_HOSTILE_ANSWERS` says.
+fn random(dev: &DevModel, seeds: Range<u64>) {
+    let model = dev.loaded();
+    let many = std::env::var("EIDOLA_TEST_HOSTILE_ANSWERS").ok();
+    let seeds = many.map_or(seeds, |n| 0..n.parse().unwrap());
+    let mut seen = Seen::default();
+    for seed in seeds {
+        let mut random = Random(seed);
+        let effort = [Some("high"), Some("high"), Some("none"), None][random.below(4)];
+        let thinks = match effort {
+            None => model.codec().format() != PromptFormat::Qwen35,
+            effort => effort == Some("high"),
+        };
+        let stops = ["</think>", "\n\n", "e", "<tool", "a word", "</thi", "東"];
+        let stop = (random.below(3) == 0).then(|| random.of(&stops));
+        let asked = request(dev, effort, stop);
+        let mut ids = hostile(&model, &mut random, thinks);
+        if random.below(2) == 0 {
+            ids.push(eos(&model));
+        }
+        if !ids.is_empty() {
+            hold(&model, &asked, &ids, 1, &mut seen);
+        }
+    }
+    eprintln!("{}: {seen:?}", dev.id);
+    assert!(seen.resumed > 100 && seen.continuable > 100, "{seen:?}");
+    assert!(seen.warned > 10 && seen.warned_at_end > 3, "{seen:?}");
+}
+
+macro_rules! held {
+    ($($name:ident: $dev:ident;)*) => {$(
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn what_came_before_the_event_resumes() {
+                written(&$dev);
+            }
+
+            #[test]
+            fn what_came_before_the_event_resumes_in_random_answers() {
+                random(&$dev, 0..60);
+            }
+        }
+    )*};
+}
+
+held! {
+    mimo: MIMO;
+    deepseek: DEEPSEEK;
+    qwen38: QWEN;
+    qwen35: QWEN35;
+    qwen4: QWEN4;
+}
+
+/// **An answer that goes on with text its model's tokenizer rewrites says so before it
+/// says anything**: no text it adds can be resumed from with it.
+#[test]
+fn an_answer_to_text_that_does_not_come_back_says_so_at_once() {
+    for (dev, composes) in [
+        (&QWEN, true),
+        (&QWEN35, true),
+        (&QWEN4, false),
+        (&MIMO, true),
+    ] {
+        let model = dev.loaded();
+        let mut asked = request(dev, Some("none"), None);
+        let begun = json!({
+            "type": "message", "role": "assistant", "content": "A cafe\u{301}", "status": "incomplete",
+        });
+        asked["input"].as_array_mut().unwrap().push(begun);
+        let said = say(&model, &asked, &tagged(&model, " or two"), Finish::Length);
+        let at_once = composes.then_some(0);
+        assert_eq!(said.warning(), at_once, "{}: {:?}", dev.id, said.events);
+        assert_eq!(said.continuable, Some(!composes), "{}", dev.id);
+    }
+}
+
+/// The event is where the answer's own text stops coming back, not before: after the text
+/// ahead of a call, a control token or half a tag, and before the rest.
+#[test]
+fn the_event_is_just_before_what_makes_it_true() {
+    for dev in [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4] {
+        let model = dev.loaded();
+        let format = model.codec().format();
+        let asked = request(dev, Some("none"), None);
+        let sunny = tagged(&model, &call(format, "weather", "Oslo"));
+        let half = match format {
+            PromptFormat::DeepSeekV41 => "<｜DSML｜ ca",
+            _ => "</tool_ca",
+        };
+        let held = match format {
+            // Its tags are tokens, and a spelled one is only text.
+            PromptFormat::Qwen4 => None,
+            PromptFormat::DeepSeekV41 => Some(half),
+            _ => Some("<tool_ca"),
+        };
+        let stray = spelled(&model, &[0xff]);
+        let mut cases = vec![
+            (sunny, true),
+            (stray, true),
+            (tagged(&model, " more"), false),
+        ];
+        cases.extend(held.map(|held| (spelled(&model, held.as_bytes()), true)));
+        for (more, warns) in cases {
+            let ids = [tagged(&model, "Let me look."), more].concat();
+            let said = say(&model, &asked, &ids, Finish::Length);
+            assert_eq!(
+                said.warning().is_some(),
+                warns,
+                "{}: {:?}",
+                dev.id,
+                said.events
+            );
+            let before = kept(&asked, &said.events[..said.resumable()]);
+            let text = before[0]["content"].as_str().unwrap();
+            let all = if warns {
+                "Let me look."
+            } else {
+                "Let me look. more"
+            };
+            assert_eq!(text, all, "{}: {:?}", dev.id, said.events);
+        }
+    }
+}

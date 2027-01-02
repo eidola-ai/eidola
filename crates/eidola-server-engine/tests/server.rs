@@ -1022,7 +1022,7 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
         }
         parser.push_text(&detok.finish());
         if detok.is_lossy() {
-            parser.mark_lossy();
+            parser.sever();
         }
         parser.finish(StopCause::MaxTokens);
         let expected = parser.resumes_exactly();
@@ -1047,7 +1047,7 @@ fn parser_verdict(tokens: &[u32], continuing: Option<&'static str>) -> bool {
     }
     parser.push_text(&detok.finish());
     if detok.is_lossy() {
-        parser.mark_lossy();
+        parser.sever();
     }
     parser.finish(StopCause::MaxTokens);
     parser.resumes_exactly()

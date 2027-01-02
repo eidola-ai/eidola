@@ -77,6 +77,9 @@ fn read(ids: &[u32], thinks: bool, cause: StopCause) -> (ChatDelta, bool) {
         assert!(!parser.resumes_exactly(), "only an ending resumes");
     }
     add(parser.finish(cause).0);
+    if cause == StopCause::MaxTokens {
+        assert_eq!(parser.resumes_exactly(), !parser.is_severed());
+    }
     (all, parser.resumes_exactly())
 }
 
@@ -219,12 +222,12 @@ fn what_does_not_resume() {
     assert!(!read(&stray, false, MaxTokens).1);
     let answered = t.encode_with_specials("</think>answer").unwrap();
     assert!(!read(&[stray, answered].concat(), true, MaxTokens).1);
-    // Bytes that are not a whole id: a stop sequence's cut.
+    // Ordinary bytes before a stop sequence's are text, and come back as it.
     let mut parser = OutputParser::new(t, false, None, PrefixedCallIds("c".into())).unwrap();
     parser.push_token(t, tags[0]).unwrap();
     parser.push_text_bytes(b"x");
-    parser.finish(MaxTokens);
-    assert!(!parser.resumes_exactly());
+    parser.finish(StopSequence);
+    assert!(!parser.is_severed() && !parser.resumes_exactly());
 }
 
 /// A continued message's texts are data: a control token they spell is ordinary ids.

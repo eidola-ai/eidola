@@ -409,10 +409,12 @@ impl DsmlParser {
         loop {
             match self.state {
                 State::Content | State::Prose => {
+                    let prose = matches!(self.state, State::Prose);
                     if let Some(p) = buf[pos..].find(CALLS_OPEN) {
                         let open = pos + p;
                         let start = region_start(buf, pos, open);
                         delta.content.push_str(&buf[pos..start]);
+                        delta.past_block |= prose && pos < start;
                         pos = start;
                         self.state = State::Block {
                             start,
@@ -423,6 +425,7 @@ impl DsmlParser {
                     }
                     let keep = partial_calls_open(&buf[pos..]);
                     delta.content.push_str(&buf[pos..buf.len() - keep]);
+                    delta.past_block |= prose && pos < buf.len() - keep;
                     pos = buf.len() - keep;
                     break;
                 }
@@ -452,6 +455,8 @@ impl DsmlParser {
                     let gap = &buf[pos..start];
                     match parse_block(&buf[open + CALLS_OPEN.len()..body_end], &self.schemas) {
                         Some(calls) => {
+                            // A block of no calls gives nothing out.
+                            delta.past_block |= !calls.is_empty();
                             if gap_is_content(gap, self.after_calls, true) {
                                 delta.content.push_str(gap);
                             }
@@ -468,6 +473,7 @@ impl DsmlParser {
                             self.after_calls = true;
                         }
                         None => {
+                            delta.past_block = true;
                             if gap_is_content(gap, self.after_calls, false) {
                                 delta.content.push_str(gap);
                             }
@@ -527,6 +533,7 @@ impl DsmlParser {
     /// opening before any block, and an unfinished block or the text after
     /// the last block.
     pub fn finish(&mut self) -> ToolCallDelta {
+        let past_block = !self.before_any_block();
         let state = std::mem::replace(&mut self.state, State::Content);
         let buf = std::mem::take(&mut self.buf);
         let content = match state {
@@ -542,8 +549,9 @@ impl DsmlParser {
             State::Between { .. } => String::new(),
         };
         ToolCallDelta {
+            past_block: past_block && !content.is_empty(),
             content,
-            calls: Vec::new(),
+            ..ToolCallDelta::default()
         }
     }
 }

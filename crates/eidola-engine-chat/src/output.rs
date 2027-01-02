@@ -98,14 +98,15 @@ pub struct OutputConfig {
 /// there, inside the reasoning or in the answer. `None` for a new assistant turn.
 #[derive(Clone, Debug)]
 enum Format {
-    Mimo { continuing: Option<ContinueField> },
+    Mimo { continuing: Option<Composing> },
     DeepSeek { continuing: Option<Continued> },
-    Qwen { continuing: Option<QwenContinued> },
+    Qwen { continuing: Option<Composing> },
 }
 
-/// The field a Qwen3.8 or Qwen3.5 output continues.
+/// The field a MiMo-V2.6, Qwen3.8 or Qwen3.5 output continues, whose tokenizers put a
+/// prompt's text in NFC.
 #[derive(Clone, Debug)]
-struct QwenContinued {
+struct Composing {
     field: ContinueField,
     /// The end of the field's text already in the prompt, as far back as what
     /// follows could still compose with ([`composable_tail`]); `None` if that text
@@ -180,8 +181,8 @@ impl OutputConfig {
     /// `continue_final_message` set to `field`, with `existing` as the text of
     /// that field already in the prompt. For DeepSeek-V4.1, output that
     /// completes the image placeholder across the boundary from `existing` is
-    /// not offered as continuable; for Qwen3.8 and Qwen3.5, nor is output that
-    /// composes with the end of `existing` under NFC.
+    /// not offered as continuable; for the others, nor is output that composes with
+    /// the end of `existing` under NFC.
     ///
     /// # Panics
     ///
@@ -192,7 +193,6 @@ impl OutputConfig {
             .find(|f| f.field() == field)
             .unwrap_or_else(|| panic!("a message has no {field:?} to continue"));
         match &mut self.format {
-            Format::Mimo { continuing } => *continuing = Some(field),
             Format::DeepSeek { continuing } => {
                 let image_prefix = if existing.contains(IMAGE_PLACEHOLDER) {
                     IMAGE_PLACEHOLDER.len()
@@ -204,8 +204,8 @@ impl OutputConfig {
                     image_prefix,
                 });
             }
-            Format::Qwen { continuing } => {
-                *continuing = Some(QwenContinued {
+            Format::Mimo { continuing } | Format::Qwen { continuing } => {
+                *continuing = Some(Composing {
                     field,
                     tail: is_nfc(existing.chars()).then(|| composable_tail(existing).to_string()),
                 });
@@ -228,6 +228,7 @@ impl ChatDelta {
         self.reasoning_content.is_empty() && self.content.is_empty() && self.tool_calls.is_empty()
     }
 
+    #[cfg(test)]
     fn append(&mut self, other: ChatDelta) {
         self.reasoning_content.push_str(&other.reasoning_content);
         self.content.push_str(&other.content);
@@ -268,6 +269,14 @@ impl Reasoning {
         match self {
             Reasoning::Think(parser) => parser.push(text),
             Reasoning::DeepSeek(splitter) => splitter.push(text),
+        }
+    }
+
+    /// How many tags that open the reasoning were dropped from the output.
+    fn opened(&self) -> usize {
+        match self {
+            Reasoning::Think(parser) => parser.opened(),
+            Reasoning::DeepSeek(_) => 0,
         }
     }
 
@@ -329,140 +338,193 @@ impl Tools {
     }
 }
 
-/// What a response has to be to be continued from what it gave out
-/// ([`OutputParser::resumes_exactly`]): the text fed in, against what the format
-/// renders back from the reasoning and content given out.
-struct Continuation {
-    raw: String,
-    reasoning: String,
-    content: String,
-    /// The tag a continued prompt writes before the reasoning given out (`""`
-    /// where this response's own prompt had written it); `None` when the output
+/// What of a response has been given out, and whether a request that sends it back
+/// goes on from there ([`OutputParser::resumes_exactly`]).
+///
+/// The splitters give out the text fed in as it stands, but for the tags they drop:
+/// the reasoning is one run of it, after any `<think>`, and the answer another, after
+/// the `</think>`. So where what is given out ends in the text fed is known from its
+/// length, and it is what was sampled if the tags a continued prompt writes are the
+/// added tokens the model sampled before that place, all of them and no others.
+struct GivenOut {
+    /// How many `<think>` the output itself opens its reasoning with: one in a new
+    /// MiMo turn, none where the prompt has written it. `None` when the output
     /// started in the answer.
-    open: Option<&'static str>,
-    /// For DeepSeek-V4.1, whose encoder refuses its image placeholder in a message
-    /// sent back: how much of one the continued field's text in the prompt ends with
-    /// ([`Continued::image_prefix`]; 0 for a new turn).
-    image_prefix: Option<usize>,
-    /// For Qwen3.8 and Qwen3.5, whose tokenizers put a prompt's text in NFC: the
-    /// end of the continued field's text in the prompt ([`QwenContinued::tail`];
-    /// empty for a new turn).
-    nfc_after: Option<String>,
+    opens: Option<usize>,
+    reasoning: Given,
+    content: Given,
+    /// Where in the text fed the model sampled an added token, in order, no more than
+    /// [`MAX_TRACKED_ADDED`]; `None` when only text is fed, whose tags are taken as
+    /// sampled.
+    added: Option<Vec<Range<usize>>>,
+    /// Something given out does not come back as what was sampled, or what was sampled
+    /// can no longer be given out so: final.
+    severed: bool,
+    /// The output has ended where a resumed parse would begin.
+    whole: bool,
 }
 
-impl Continuation {
-    /// `None` for an output that no continuation could resume, whatever it holds.
-    fn of(format: &Format, thinking: bool) -> Option<Continuation> {
+/// One of a response's texts, as far as it was given out.
+struct Given {
+    len: usize,
+    spelling: Spelling,
+}
+
+/// What a text sent back may not hold for its tokens to come back. Each variant keeps
+/// the end of the text so far, the field's in the prompt before it, as much of it as
+/// what follows can still change.
+enum Spelling {
+    /// DeepSeek-V4.1's encoder refuses its image placeholder in a message sent back:
+    /// the longest beginning of one the text ends with.
+    NoImage(String),
+    /// The other formats' tokenizers put a prompt's text in NFC, so it must be in it
+    /// already: what a later character could compose with or move.
+    Nfc(String),
+}
+
+const THINK_START: &str = "<think>";
+const THINK_END: &str = "</think>";
+
+/// More than the added tokens an output that can be continued has.
+const MAX_TRACKED_ADDED: usize = 3;
+
+impl Given {
+    fn new(spelling: Spelling) -> Given {
+        Given { len: 0, spelling }
+    }
+
+    /// Adds `text`; false if it cannot be sent back.
+    fn take(&mut self, text: &str) -> bool {
+        self.len += text.len();
+        match &mut self.spelling {
+            Spelling::NoImage(begun) => {
+                begun.push_str(text);
+                let spelled = begun.contains(IMAGE_PLACEHOLDER);
+                begun.drain(..begun.len() - partial_suffix(begun, IMAGE_PLACEHOLDER));
+                !spelled
+            }
+            Spelling::Nfc(open) => {
+                open.push_str(text);
+                let composed = is_nfc(open.chars());
+                *open = blocked_marks_dropped(composable_tail(open));
+                composed
+            }
+        }
+    }
+}
+
+impl GivenOut {
+    fn of(format: &Format, thinking: bool) -> GivenOut {
         // A new MiMo turn's output opens its reasoning with `<think>`; the other
         // formats' prompts have already written it.
-        let mut nfc_after = None;
-        let (field, new_turn, image_prefix) = match format {
-            Format::Mimo { continuing } => (*continuing, "<think>", None),
+        let (field, new_turn) = match format {
+            Format::Mimo { continuing } => (continuing.as_ref().map(|c| c.field), 1),
+            Format::DeepSeek { continuing } => (continuing.map(|c| c.field), 0),
+            Format::Qwen { continuing } => (continuing.as_ref().map(|c| c.field), 0),
+        };
+        let mut severed = false;
+        // The spelling of a field whose text in the prompt is the continued one's, or is
+        // none.
+        let mut spelling = |continued: bool| match format {
             Format::DeepSeek { continuing } => {
-                let image_prefix = continuing.map_or(0, |c| c.image_prefix);
-                if image_prefix >= IMAGE_PLACEHOLDER.len() {
-                    return None;
-                }
-                (continuing.map(|c| c.field), "", Some(image_prefix))
+                let begun = continuing
+                    .filter(|_| continued)
+                    .map_or(0, |c| c.image_prefix);
+                severed |= begun == IMAGE_PLACEHOLDER.len();
+                Spelling::NoImage(IMAGE_PLACEHOLDER[..begun].to_string())
             }
-            Format::Qwen { continuing } => {
-                nfc_after = Some(match continuing {
-                    Some(continued) => continued.tail.clone()?,
-                    None => String::new(),
-                });
-                (continuing.as_ref().map(|c| c.field), "", None)
+            Format::Mimo { continuing } | Format::Qwen { continuing } => {
+                let tail = match continuing.as_ref().filter(|_| continued) {
+                    Some(continued) => continued.tail.clone(),
+                    None => Some(String::new()),
+                };
+                severed |= tail.is_none();
+                Spelling::Nfc(tail.unwrap_or_default())
             }
         };
-        Some(Continuation {
-            raw: String::new(),
-            reasoning: String::new(),
-            content: String::new(),
-            open: match field {
+        GivenOut {
+            reasoning: Given::new(spelling(field == Some(ContinueField::ReasoningContent))),
+            content: Given::new(spelling(field == Some(ContinueField::Content))),
+            opens: match field {
                 None => thinking.then_some(new_turn),
-                Some(ContinueField::ReasoningContent) => Some(""),
+                Some(ContinueField::ReasoningContent) => Some(0),
                 Some(ContinueField::Content) => None,
             },
-            image_prefix,
-            nfc_after,
-        })
-    }
-
-    /// Whether the texts given out come back as the bytes they are, where the
-    /// tokenizer puts a prompt's text in NFC.
-    fn keeps_its_bytes(&self) -> bool {
-        let Some(tail) = &self.nfc_after else {
-            return true;
-        };
-        // The continued field, where there is one, and the other.
-        let (first, other) = match self.open {
-            Some(_) => (&self.reasoning, &self.content),
-            None => (&self.content, &self.reasoning),
-        };
-        is_nfc(tail.chars().chain(first.chars())) && is_nfc(other.chars())
-    }
-
-    /// Adds what was fed in and given out; false once the text given out can no
-    /// longer be sent back.
-    fn track(&mut self, fed: &str, reasoning: &str, content: &str) -> bool {
-        let before = (self.reasoning.len(), self.content.len());
-        self.raw.push_str(fed);
-        self.reasoning.push_str(reasoning);
-        self.content.push_str(content);
-        let Some(image_prefix) = self.image_prefix else {
-            return true;
-        };
-        // The continued field, where there is one.
-        let (first, checked) = match self.open {
-            Some(_) => (&self.reasoning, before.0),
-            None => (&self.content, before.1),
-        };
-        !completes_image(first, checked, image_prefix)
-            && !spells_image_since(&self.reasoning, before.0)
-            && !spells_image_since(&self.content, before.1)
-    }
-
-    /// What the template or encoder renders after the prompt when the reasoning
-    /// and content given out come back as a continued final message, and where
-    /// in it the format's own `<think>` and `</think>` are. `None` where no
-    /// continuation would resume a parse that has reached `at`.
-    fn rendered(&self, at: &Reasoning) -> Option<(String, Vec<Range<usize>>)> {
-        let (r, c) = (&self.reasoning, &self.content);
-        // Nothing given out is no point to resume from: a client would send an
-        // empty message back, as the reasoning, whatever mode the prompt was in.
-        if r.is_empty() && c.is_empty() {
-            return None;
+            added: None,
+            severed,
+            whole: false,
         }
-        // **The splitter must be in the mode a resumed one starts in**: the
-        // answer once there is any (a resumed parser in content), the reasoning
-        // before (a resumed parser inside the reasoning). Right after a lone
-        // `<think>` the splitter is still at the start, where a further `<think>`
-        // is a tag to strip: not where a continuation would resume.
-        let resumed_mode = if c.is_empty() {
-            at.in_reasoning()
-        } else {
+    }
+
+    /// Where the reasoning given out ends in the text fed, `opened` tags before it.
+    fn reasoning_end(&self, opened: usize) -> usize {
+        opened * THINK_START.len() + self.reasoning.len
+    }
+
+    /// Whether the added tokens sampled before byte `end` of the text fed are the tags
+    /// a continued prompt writes before what was given out up to there: those that open
+    /// the reasoning, and the one that ends it if `answered`.
+    fn tags_are_sampled(&self, end: usize, answered: bool) -> bool {
+        let Some(added) = &self.added else {
+            return true;
+        };
+        let opens = (0..self.opens.unwrap_or(0))
+            .map(|at| at * THINK_START.len()..(at + 1) * THINK_START.len());
+        let close = self.opens.filter(|_| answered).map(|opened| {
+            let at = self.reasoning_end(opened);
+            at..at + THINK_END.len()
+        });
+        let sampled = added.iter().filter(|tag| tag.start < end).cloned();
+        sampled.eq(opens.chain(close))
+    }
+
+    /// Notes what one push gave out, the splitter now at `at`; `past_block` if it has
+    /// a call, or text of a block of calls or after one. Past a block the parser no
+    /// longer reads text as it does before one, where a resumed parser starts.
+    fn track(&mut self, at: &Reasoning, reasoning: &str, content: &str, past_block: bool) {
+        self.severed |= past_block;
+        if !reasoning.is_empty() {
+            let sent_back = self.reasoning.take(reasoning);
+            let opened = at.opened();
+            self.severed |= !sent_back
+                || self.opens != Some(opened)
+                || !self.tags_are_sampled(self.reasoning_end(opened), false);
+        }
+        if !content.is_empty() {
+            let sent_back = self.content.take(content);
+            self.severed |= !sent_back || !self.answers(at);
+        }
+    }
+
+    /// Whether the answer given out follows the reasoning as a continued prompt
+    /// writes the two.
+    fn answers(&self, at: &Reasoning) -> bool {
+        let ReasoningExtent::Ended(start) = at.extent() else {
+            return false;
+        };
+        let begins = match self.opens {
+            // With thinking disabled, or the answer continued, all the output is answer.
+            None => 0,
+            // Not where a tool-call block ended the reasoning, nor where the tag that
+            // opens it was missing or repeated.
+            Some(opens) => self.reasoning_end(opens) + THINK_END.len(),
+        };
+        start == begins && self.tags_are_sampled(start + self.content.len, true)
+    }
+
+    /// Whether an output that ends here, all of it given out, ends where a parser
+    /// resumed from it would begin: in the answer once there is any, in the reasoning
+    /// before.
+    fn ends_whole(&self, at: &Reasoning) -> bool {
+        let answered = self.content.len > 0;
+        let resumed_mode = if answered {
             at.in_content()
+        } else {
+            // Nothing given out is no point to resume from: a client would send an
+            // empty message back, as the reasoning, whatever mode the prompt was in.
+            at.in_reasoning() && self.reasoning.len > 0
         };
-        if !resumed_mode {
-            return None;
-        }
-        let Some(open) = self.open else {
-            // Thinking disabled, or the answer continued: the prompt already
-            // holds any reasoning, so all the output is answer.
-            return r.is_empty().then(|| (c.clone(), Vec::new()));
-        };
-        let mut text = String::new();
-        let mut tags = Vec::new();
-        if !open.is_empty() {
-            tags.push(0..open.len());
-        }
-        text.push_str(open);
-        text.push_str(r);
-        if !c.is_empty() {
-            tags.push(text.len()..text.len() + "</think>".len());
-            text.push_str("</think>");
-            text.push_str(c);
-        }
-        Some((text, tags))
+        resumed_mode && self.tags_are_sampled(usize::MAX, answered)
     }
 }
 
@@ -472,10 +534,9 @@ pub struct OutputParser {
     reasoning: Reasoning,
     tools: Option<Tools>,
     tool_calls_emitted: bool,
-    /// What the continuation verdict compares, kept only while it can still come
-    /// out true: `None` from the first tool call, lossy character, ending inside a
-    /// possible delimiter, or DeepSeek image placeholder (each final).
-    continuation: Option<Continuation>,
+    /// Bytes of text fed in.
+    fed: usize,
+    given: GivenOut,
 }
 
 impl std::fmt::Debug for OutputParser {
@@ -496,12 +557,10 @@ impl OutputParser {
         let think = |parser: ReasoningParser| Reasoning::Think(parser.with_tools(tools.is_some()));
         let reasoning = match &format {
             Format::Mimo {
-                continuing: Some(field),
-            } => think(ReasoningParser::resuming(
-                *field == ContinueField::ReasoningContent,
-            )),
-            Format::Qwen {
-                continuing: Some(QwenContinued { field, .. }),
+                continuing: Some(Composing { field, .. }),
+            }
+            | Format::Qwen {
+                continuing: Some(Composing { field, .. }),
             } => think(ReasoningParser::resuming(
                 *field == ContinueField::ReasoningContent,
             )),
@@ -525,16 +584,45 @@ impl OutputParser {
                 Format::DeepSeek { .. } => Tools::DeepSeek(DsmlParser::new(schemas, ids)),
             }),
             tool_calls_emitted: false,
-            continuation: Continuation::of(&format, thinking),
+            fed: 0,
+            given: GivenOut::of(&format, thinking),
         }
     }
 
-    /// The text fed in was decoded lossily (invalid UTF-8 anywhere in the
-    /// stream, or an incomplete sequence flushed at the end: its
-    /// [`Detokenizer::is_lossy`]), so it is not the bytes the model generated.
-    /// Called by a caller that runs its own detokenizer and feeds text; final.
-    pub fn mark_lossy(&mut self) {
-        self.continuation = None;
+    /// [`Self::new`], for a caller that feeds text and says where in it the model
+    /// sampled an added token ([`Self::added_token`]), so that a tag it does not name
+    /// was spelled in ordinary ones.
+    pub fn of_tokens(config: OutputConfig, ids: impl CallIdSource + 'static) -> OutputParser {
+        let mut parser = OutputParser::new(config, ids);
+        parser.given.added = Some(Vec::new());
+        parser
+    }
+
+    /// The model sampled an added token whose text is the bytes `at` of all the text
+    /// fed in: told before that text is fed, in order.
+    pub fn added_token(&mut self, at: Range<usize>) {
+        let added = self.given.added.get_or_insert_default();
+        if added.len() < MAX_TRACKED_ADDED {
+            added.push(at);
+        }
+    }
+
+    /// What was sampled is not what the text fed in says, or is given out where it
+    /// cannot be resumed from: an invalid byte that became U+FFFD
+    /// ([`Detokenizer::is_lossy`]), a control token the text leaves out, a possible stop
+    /// sequence given out at the end. Called by a caller that runs its own
+    /// detokenizer or stop sequences; final.
+    pub fn sever(&mut self) {
+        self.given.severed = true;
+    }
+
+    /// **Whether what has been given out can no longer be continued exactly**
+    /// ([`Self::resumes_exactly`]), whatever follows. Once true it stays true, and
+    /// until it is, what was given out so far, sent back, is the text and the control
+    /// tokens the model sampled up to there, wherever in the output that is. So it is
+    /// read after each push, before what the push gave out is passed on.
+    pub fn is_severed(&self) -> bool {
+        self.given.severed
     }
 
     /// **Whether this response can be continued from what it gave out**, read
@@ -543,73 +631,38 @@ impl OutputParser {
     /// is any, the reasoning before), make the template (MiMo-V2.6), the encoder
     /// (DeepSeek-V4.1) or [`crate::qwen::ChatTemplate::render_continued`]
     /// (Qwen3.8, Qwen3.5) render precisely the text the model generated after the
-    /// prompt — nothing dropped, nothing added. A tool call, a tool-call block
-    /// begun (past one the parser no longer reads as a resumed one would), a
-    /// token skipped by `push_token`, lossy UTF-8 anywhere (invalid bytes
-    /// mid-stream or a final character left incomplete), nothing given out at
-    /// all, a repeated or (MiMo's, which no prompt writes) missing `<think>`,
-    /// except DeepSeek's repeated one, which is text; reasoning ended by a
-    /// tool-call block instead of `</think>`, a `</think>` with no answer after
-    /// it, an ending inside a possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`:
-    /// text byte-exact, but a resumed parser would not know it is mid-delimiter),
-    /// DeepSeek reasoning or content that spells its image placeholder (its
-    /// encoder refuses that text in the message sent back, however the model wrote
-    /// it), Qwen3.8 or Qwen3.5 text that is not in NFC (their tokenizers compose a
-    /// prompt's), or a splitter in another mode than a resumed one starts in
-    /// (still at the start, right after a lone `<think>`) each make it false — so
-    /// a resumed parse of the
-    /// rest splits exactly as an uninterrupted one would.
-    pub fn resumes_exactly(&self) -> bool {
-        self.renders_back(|_| true)
-    }
-
-    /// [`Self::resumes_exactly`], **with the same control tokens as well as the
-    /// same text**. `added` is where in the text fed in the model sampled an
-    /// added token (`<think>`, `</think>`, `<tool_call>`, …): the byte range of
-    /// each one's text, in order. A continued prompt encodes an added token only
-    /// where the template or encoder writes one, the `<think>` (MiMo only) and
-    /// `</think>` around the reasoning, and everything given out as reasoning or
-    /// content is request data there, which spells none
-    /// ([`Tokenizer::encode_prompt`]).
-    /// So the verdict is true only when the model sampled exactly those tags as
-    /// tokens and no other: a sampled added token that reached the text, or a tag
-    /// the model wrote out of ordinary tokens, would come back as a different
-    /// control token sequence.
+    /// prompt, nothing dropped and nothing added, so that a resumed parse of the rest
+    /// splits exactly as an uninterrupted one would. Each of these makes it false:
+    ///
+    /// - a tool call, or a tool-call block begun;
+    /// - a token skipped by `push_token`, and lossy UTF-8 anywhere (invalid bytes
+    ///   mid-stream or a final character left incomplete);
+    /// - nothing given out at all;
+    /// - a repeated or (MiMo's, which no prompt writes) missing `<think>`, except
+    ///   DeepSeek's repeated one, which is text; reasoning ended by a tool-call block
+    ///   instead of `</think>`, and a `</think>` with no answer after it;
+    /// - an ending inside a possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`): its
+    ///   text is byte-exact, but a resumed parser would not know it is mid-delimiter;
+    /// - DeepSeek reasoning or content that spells its image placeholder (its encoder
+    ///   refuses that text in the message sent back, however the model wrote it);
+    /// - text of any other format that is not in NFC (their tokenizers compose a
+    ///   prompt's).
+    ///
+    /// **With the same control tokens as well as the same text**, where the parser is
+    /// told of them ([`Self::push_token`], [`Self::added_token`]). A continued prompt
+    /// encodes an added token only where the template or encoder writes one, the
+    /// `<think>` (MiMo only) and `</think>` around the reasoning, and everything given
+    /// out as reasoning or content is request data there, which spells none
+    /// ([`Tokenizer::encode_prompt`]). So a sampled added token that reached the text,
+    /// or a tag the model wrote out of ordinary tokens, makes it false as well.
     ///
     /// It does not say the ordinary tokens come back as the ids sampled: the
     /// continued prompt encodes the text between the tags canonically, so a run
     /// the model sampled as `h`, `e`, `l`, `l`, `o` may come back as one `hello`.
     /// The model reads the same text and the same control tokens, not
     /// necessarily the same ids (and a prefix cache keyed by ids may miss).
-    pub fn resumes_exactly_as_tokens(&self, added: &[Range<usize>]) -> bool {
-        self.renders_back(|tags| tags == added)
-    }
-
-    /// Whether a continued prompt renders the text fed in, with its own tags as
-    /// `tags` accepts them.
-    fn renders_back(&self, tags: impl FnOnce(&[Range<usize>]) -> bool) -> bool {
-        self.continuation.as_ref().is_some_and(|kept| {
-            kept.rendered(&self.reasoning)
-                .is_some_and(|(text, own)| text == kept.raw && tags(&own))
-                && kept.keeps_its_bytes()
-        })
-    }
-
-    /// Keeps what was fed in and given out for the continuation verdict.
-    fn track(&mut self, fed: &str, reasoning: &str, content: &str) {
-        if let Some(kept) = &mut self.continuation
-            && !kept.track(fed, reasoning, content)
-        {
-            self.continuation = None;
-        }
-    }
-
-    /// Notes tool calls given out: a tool round is never a continued answer.
-    fn note_calls(&mut self, calls: &[ToolCall]) {
-        if !calls.is_empty() {
-            self.tool_calls_emitted = true;
-            self.continuation = None;
-        }
+    pub fn resumes_exactly(&self) -> bool {
+        self.given.whole && !self.given.severed
     }
 
     /// How far into the text fed ([`Self::push_text`]) the reasoning reaches,
@@ -624,8 +677,16 @@ impl OutputParser {
         let text = self.detok.push(tokenizer, id)?;
         // A skipped control token disappears entirely, unlike a byte that
         // is waiting for the rest of its UTF-8 sequence.
-        if self.detok.is_lossy() || (text.is_empty() && self.detok.skips(tokenizer, id)) {
-            self.continuation = None;
+        let skipped = self.detok.skips(tokenizer, id);
+        if self.detok.is_lossy() || skipped {
+            self.sever();
+        }
+        self.given.added.get_or_insert_default();
+        if tokenizer.is_added(id) && !skipped {
+            // An added token's text is whole characters, so it ends the text.
+            let end = self.fed + text.len();
+            let len = tokenizer.token_bytes(id).map_or(0, <[u8]>::len);
+            self.added_token(end - len..end);
         }
         Ok(self.push_text(&text))
     }
@@ -635,59 +696,56 @@ impl OutputParser {
         if text.is_empty() {
             return ChatDelta::default();
         }
+        self.fed += text.len();
         let split = self.reasoning.push(text);
-        let mut delta = ChatDelta {
-            reasoning_content: split.reasoning,
-            ..ChatDelta::default()
+        let parsed = match &mut self.tools {
+            Some(parser) => parser.push(&split.content),
+            None => ToolCallDelta {
+                content: split.content,
+                ..ToolCallDelta::default()
+            },
         };
-        delta.append(self.route_content(&split.content));
-        self.track(text, &delta.reasoning_content, &delta.content);
-        delta
-    }
-
-    fn route_content(&mut self, content: &str) -> ChatDelta {
-        let Some(parser) = &mut self.tools else {
-            return ChatDelta {
-                content: content.to_string(),
-                ..ChatDelta::default()
-            };
-        };
-        let parsed = parser.push(content);
-        self.note_calls(&parsed.calls);
+        self.tool_calls_emitted |= !parsed.calls.is_empty();
+        self.given.track(
+            &self.reasoning,
+            &split.reasoning,
+            &parsed.content,
+            parsed.past_block,
+        );
         ChatDelta {
+            reasoning_content: split.reasoning,
             content: parsed.content,
             tool_calls: parsed.calls,
-            ..ChatDelta::default()
         }
     }
 
-    /// Ends the response: flushes held-back text and maps the finish reason.
+    /// Ends the response: flushes held-back text and maps the finish reason. What it
+    /// flushes can end the chance to continue, and so can the ending itself
+    /// ([`Self::is_severed`]).
     pub fn finish(&mut self, cause: StopCause) -> (ChatDelta, FinishReason) {
         let tail = self.detok.finish();
         if self.detok.is_lossy() {
-            self.continuation = None;
+            self.sever();
         }
         let mut delta = self.push_text(&tail);
         let held = self.reasoning.finish().reasoning;
+        let mut whole = self.given.ends_whole(&self.reasoning);
         // What a splitter held back is a possible partial delimiter (`</thi`,
         // `<tool_`): given out as text here, but a parser resumed from it starts
         // with nothing held and would read the rest of the delimiter as text.
-        if !held.is_empty() {
-            self.continuation = None;
-        }
+        self.given.severed |= !held.is_empty();
         delta.reasoning_content.push_str(&held);
         if let Some(parser) = &mut self.tools {
             // Past a block, the parser no longer reads text as it does before one,
             // and a resumed parser would start before any.
-            let past_block = !parser.before_any_block();
+            whole &= parser.before_any_block();
             let rest = parser.finish();
-            if past_block || !rest.content.is_empty() {
-                self.continuation = None;
-            }
-            self.note_calls(&rest.calls);
+            self.given.severed |= !rest.content.is_empty();
             delta.content.push_str(&rest.content);
-            delta.tool_calls.extend(rest.calls);
         }
+        self.given.whole = whole;
+        // Of an output cut off, what was sampled and not given out is lost for good.
+        self.given.severed |= cause == StopCause::MaxTokens && !whole;
         (delta, finish_reason(cause, self.tool_calls_emitted))
     }
 }
@@ -701,38 +759,27 @@ fn is_nfc(text: impl Iterator<Item = char> + Clone) -> bool {
     }
 }
 
-/// The end of `text` that NFC could still change by what is written after it: from
-/// the last character that composes with nothing before it.
+/// The end of `text`, which is in NFC, that what is written after it could still
+/// change: from its last starter, since a character composes with the last one only and
+/// moves past none.
 fn composable_tail(text: &str) -> &str {
-    let at = text.char_indices().rev().find(|&(_, c)| {
-        canonical_combining_class(c) == 0 && is_nfc_quick(std::iter::once(c)) == IsNormalized::Yes
-    });
+    let at = (text.char_indices().rev()).find(|&(_, c)| canonical_combining_class(c) == 0);
     &text[at.map_or(0, |(at, _)| at)..]
 }
 
-/// Whether a continued field's emitted `text`, `before` bytes of which were already
-/// checked, completes DeepSeek's image placeholder from the `prefix` bytes of it left
-/// at the end of the continued prompt.
-fn completes_image(text: &str, before: usize, prefix: usize) -> bool {
-    if prefix == 0 {
-        return false;
-    }
-    let rest = &IMAGE_PLACEHOLDER[prefix..];
-    // `<` occurs only at byte 0 of `IMAGE_PLACEHOLDER`, so no shorter suffix of the
-    // continued prefix can start a boundary match.
-    debug_assert!(!IMAGE_PLACEHOLDER[1..].contains('<'));
-    before < rest.len() && text.starts_with(rest)
-}
-
-/// Whether `text` spells DeepSeek's image placeholder in a match that ends past
-/// byte `from`, where earlier text was already checked: one that straddles the
-/// two is found wherever the text was split.
-fn spells_image_since(text: &str, from: usize) -> bool {
-    let mut start = from.saturating_sub(IMAGE_PLACEHOLDER.len() - 1);
-    while !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    text[start..].contains(IMAGE_PLACEHOLDER)
+/// `tail` without each mark that follows one of its own class: it is blocked from
+/// composing by that one, and blocks and moves what follows exactly as that one does.
+/// What is left is a mark a class at most, however many were written.
+fn blocked_marks_dropped(tail: &str) -> String {
+    let mut last = 0;
+    tail.chars()
+        .filter(|&c| {
+            let class = canonical_combining_class(c);
+            let blocked = class != 0 && class == last;
+            last = class;
+            !blocked
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -768,145 +815,48 @@ mod tests {
 
     /// Bytes the parser holds for the continuation verdict.
     fn kept(p: &OutputParser) -> usize {
-        p.continuation.as_ref().map_or(0, |kept| {
-            kept.raw.capacity() + kept.reasoning.capacity() + kept.content.capacity()
-        })
+        let spelling = |given: &Given| match &given.spelling {
+            Spelling::NoImage(text) | Spelling::Nfc(text) => text.capacity(),
+        };
+        let added = p.given.added.as_ref().map_or(0, Vec::capacity);
+        spelling(&p.given.reasoning)
+            + spelling(&p.given.content)
+            + added * std::mem::size_of::<Range<usize>>()
     }
 
-    /// The texts the continuation verdict compares are kept only while it can still
-    /// be true: not past the first tool call; the verdict is unchanged.
+    /// The continuation verdict is kept without the texts it is of, however long they
+    /// are and whatever they spell.
     #[test]
-    fn output_is_kept_only_while_a_continuation_could_resume_it() {
-        let long = "word ".repeat(10_000);
+    fn the_verdict_keeps_no_text() {
         for config in [
+            OutputConfig::new(None, None),
             OutputConfig::qwen3_8(None, None),
             OutputConfig::qwen3_5(Some(true), None),
-        ] {
-            let weather = ToolSchemas::from_tools(
-                &json::parse(r#"[{"type":"function","function":{"name":"get_weather"}}]"#).unwrap(),
-            );
-            let with_tools = OutputConfig {
-                tools: Some(weather),
-                ..config.clone()
-            };
-            let mut p = OutputParser::new(config, PrefixedCallIds("call_".into()));
-            run(&mut p, &[&long, "</think>", &long], StopCause::MaxTokens);
-            assert!(kept(&p) >= 4 * long.len());
-            assert!(p.resumes_exactly());
-
-            let mut p = OutputParser::new(with_tools, PrefixedCallIds("call_".into()));
-            p.push_text(&long);
-            assert!(kept(&p) >= 2 * long.len());
-            p.push_text(
-                "</think>\n\n<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
-            );
-            assert_eq!(kept(&p), 0);
-            p.push_text(&long);
-            p.finish(StopCause::MaxTokens);
-            assert_eq!(kept(&p), 0);
-            assert!(!p.resumes_exactly());
-        }
-
-        let mut p = parser(None, false);
-        let (_, reason) = run(
-            &mut p,
-            &["<think>", &long, "</think>", &long],
-            StopCause::MaxTokens,
-        );
-        assert_eq!(reason, FinishReason::Length);
-        assert!(kept(&p) >= 4 * long.len());
-        assert!(p.resumes_exactly());
-
-        let mut p = parser(None, true);
-        p.push_text(&long);
-        assert!(kept(&p) >= 2 * long.len());
-        p.push_text(
-            "</think><tool_call><function=get_weather><parameter=city>Oslo</parameter></function></tool_call>",
-        );
-        assert_eq!(kept(&p), 0);
-        p.push_text(&long);
-        p.finish(StopCause::MaxTokens);
-        assert_eq!(kept(&p), 0);
-        assert!(!p.resumes_exactly());
-
-        // DeepSeek's prompt opens the reasoning, so a `<think>` it writes is text.
-        let mut p = OutputParser::new(
             OutputConfig::deepseek_v4_1(true, None),
-            PrefixedCallIds("call_".into()),
-        );
-        run(
-            &mut p,
-            &["<think>", &long, "</think>", &long],
-            StopCause::MaxTokens,
-        );
-        assert!(kept(&p) >= 4 * long.len());
-        assert!(p.resumes_exactly());
-        let weather = ToolSchemas::from_tools(
-            &json::parse(r#"[{"type":"function","function":{"name":"get_weather"}}]"#).unwrap(),
-        );
-        let mut p = OutputParser::new(
-            OutputConfig::deepseek_v4_1(true, Some(weather)),
-            PrefixedCallIds("call_".into()),
-        );
-        p.push_text(&long);
-        assert!(kept(&p) >= 2 * long.len());
-        p.push_text(
-            "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
-        );
-        assert_eq!(kept(&p), 0);
-        p.push_text(&long);
-        p.finish(StopCause::MaxTokens);
-        assert_eq!(kept(&p), 0);
-        assert!(!p.resumes_exactly());
-
-        // Nor past DeepSeek reasoning or content that spells the image
-        // placeholder, even when it arrives split across chunks or completes
-        // across a continuation boundary.
-        for chunks in [
-            ["<｜deepseek", "_image｜>"],
-            ["</think><｜deep", "seek_image｜>"],
         ] {
-            let mut p = OutputParser::new(
-                OutputConfig::deepseek_v4_1(true, None),
-                PrefixedCallIds("call_".into()),
-            );
-            p.push_text(&long);
-            p.push_text(chunks[0]);
-            assert!(kept(&p) >= 2 * long.len());
-            p.push_text(chunks[1]);
-            assert_eq!(kept(&p), 0);
-            p.push_text(&long);
-            p.finish(StopCause::MaxTokens);
-            assert_eq!(kept(&p), 0);
-            assert!(!p.resumes_exactly());
+            let open = match &config.format {
+                Format::Mimo { .. } => "<think>",
+                _ => "",
+            };
+            for piece in ["word ", "x\u{301}\u{301}", "\u{1161}", "<｜deepseek<", "각"] {
+                let mut p = OutputParser::new(config.clone(), PrefixedCallIds("call_".into()));
+                p.push_text(open);
+                for _ in 0..5_000 {
+                    p.push_text(piece);
+                }
+                p.push_text("</think>");
+                for _ in 0..5_000 {
+                    p.push_text(piece);
+                }
+                p.added_token(0..1);
+                assert!(kept(&p) < 512, "{piece:?}: {}", kept(&p));
+                let mut p = OutputParser::new(config.clone(), PrefixedCallIds("call_".into()));
+                let long = piece.repeat(5_000);
+                let chunks = [open, &long, "</think>", &long];
+                run(&mut p, &chunks, StopCause::MaxTokens);
+                assert!(p.resumes_exactly(), "{piece:?}");
+            }
         }
-        for (field, existing, chunks) in [
-            ("reasoning_content", "quote <｜deepseek", ["_ima", "ge｜>"]),
-            ("content", "quote <｜deepseek", ["_ima", "ge｜>"]),
-        ] {
-            let mut p = OutputParser::new(
-                OutputConfig::deepseek_v4_1(true, None).continuing_after(field, existing),
-                PrefixedCallIds("call_".into()),
-            );
-            p.push_text(chunks[0]);
-            assert!(kept(&p) > 0);
-            p.push_text(chunks[1]);
-            assert_eq!(kept(&p), 0);
-            p.push_text(&long);
-            p.finish(StopCause::MaxTokens);
-            assert_eq!(kept(&p), 0);
-            assert!(!p.resumes_exactly());
-        }
-        // Existing text that already spells the placeholder never tracks.
-        let mut p = OutputParser::new(
-            OutputConfig::deepseek_v4_1(true, None).continuing_after("content", IMAGE_PLACEHOLDER),
-            PrefixedCallIds("call_".into()),
-        );
-        p.push_text(&long);
-        assert_eq!(kept(&p), 0);
-        p.finish(StopCause::MaxTokens);
-        assert_eq!(kept(&p), 0);
-        assert!(!p.resumes_exactly());
     }
 
     /// A continuation whose output completes DeepSeek's image placeholder from
@@ -1017,10 +967,6 @@ mod tests {
             let near = text.replace("_image", "_imagE");
             assert!(exact(thinking, &[&near]), "{near:?}");
         }
-        assert!(spells_image_since(image, 0));
-        assert!(!spells_image_since(image, image.len()));
-        assert!(spells_image_since(image, image.len() - 1));
-        assert!(spells_image_since(&format!("ｘ{image}"), 1 + image.len()));
         // On MiMo the placeholder is ordinary text.
         let mut p = parser(Some(false), false);
         run(&mut p, &[image], StopCause::MaxTokens);
@@ -1043,7 +989,7 @@ mod tests {
             out.append(p.finish(StopCause::MaxTokens).0);
             assert_eq!(out.content, "hello world");
             assert_eq!(p.resumes_exactly(), expected);
-            assert_eq!(p.resumes_exactly_as_tokens(&[]), expected);
+            assert_eq!(p.is_severed(), !expected);
         }
     }
 
@@ -1065,22 +1011,21 @@ mod tests {
             let (rest, reason) = p.finish(StopCause::MaxTokens);
             out.append(rest);
             assert_eq!(reason, FinishReason::Length);
-            (out.reasoning_content, p.resumes_exactly(), kept(&p))
+            (out.reasoning_content, p.resumes_exactly())
         };
         let think = text("<think>");
         let after = text(&"more reasoning ".repeat(50));
 
         let valid = [&think[..], &[byte(0xEF), byte(0xBF), byte(0xBD)], &after].concat();
-        let (r, exact, _) = cut(&valid);
+        let (r, exact) = cut(&valid);
         assert!(r.starts_with('\u{FFFD}'));
         assert!(exact, "a valid U+FFFD resumes exactly");
 
         for invalid in [&[byte(0xFF)][..], &[byte(0xE2), byte(0x82)], &[byte(0x80)]] {
             let ids = [&think[..], invalid, &after].concat();
-            let (r, exact, held) = cut(&ids);
+            let (r, exact) = cut(&ids);
             assert!(r.starts_with('\u{FFFD}'), "{invalid:?}: {r:?}");
             assert!(!exact, "{invalid:?}");
-            assert_eq!(held, 0, "{invalid:?}: nothing kept once lossy");
         }
     }
 
@@ -1225,7 +1170,7 @@ mod tests {
         let mut p = parser(Some(false), false);
         run(&mut p, &["ok"], StopCause::MaxTokens);
         assert!(p.resumes_exactly());
-        p.mark_lossy();
+        p.sever();
         assert!(!p.resumes_exactly());
 
         // Continuations, judged from where their prompt ended.
@@ -1246,6 +1191,16 @@ mod tests {
         assert!(!resumed("content", &[""]));
     }
 
+    /// The verdict on a cut output of which `tags` were sampled as added tokens.
+    fn of_tags(config: OutputConfig, text: &str, tags: &[Range<usize>]) -> bool {
+        let mut p = OutputParser::of_tokens(config, PrefixedCallIds("call_".into()));
+        for tag in tags {
+            p.added_token(tag.clone());
+        }
+        run(&mut p, &[text], StopCause::MaxTokens);
+        p.resumes_exactly()
+    }
+
     /// DeepSeek-V4.1's prompt already ends with `<think>` (thinking) or
     /// `</think>` (chat), so its cuts are judged without an opening tag: the
     /// reasoning from the first byte, then the answer after `</think>`.
@@ -1257,18 +1212,13 @@ mod tests {
             )
         };
         let judged = |thinking: bool, continuing: Option<&'static str>, tools: bool, text: &str| {
-            let mut p = OutputParser::new(
-                OutputConfig::deepseek_v4_1(thinking, tools.then(weather))
-                    .continuing_in(continuing),
-                PrefixedCallIds("call_".into()),
-            );
+            let config = || {
+                OutputConfig::deepseek_v4_1(thinking, tools.then(weather)).continuing_in(continuing)
+            };
+            let mut p = OutputParser::new(config(), PrefixedCallIds("call_".into()));
             run(&mut p, &[text], StopCause::MaxTokens);
-            let tags: Vec<Range<usize>> = text
-                .match_indices("</think>")
-                .map(|(at, tag)| at..at + tag.len())
-                .take(1)
-                .collect();
-            (p.resumes_exactly(), p.resumes_exactly_as_tokens(&tags))
+            let tag = text.find("</think>").map(|at| at..at + "</think>".len());
+            (p.resumes_exactly(), of_tags(config(), text, tag.as_slice()))
         };
         let ends = |thinking, tools, text| judged(thinking, None, tools, text).0;
         for tools in [false, true] {
@@ -1305,18 +1255,13 @@ mod tests {
         // and none before it.
         assert_eq!(judged(true, None, false, "a</think>b"), (true, true));
         assert_eq!(judged(true, None, false, "thinking"), (true, true));
-        let mut p = OutputParser::new(
-            OutputConfig::deepseek_v4_1(true, None),
-            PrefixedCallIds("call_".into()),
-        );
-        run(&mut p, &["a</think>b"], StopCause::MaxTokens);
+        let sampled = |tags: &[Range<usize>]| {
+            of_tags(OutputConfig::deepseek_v4_1(true, None), "a</think>b", tags)
+        };
+        assert!(!sampled(&[]), "`</think>` spelled as text");
+        assert!(!sampled(&[1..9, 1..9]));
         assert!(
-            !p.resumes_exactly_as_tokens(&[]),
-            "`</think>` spelled as text"
-        );
-        assert!(!p.resumes_exactly_as_tokens(&[1..9, 1..9]));
-        assert!(
-            !p.resumes_exactly_as_tokens(std::slice::from_ref(&(0..8))),
+            !sampled(std::slice::from_ref(&(0..8))),
             "a tag where none was written"
         );
 
@@ -1351,9 +1296,8 @@ mod tests {
         assert_eq!((d.content.as_str(), reason), (text, FinishReason::Stop));
     }
 
-    /// What NFC can still change at the end of a text starts at its last character
-    /// that nothing before it composes with: the text before that, whatever follows,
-    /// is settled.
+    /// What NFC can still change at the end of a text in it starts at its last starter:
+    /// the text before that, whatever follows, is settled.
     #[test]
     fn a_composable_tail_is_all_that_later_text_can_change() {
         for (text, tail) in [
@@ -1363,6 +1307,7 @@ mod tests {
             ("caf\u{e9}", "\u{e9}"),
             ("q\u{323}", "q\u{323}"),
             ("x\u{1100}", "\u{1100}"),
+            ("x\u{1161}", "\u{1161}"),
             ("\u{301}", "\u{301}"),
         ] {
             assert_eq!(composable_tail(text), tail, "{text:?}");
@@ -1375,7 +1320,41 @@ mod tests {
         }
     }
 
+    /// Characters NFC composes, moves, blocks and leaves: starters that take marks,
+    /// marks of several classes, conjoining jamo and a syllable open to one more, a
+    /// second part that is itself a starter, and ones it always rewrites.
+    const NFC_EDGES: [char; 22] = [
+        'a', 'e', 'x', ' ', 'é', 'ê', 'ệ', '\u{300}', '\u{301}', '\u{302}', '\u{323}', '\u{327}',
+        '\u{334}', '\u{345}', '\u{1100}', '\u{1161}', '\u{11a8}', '가', '\u{9c7}', '\u{9be}',
+        '\u{344}', '\u{212b}',
+    ];
+
     proptest::proptest! {
+        /// Whether a text is in NFC is the same read a piece at a time, each with only
+        /// what the pieces before it left open, as read whole: once one piece is not,
+        /// neither is the whole, and while none is, the whole is.
+        #[test]
+        fn a_text_read_in_pieces_is_in_nfc_where_the_whole_is(
+            existing in proptest::collection::vec(proptest::sample::select(NFC_EDGES.to_vec()), 0..6),
+            pieces in proptest::collection::vec(
+                proptest::collection::vec(proptest::sample::select(NFC_EDGES.to_vec()), 1..3),
+                0..12,
+            ),
+        ) {
+            let mut whole: String = existing.into_iter().collect();
+            proptest::prop_assume!(is_nfc(whole.chars()));
+            let mut given = Given::new(Spelling::Nfc(composable_tail(&whole).to_string()));
+            for piece in pieces {
+                let piece: String = piece.into_iter().collect();
+                whole.push_str(&piece);
+                let composed = given.take(&piece);
+                proptest::prop_assert_eq!(composed, is_nfc(whole.chars()), "{:?}", whole);
+                if !composed {
+                    break;
+                }
+            }
+        }
+
         #[test]
         fn any_token_stream_is_safe_and_split_invariant(
             ids in proptest::collection::vec(0u32..270, 0..80),

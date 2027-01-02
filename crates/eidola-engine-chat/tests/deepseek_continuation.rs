@@ -100,9 +100,6 @@ struct Parsed {
     calls: Vec<(String, String)>,
     /// [`OutputParser::resumes_exactly`].
     exact: bool,
-    /// [`OutputParser::resumes_exactly_as_tokens`], where the parse was fed
-    /// tokens.
-    exact_as_tokens: bool,
 }
 
 fn parser(
@@ -116,12 +113,7 @@ fn parser(
     )
 }
 
-fn finished(
-    mut parser: OutputParser,
-    mut parsed: Parsed,
-    cause: StopCause,
-    added: &[Range<usize>],
-) -> Parsed {
+fn finished(mut parser: OutputParser, mut parsed: Parsed, cause: StopCause) -> Parsed {
     let (tail, _) = parser.finish(cause);
     parsed.reasoning.push_str(&tail.reasoning_content);
     parsed.content.push_str(&tail.content);
@@ -129,7 +121,6 @@ fn finished(
         .calls
         .extend(tail.tool_calls.into_iter().map(|c| (c.name, c.arguments)));
     parsed.exact = parser.resumes_exactly();
-    parsed.exact_as_tokens = parser.resumes_exactly_as_tokens(added);
     parsed
 }
 
@@ -152,11 +143,11 @@ fn parse_text(
             .collect(),
         ..Parsed::default()
     };
-    finished(p, parsed, StopCause::MaxTokens, &[])
+    finished(p, parsed, StopCause::MaxTokens)
 }
 
-/// Parses output tokens as serving does: special tokens skipped, and the byte
-/// ranges of the added tokens sampled kept for the token verdict.
+/// Parses output tokens as serving does: special tokens skipped, and the verdict on
+/// the added tokens sampled as well as the text.
 fn parse_tokens(
     ids: &[u32],
     thinking: bool,
@@ -166,23 +157,12 @@ fn parse_tokens(
     let tokenizer = &*TOKENIZER;
     let mut p = parser(thinking, None, continuing);
     let mut parsed = Parsed::default();
-    let mut added = Vec::new();
-    let mut decoded = 0;
     for &id in ids {
         let delta = p.push_token(tokenizer, id).unwrap();
         parsed.reasoning.push_str(&delta.reasoning_content);
         parsed.content.push_str(&delta.content);
-        // An added token's text is whole characters: its bytes end the text
-        // decoded so far. A skipped special token decodes to nothing.
-        if !tokenizer.is_special(id) {
-            let len = tokenizer.token_bytes(id).map_or(0, <[u8]>::len);
-            decoded += len;
-            if tokenizer.is_added(id) {
-                added.push(decoded - len..decoded);
-            }
-        }
     }
-    finished(p, parsed, cause, &added)
+    finished(p, parsed, cause)
 }
 
 const THINKING_GENERATIONS: [&str; 5] = [
@@ -258,16 +238,16 @@ fn a_generation_cut_after_any_token_continues_into_the_same_output() {
                 // as tokens: the continued prompt is the original prompt and
                 // the cut, its text, and its tokens the very tokens sampled.
                 assert_eq!(
-                    cut.exact,
+                    parse_text(&cut_text, thinking, None, None).exact,
                     prompt.text() == format!("{original}{cut_text}"),
                     "{label}"
                 );
                 assert_eq!(
-                    cut.exact_as_tokens,
+                    cut.exact,
                     prompt_ids == whole_ids[..original_ids.len() + k],
                     "{label}"
                 );
-                if !cut.exact_as_tokens {
+                if !cut.exact {
                     refused += 1;
                 }
                 assert!(
@@ -329,7 +309,7 @@ fn a_generation_continued_many_times_joins_into_the_same_output() {
                         continuing,
                         StopCause::MaxTokens,
                     );
-                    if !cut.exact_as_tokens {
+                    if !cut.exact {
                         continue;
                     }
                     reasoning.push_str(&cut.reasoning);
@@ -724,25 +704,25 @@ fn output_that_spells_the_image_placeholder_is_not_continuable() {
                 .collect()
         };
         let judged = |chunks: &[&str]| {
-            let mut p = parser(thinking, None, continuing);
+            let config = OutputConfig::deepseek_v4_1(thinking, None).continuing_in(continuing);
+            let mut p = OutputParser::of_tokens(config, PrefixedCallIds("call_".into()));
+            for tag in tags(&chunks.concat()) {
+                p.added_token(tag);
+            }
             for chunk in chunks {
                 p.push_text(chunk);
             }
-            let whole: String = chunks.concat();
             p.finish(StopCause::MaxTokens);
-            (
-                p.resumes_exactly(),
-                p.resumes_exactly_as_tokens(&tags(&whole)),
-            )
+            p.resumes_exactly()
         };
 
         // One character off the placeholder, the same cut continues exactly.
         let close = text.replace(image, near);
-        assert_eq!(judged(&[&close]), (true, true), "{label}");
+        assert!(judged(&[&close]), "{label}");
 
-        assert_eq!(judged(&[&text]), (false, false), "{label}");
+        assert!(!judged(&[&text]), "{label}");
         let p = parse_text(&text, thinking, None, continuing);
-        assert!(!p.exact && !p.exact_as_tokens, "{label}");
+        assert!(!p.exact, "{label}");
         assert!(
             p.reasoning.contains(image) || p.content.contains(image),
             "{label}: given out as text"
@@ -751,10 +731,10 @@ fn output_that_spells_the_image_placeholder_is_not_continuable() {
             .char_indices()
             .map(|(i, ch)| &text[i..i + ch.len_utf8()])
             .collect();
-        assert_eq!(judged(&chars), (false, false), "{label} by character");
+        assert!(!judged(&chars), "{label} by character");
         for (i, _) in text.char_indices().skip(1) {
             let (a, b) = text.split_at(i);
-            assert_eq!(judged(&[a, b]), (false, false), "{label} split at {i}");
+            assert!(!judged(&[a, b]), "{label} split at {i}");
         }
 
         // The encoder refuses what a client would send back.
@@ -794,7 +774,7 @@ fn output_that_spells_the_image_placeholder_is_not_continuable() {
         assert!(!ids.contains(&image_id), "{label}");
         assert_eq!(TOKENIZER.decode(&ids, true).unwrap(), text, "{label}");
         let p = parse_tokens(&ids, thinking, continuing, StopCause::MaxTokens);
-        assert!(!p.exact && !p.exact_as_tokens, "{label}: as tokens");
+        assert!(!p.exact, "{label}: as tokens");
         let close_pieces: Vec<&str> = pieces
             .iter()
             .map(|piece| if *piece == "_image" { "_imagE" } else { piece })
@@ -805,10 +785,7 @@ fn output_that_spells_the_image_placeholder_is_not_continuable() {
             continuing,
             StopCause::MaxTokens,
         );
-        assert!(
-            p.exact && p.exact_as_tokens,
-            "{label}: one character off, as tokens"
-        );
+        assert!(p.exact, "{label}: one character off, as tokens");
     }
 }
 
@@ -832,21 +809,12 @@ fn output_completing_the_image_placeholder_across_continuations_is_not_continuab
         };
         let mut p = OutputParser::new(config, PrefixedCallIds("call_".into()));
         let mut parsed = Parsed::default();
-        let mut added = Vec::new();
-        let mut decoded = 0;
         for &id in ids {
             let delta = p.push_token(&TOKENIZER, id).unwrap();
             parsed.reasoning.push_str(&delta.reasoning_content);
             parsed.content.push_str(&delta.content);
-            if !TOKENIZER.is_special(id) {
-                let len = TOKENIZER.token_bytes(id).map_or(0, <[u8]>::len);
-                decoded += len;
-                if TOKENIZER.is_added(id) {
-                    added.push(decoded - len..decoded);
-                }
-            }
         }
-        finished(p, parsed, StopCause::MaxTokens, &added)
+        finished(p, parsed, StopCause::MaxTokens)
     };
 
     // Multi-hop chains: each hop is ordinary tokens, and the final hop
@@ -909,7 +877,7 @@ fn output_completing_the_image_placeholder_across_continuations_is_not_continuab
             let is_last = h + 1 == hops.len();
             if is_last {
                 assert!(
-                    !parsed.exact && !parsed.exact_as_tokens,
+                    !parsed.exact,
                     "final hop {h} of {hops:?} (thinking: {thinking}) must not be continuable"
                 );
                 assert!(
@@ -918,7 +886,7 @@ fn output_completing_the_image_placeholder_across_continuations_is_not_continuab
                 );
             } else {
                 assert!(
-                    parsed.exact && parsed.exact_as_tokens,
+                    parsed.exact,
                     "intermediate hop {h} of {hops:?} (thinking: {thinking}) stays continuable"
                 );
                 assert!(
@@ -938,13 +906,13 @@ fn output_completing_the_image_placeholder_across_continuations_is_not_continuab
     // `</think>` between prefix and suffix puts them in different fields:
     // neither field spells the placeholder, so both parser and encoder accept.
     let first = run_tokens(true, None, &spelled(&["quote ", "<｜", "deepseek"]));
-    assert!(first.exact && first.exact_as_tokens);
+    assert!(first.exact);
     let second = run_tokens(
         true,
         Some(("reasoning_content", &first.reasoning)),
         &spelled(&["</think>", "_image", "｜>"]),
     );
-    assert!(second.exact && second.exact_as_tokens);
+    assert!(second.exact);
     let messages = json!([
         {"role": "user", "content": QUESTION},
         {
@@ -961,5 +929,5 @@ fn output_completing_the_image_placeholder_across_continuations_is_not_continuab
         Some(("reasoning_content", &first.reasoning)),
         &spelled(&["_imagE", "｜>"]),
     );
-    assert!(close.exact && close.exact_as_tokens);
+    assert!(close.exact);
 }
