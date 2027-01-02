@@ -859,6 +859,18 @@ mod tests {
         }
     }
 
+    /// A MiMo answer after no `<think>`, or two, is not one a continued prompt writes,
+    /// though the caller names no tokens and there is no reasoning to tell by.
+    #[test]
+    fn an_answer_that_begins_elsewhere_does_not_resume() {
+        for (opening, resumes) in [("", false), ("<think>", true), ("<think><think>", false)] {
+            let mut p = parser(None, false);
+            run(&mut p, &[opening, "</think>Yes"], StopCause::MaxTokens);
+            assert_eq!(p.resumes_exactly(), resumes, "{opening:?}");
+            assert_eq!(p.is_severed(), !resumes, "{opening:?}");
+        }
+    }
+
     /// A continuation whose output completes DeepSeek's image placeholder from
     /// the tail of the continued field is never continuable, at every character
     /// boundary of the placeholder and for any chunking; separated by `</think>`

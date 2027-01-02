@@ -56,8 +56,24 @@ impl Said {
     }
 }
 
-/// The events of the answer `ids` are to `asked`, ended by `finish`.
+/// The events of the answer `ids` are to `asked`, ended by `finish`, which are the same
+/// whether the engine says all of it at once or a token at a time and then the ending.
 fn say(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], finish: Finish) -> Said {
+    let at_once = read(model, asked, &[(ids, Some(finish))]);
+    let (before, last) = match finish {
+        Finish::Stop => ids.split_at(ids.len() - 1),
+        _ => (ids, &[][..]),
+    };
+    let mut reads: Vec<_> = before.chunks(1).map(|id| (id, None)).collect();
+    reads.push((last, Some(finish)));
+    let apart = read(model, asked, &reads);
+    assert_eq!(at_once.events, apart.events, "{ids:?} to {asked}");
+    assert_eq!(at_once.continuable, apart.continuable);
+    apart
+}
+
+/// The events of the answer to `asked` that the engine says in `reads`.
+fn read(model: &Arc<LoadedModel>, asked: &Value, reads: &[(&[u32], Option<Finish>)]) -> Said {
     let body = asked.to_string();
     let (request, mut answer_of) =
         items::parse_request(body.as_bytes(), asked["model"].as_str().unwrap()).unwrap();
@@ -71,21 +87,21 @@ fn say(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], finish: Finish) -> 
         Some(item) => Answer::continuing(item, &mut events),
         None => Answer::default(),
     };
-    let (before, last) = match finish {
-        Finish::Stop => ids.split_at(ids.len() - 1),
-        _ => (ids, &[][..]),
-    };
-    let mut step = (answer.read(&mut decoder, before, None, &mut events)).unwrap();
-    let mut flushed = false;
-    if step.finish.is_none() {
+    let (mut continuable, mut flushed) = (None, false);
+    for (ids, finish) in reads {
         let given = events.len();
-        step = (answer.read(&mut decoder, last, Some(finish), &mut events)).unwrap();
-        flushed = (events[given..].iter()).any(|e| !matches!(e, Event::NotContinuable));
+        let step = (answer.read(&mut decoder, ids, *finish, &mut events)).unwrap();
+        if step.finish.is_some() {
+            continuable = step.continuable;
+            flushed = finish.is_some()
+                && (events[given..].iter()).any(|e| !matches!(e, Event::NotContinuable));
+            break;
+        }
     }
     answer.finish(&mut events);
     Said {
         events,
-        continuable: step.continuable,
+        continuable,
         flushed,
     }
 }
@@ -461,6 +477,8 @@ fn written(dev: &DevModel) {
         text("A <tool_call>\n<func"),
         text("A \n\n<｜DSML｜ calls>\n</｜DSML｜ calls> B"),
         text("A \n\n"),
+        // A stop sequence, whole.
+        text("A B, über\n quick. C"),
         // Not text: a stray byte, and a character that never ends.
         [text("A "), bytes(&[0xff]), text(" B")].concat(),
         [text("A "), bytes(&[0xe2, 0x82])].concat(),
