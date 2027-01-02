@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on either executor, drafting. On one B200 the released model ran behind it at every draft width it is served at, with the same answers at each, and every answer that was cut and resumed (565) ended as the uncut one. No catalog row or deployment names it.
+**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on either executor, drafting. On one B200 the released model ran behind it at every draft width it is served at, with the same answers at each, and every answer that was cut and resumed (565) ended as the uncut one. It is in the catalog, and its one-B200 deployment is committed and not pinned yet.
 
 ## The model
 
@@ -95,7 +95,7 @@ The attention's and the head's weights are kept in BF16, and the MLP's run on th
 | 64 | 2,611 | 2,712 | 2,301 | 1,606 |
 | 128 | 2,143 | 2,070 | | |
 
-These are fixed widths; the steps themselves, and loads between 64 and 128, have not been measured. Widths 7 and 15 ran with larger steps and window pools. At 128 the pools were too small for the windows worth keeping, and recomputed prompts hide most of what drafting costs.
+These are fixed widths. Behind the node, over other conversations and with larger pools, those steps reach 95 to 100 % of the best fixed width at 4, 32, 64, 96 and 128 conversations; the two widest loads are where no drafter at all is 4 to 5 % faster. In the table, widths 7 and 15 ran with larger steps and window pools. At 128 the pools were too small for the windows worth keeping, and recomputed prompts hide most of what drafting costs.
 
 Its host tests run the same planner and, for our own kernels, the same bodies without a GPU. The tests that need a card skip themselves without one.
 
@@ -114,6 +114,5 @@ Its host tests run the same planner and, for our own kernels, the same bodies wi
 
 ## Outstanding work
 
-- Draft steps in its deployment (`DRAFT_STEPS`, `Architecture::draft_follows_load`): a node drafts at most 8 tokens on the CPU and 7 on CUDA (`Architecture::max_draft_tokens`).
-- A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
-- Serving on a GPU: a catalog row and a deployment.
+- Its weights pack and its drafter's, and the deployment's pin.
+- A card in confidential mode: how much device memory that takes, which bounds the KV budget, and how fast the model runs there.

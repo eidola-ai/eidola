@@ -76,11 +76,12 @@ Eidola's hosted models reason before they answer at a level you can set per requ
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Qwen3.8 | off | low | low | medium | xhigh | xhigh | xhigh |
 | Qwen4 | off | low | low | high | high | xhigh | high |
+| Muse Glimmer 1.5 | refused | low | low | medium | high | xhigh | xhigh |
 | DeepSeek-V4.1 | off | low | low | high | high | high | high |
 | MiMo-V2.6 | off | on | on | on | on | on | on |
 | Qwen3.5 | off | on | on | on | on | on | off |
 
-MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. DeepSeek's levels are its own release's reading of OpenAI's. Any other value is refused. Reasoning is generated output: it is charged as output tokens and counts toward `max_output_tokens`.
+MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. Muse Glimmer always reasons, so `none` is refused. DeepSeek's levels are its own release's reading of OpenAI's. Any other value is refused. Reasoning is generated output: it is charged as output tokens and counts toward `max_output_tokens`.
 
 On an external OpenAI-compatible backend, the proxy sends the effort as you wrote it, and that backend decides what it means. It refuses one on an on-device model, because it cannot say what the model's template does with it.
 

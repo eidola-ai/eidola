@@ -1,0 +1,22 @@
+{
+  "architecture": "MuseGlimmer15Dense30B",
+  "weights": {
+    "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604"
+  },
+  "drafter": {
+    "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+    "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+  },
+  "expected_gpus": 1,
+  "tdx": {
+    "platform_endorsements": {
+      "release": "platform-v0.1.11",
+      "sha256": "ba0ccfbe8fb8a92d77a072ffeab362dc4b67faa0c88e7114eee7939ad9dd9548",
+      "policy": "tdx-b200-1-5-20-prod"
+    },
+    "dynamic_platform": "true",
+    "cached_keys": "true",
+    "smt_enabled": "false"
+  }
+}
