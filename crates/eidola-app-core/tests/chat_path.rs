@@ -11297,9 +11297,10 @@ fn the_ceiling_is_the_models_declared_output_limit() {
 // ===========================================================================
 // The ceiling ladder and automatic continuation
 //
-// A paid turn that can continue, and offers no tool, uses a public ladder (8,192
-// doubling up to the model's declared limit), chosen from the request and the model's published
-// prices; an answer that stops at its ceiling, exactly continuable, is
+// A paid turn asks for its model's whole declared limit, or, where that would hold
+// more than one denomination, for the highest rung of a public ladder (8,192
+// doubling up to the limit) that does not, chosen from the request and the model's
+// published prices. An answer that stops at such a rung, exactly continuable, is
 // continued at once with the request that began it plus the answer so far,
 // until it ends or reaches the declared limit, and written as one generation.
 // The mock refuses any hold but its own worst case, so every test here also
@@ -11307,12 +11308,13 @@ fn the_ceiling_is_the_models_declared_output_limit() {
 // ===========================================================================
 
 /// A catalog whose model declares `limit` output tokens inside a window wide
-/// enough for every rung.
+/// enough for every rung, and is so dear that every request is on the first.
 fn ladder_config(chat: ChatBehavior, limit: u64) -> MockConfig {
     MockConfig {
         chat,
         declared_max_output: Some(limit),
         context_length: Some(262_144),
+        token_rates: chat_harness::ONE_RUNG_RATES,
         ..MockConfig::default()
     }
 }
@@ -11382,8 +11384,7 @@ fn inferences(core: &AppCore, space_id: &str) -> Vec<eidola_app_core::PostNode> 
 }
 
 /// **An answer longer than its ceiling is continued to its end and written
-/// once**: four requests, the rungs doubling with what the
-/// answer has generated, each continuation the request that began the answer
+/// once**: four requests, each continuation the request that began the answer
 /// plus the answer so far, one generation holding the whole answer with every
 /// request attached to it, and the caller streamed exactly that text.
 #[test]
@@ -11407,8 +11408,8 @@ fn an_answer_longer_than_its_ceiling_is_continued_to_its_end_and_written_once() 
         let bodies = mock.chat_bodies();
         assert_eq!(
             ceilings(&bodies),
-            [8_192, 8_192, 16_384, 32_768],
-            "the rungs double with what was generated"
+            [8_192; 4],
+            "each asks for the highest rung one denomination holds"
         );
         assert!(bodies[0].get("continue_final_message").is_none());
         for (k, body) in bodies.iter().enumerate().skip(1) {
@@ -11417,7 +11418,7 @@ fn an_answer_longer_than_its_ceiling_is_continued_to_its_end_and_written_once() 
         assert_eq!(mock.hold_mismatches(), 0, "each hold is its rung's");
         assert_eq!(
             result.output_tokens,
-            Some(8_192 + 8_192 + 16_384 + 5),
+            Some(3 * 8_192 + 5),
             "the answer's output is every request's"
         );
         assert_eq!(
@@ -11490,51 +11491,6 @@ fn a_turn_reports_the_reasoning_its_upstream_counted() {
     });
 }
 
-/// **A deep context starts on a higher rung**: the first rung whose price at
-/// the completion rate covers reading the prompt again — at the prompt rate
-/// for a model that sells no cached rate, at the cached rate for one that does.
-#[test]
-fn a_deep_context_starts_on_a_higher_rung() {
-    let prompt = "the tide rises and falls twice a day. ".repeat(1_000);
-    let rung_for = |read: u64| {
-        [8_192u64, 16_384, 32_768, 65_536, 131_072]
-            .into_iter()
-            .find(|&r| r >= read)
-            .unwrap_or(131_072)
-    };
-    let p = prompt.clone();
-    run(move || {
-        let (mock, core, _dir) = ladder_setup(ChatBehavior::OkEitherTransport, 131_072);
-        core.runtime()
-            .block_on(core.chat(p, MODEL.into(), None))
-            .expect("the turn");
-        let body = mock.chat_bodies().pop().unwrap();
-        let read = contract_prompt_tokens(&body);
-        assert!(read > 16_384, "a deep context: {read}");
-        assert_eq!(body["max_completion_tokens"].as_u64(), Some(rung_for(read)));
-        assert!(body["max_completion_tokens"].as_u64().unwrap() > 16_384);
-        assert_eq!(mock.hold_mismatches(), 0);
-    });
-    run(move || {
-        let (mock, core, _dir) = setup(MockConfig {
-            cached_prompt_price: Some(CACHED_RATE),
-            ..ladder_config(ChatBehavior::OkEitherTransport, 131_072)
-        });
-        with_account(&core);
-        core.runtime()
-            .block_on(core.chat(prompt, MODEL.into(), None))
-            .expect("the turn");
-        let body = mock.chat_bodies().pop().unwrap();
-        let read = contract_prompt_tokens(&body);
-        // A quarter of a credit a token: the same prompt reads for a quarter.
-        assert_eq!(
-            body["max_completion_tokens"].as_u64(),
-            Some(rung_for(read.div_ceil(4)))
-        );
-        assert_eq!(mock.hold_mismatches(), 0);
-    });
-}
-
 /// **An answer never runs past the model's declared limit**: the last
 /// continuation asks for what remains, the requests' ceilings sum to the
 /// limit, and an answer that reaches it is written truncated and left for the
@@ -11552,11 +11508,11 @@ fn an_answer_never_runs_past_the_declared_limit() {
         let (result, _, _) = ladder_turn(&core, "Never stop.");
         let result = result.expect("the turn");
         let bodies = mock.chat_bodies();
-        assert_eq!(ceilings(&bodies), [8_192, 8_192, 16_384, 7_232]);
+        assert_eq!(ceilings(&bodies), [8_192, 8_192, 8_192, 8_192, 7_232]);
         assert_eq!(ceilings(&bodies).iter().sum::<u64>(), 40_000);
         assert!(result.truncated, "it stopped at the limit");
         assert!(result.continuable, "and the reader may continue it");
-        assert_eq!(result.content, long_answer(4));
+        assert_eq!(result.content, long_answer(5));
         assert_eq!(inferences(&core, &result.space_id).len(), 1);
         assert_eq!(mock.hold_mismatches(), 0);
     });
@@ -11876,8 +11832,7 @@ fn a_continuation_the_budget_cannot_pay_leaves_the_answer_written() {
 
 /// **A continuation may end in tool calls**: the continued text is the tool
 /// round's narration, and the request after the tool round is an ordinary
-/// one, a new answer, declaring the anchor that began the round. The model is
-/// dear enough that every request is on the first rung.
+/// one, a new answer, declaring the anchor that began the round.
 #[test]
 fn an_automatic_continuation_may_end_in_a_tool_round() {
     run(|| {
@@ -11885,7 +11840,6 @@ fn an_automatic_continuation_may_end_in_a_tool_round() {
             declared_prompt_cache: Some(supported_prompt_cache()),
             cached_prompt_price: Some(CACHED_RATE),
             engine_prompt_tokens: Some(0),
-            token_rates: chat_harness::ONE_RUNG_RATES,
             ..ladder_config(ChatBehavior::ContinueIntoToolRound, 131_072)
         });
         with_account(&core);
@@ -11919,15 +11873,17 @@ fn an_automatic_continuation_may_end_in_a_tool_round() {
     });
 }
 
-/// **A turn that offers tools asks for the whole limit at once**, on a model
-/// that can resume an answer: a call cut off at a lower ceiling could never be
-/// finished. The same turn without tools starts on the first rung. Either is
-/// held for exactly what it asks.
+/// **A turn asks for the whole limit at once**, with tools or without: a call
+/// cut off at a lower ceiling could never be finished, and an answer cut off
+/// there has to be continued. Either is held for exactly what it asks.
 #[test]
-fn a_turn_that_offers_tools_asks_for_its_whole_limit() {
-    for (tools, asked) in [(true, 131_072), (false, 8_192)] {
+fn a_turn_asks_for_its_whole_limit() {
+    for tools in [true, false] {
         run(move || {
-            let (mock, core, _dir) = setup(ladder_config(ChatBehavior::OkEitherTransport, 131_072));
+            let (mock, core, _dir) = setup(MockConfig {
+                token_rates: None,
+                ..ladder_config(ChatBehavior::OkEitherTransport, 131_072)
+            });
             with_account(&core);
             if tools {
                 with_echo_tool(&core);
@@ -11935,7 +11891,7 @@ fn a_turn_that_offers_tools_asks_for_its_whole_limit() {
             turn(&core, "How high is the tide?", None, None);
             let bodies = mock.chat_bodies();
             assert_eq!(bodies[0].get("tools").is_some(), tools);
-            assert_eq!(ceilings(&bodies), [asked], "tools {tools}");
+            assert_eq!(ceilings(&bodies), [131_072], "tools {tools}");
             assert_eq!(mock.hold_mismatches(), 0, "tools {tools}");
         });
     }
@@ -11981,19 +11937,22 @@ fn a_stepped_down_tool_turn_continues_within_its_limit() {
     }
 }
 
-/// **A turn whose tools are refused goes back to the ladder**: its toolless
-/// retry asks for the first rung, and is held for that.
+/// **A turn whose tools are refused asks for the same limit again**: its
+/// toolless retry is held for that, by what it then sends.
 #[test]
-fn a_turn_whose_tools_are_refused_goes_back_to_the_ladder() {
+fn a_turn_whose_tools_are_refused_asks_for_the_same_limit() {
     run(|| {
-        let (mock, core, _dir) = setup(ladder_config(ChatBehavior::RejectTools, 131_072));
+        let (mock, core, _dir) = setup(MockConfig {
+            token_rates: None,
+            ..ladder_config(ChatBehavior::RejectTools, 131_072)
+        });
         with_account(&core);
         // The turn's own tool, which it can withdraw.
         core.set_memory_enabled(true);
         turn(&core, "How high is the tide?", None, None);
         let bodies = mock.chat_bodies();
         assert!(bodies[0].get("tools").is_some() && bodies[1].get("tools").is_none());
-        assert_eq!(ceilings(&bodies), [131_072, 8_192]);
+        assert_eq!(ceilings(&bodies), [131_072, 131_072]);
         assert_eq!(mock.hold_mismatches(), 0);
     });
 }
@@ -12141,18 +12100,14 @@ fn a_turn_on_another_backend_is_neither_laddered_nor_continued() {
 }
 
 // ---------------------------------------------------------------------------
-// A model whose prompt format asks for its whole output limit
+// The shipped models at their own prices
 //
-// A turn on a model whose format does not start below its limit
-// (`eidola_common::prompt_rules::PromptFormat::starts_below_output_limit`)
-// asks for the whole declared limit at once, fitted under one denomination by
-// the ladder's own rule. Where it had to ask for less than the limit, an answer
-// cut there is continued if its engine says that it can be. A row naming MiMo's
-// or DeepSeek's format, or none this build knows, keeps the ladder for a turn
-// that offers no tool.
+// Every one is asked for its whole declared limit, fitted under one
+// denomination. Where it had to be asked for less, an answer cut there is
+// continued if its engine says that it can be.
 // ---------------------------------------------------------------------------
 
-/// The served models asked for their whole limit.
+/// Served models whose format the mock speaks.
 const WHOLE_LIMIT: [&str; 2] = ["qwen3.8-27b", "qwen4-35b-a3b"];
 const SHIPPED_OUTPUT_LIMIT: u64 = 65_536;
 /// A completion price, in millionths of a credit, at which
@@ -12284,11 +12239,11 @@ fn an_answer_its_engine_cannot_continue_ends_where_it_was_cut() {
     }
 }
 
-/// **A row naming MiMo's or DeepSeek's format, or none this build knows,
-/// keeps the ladder**: the same shipped row and the same answer, its format
-/// the only difference, starts on the first rung and is continued at once.
+/// **The prompt format does not change what is asked for**: the same shipped
+/// row naming MiMo's or DeepSeek's format, or none this build knows, is asked
+/// for its whole limit too.
 #[test]
-fn a_format_that_starts_low_or_is_unknown_keeps_the_ladder() {
+fn every_format_and_an_unknown_one_is_asked_for_its_whole_limit() {
     for architecture in [Some("MimoV26Flash"), Some("DeepSeekV41Flash"), None] {
         run(move || {
             let (mock, core, _dir) = setup(MockConfig {
@@ -12296,7 +12251,7 @@ fn a_format_that_starts_low_or_is_unknown_keeps_the_ladder() {
                 ..shipped_config(
                     WHOLE_LIMIT[0],
                     ChatBehavior::LongAnswer {
-                        requests: 2,
+                        requests: 1,
                         fail_at: None,
                     },
                 )
@@ -12304,12 +12259,11 @@ fn a_format_that_starts_low_or_is_unknown_keeps_the_ladder() {
             with_account(&core);
             let (result, _, _) = ladder_turn(&core, "Tell me everything.");
             let result = result.expect("the turn");
-            assert_eq!(result.content, long_answer(2), "{architecture:?}");
-            assert!(!result.truncated, "{architecture:?}");
+            assert_eq!(result.content, long_answer(1), "{architecture:?}");
             let bodies = mock.chat_bodies();
-            assert_eq!(ceilings(&bodies), [8_192, 8_192], "{architecture:?}");
             assert_eq!(
-                bodies[1]["continue_final_message"], true,
+                ceilings(&bodies),
+                [SHIPPED_OUTPUT_LIMIT],
                 "{architecture:?}"
             );
             assert_eq!(mock.hold_mismatches(), 0, "{architecture:?}");
