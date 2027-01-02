@@ -259,11 +259,10 @@ pub fn prepare_checked(
             "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
         )))?;
     let prompt_tokens = tokens.len() as u32;
+    let continued = continuation.map(|_| reasoning_header(model.codec().format()));
     let resumed = reasoned.and_then(|answer| match model.codec() {
-        Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continuation.is_some()),
-        Codec::Text { tokenizer, .. } => {
-            asked_by(&**tokenizer, &tokens, answer, continuation.is_some())
-        }
+        Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continued),
+        Codec::Text { tokenizer, .. } => asked_by(&**tokenizer, &tokens, answer, continued),
     });
     // The declaration prices the prompt at `cached_tokens + new_tokens` at most: a longer
     // one is refused here, before the engine sees it.
@@ -297,6 +296,17 @@ pub fn prepare_checked(
         window_bound,
         declared: cached_prefix.is_some(),
     })
+}
+
+/// What the prompt for a new answer that reasons ends with in `format`, after the tokens that
+/// open the assistant's turn.
+fn reasoning_header(format: PromptFormat) -> &'static str {
+    match format {
+        // The model writes its own `<think>`.
+        PromptFormat::MimoV26 => "",
+        PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 => "<think>",
+        PromptFormat::Qwen38 | PromptFormat::Qwen35 => "<think>\n",
+    }
 }
 
 /// The first assistant message of the running turn whose reasoning the request sends,

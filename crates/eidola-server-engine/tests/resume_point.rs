@@ -148,7 +148,10 @@ fn a_next_turn_parts_from_a_loop_where_its_rounds_said() {
 /// same prompt.
 #[test]
 fn a_continuation_names_the_same_prompt() {
-    for (name, model) in &models()[..2] {
+    for (name, model) in &models() {
+        if !model.codec().format().continues_messages() {
+            continue;
+        }
         let mut messages = vec![user("go")];
         let (first, _) = prepared(model, &messages, json!({}));
         for id in ["c1", "c2"] {
@@ -197,9 +200,9 @@ fn the_cost_of_naming_it() {
         };
         // The last answer: the whole prompt is read.
         let took = match model.codec() {
-            Codec::Qwen4(t) => time(&|| asked_by(&**t, black_box(&prompt), black_box(50), false)),
+            Codec::Qwen4(t) => time(&|| asked_by(&**t, black_box(&prompt), black_box(50), None)),
             Codec::Text { tokenizer: t, .. } => {
-                time(&|| asked_by(&**t, black_box(&prompt), black_box(50), false))
+                time(&|| asked_by(&**t, black_box(&prompt), black_box(50), None))
             }
         };
         println!(
