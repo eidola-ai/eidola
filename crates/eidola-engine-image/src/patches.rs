@@ -64,6 +64,14 @@ impl Grid {
         })
     }
 
+    pub fn rows(self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(self) -> usize {
+        self.columns
+    }
+
     pub fn tokens(self) -> usize {
         self.rows * self.columns
     }

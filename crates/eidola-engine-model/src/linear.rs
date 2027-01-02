@@ -414,6 +414,25 @@ pub fn linear_bf16_rows(x: &Matrix, w: &Bf16Matrix) -> Matrix {
     )
 }
 
+/// [`linear_bf16_rows`] with a bias: added to each dot product in f32, before the one
+/// rounding.
+pub fn linear_bf16_bias_rows(x: &Matrix, w: &Bf16Matrix, bias: &[f32]) -> Matrix {
+    assert_eq!(x.cols, w.cols, "BF16 linear input width");
+    assert_eq!(bias.len(), w.rows, "BF16 linear bias");
+    let bytes = w.data.bytes();
+    by_output_row(
+        x.rows,
+        w.rows,
+        || vec![0.0f32; w.cols],
+        |n, row, out| {
+            w.row_of(bytes, n, row);
+            for (t, o) in out.iter_mut().enumerate() {
+                *o = bf16_round(dot(x.row(t), row) + bias[n]);
+            }
+        },
+    )
+}
+
 /// [`linear_bf16_rows`] for a weight already in f32.
 pub fn linear_bf16_dense(x: &Matrix, w: &Matrix) -> Matrix {
     assert_eq!(x.cols, w.cols, "BF16 linear input width");

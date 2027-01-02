@@ -53,6 +53,13 @@ MODELS = {
         ("Qwen/Qwen3.5-0.8B", "2fc06364715b967f1860aea9cf38778875588b17"),
         {"full": [_QWEN35_SHARD, "model.safetensors.index.json"]},
     ),
+    # For its vision encoder alone (`real_vision_golden.py`); its text model's tooling
+    # is `golden/qwen4/`.
+    "qwen4-35b-a3b": (
+        "../qwen4/upstream-sha256.json",
+        ("Qwen/Qwen4-35B-A3B-FP8", "4d35041fcd017a5608bd83bb65388757919d029c"),
+        {},
+    ),
 }
 DEFAULT_MODEL = "qwen3.8-27b"
 

@@ -149,3 +149,24 @@ EIDOLA_QWEN_DIR=<dir> cargo test --release -p eidola-engine-cpu --test qwen_real
 ```
 
 Each checkpoint is one shard, fetched whole (`--truncation full`, the only one), and `--layers` defaults to the whole model. Its files are recorded in `upstream-qwen3.5-2b-sha256.json` and `upstream-qwen3.5-0.8b-sha256.json` as Qwen3.8's are (`--model` selects the list; `qwen_golden/upstream.py`), and the Rust tests pick the list whose `config.json` the directory holds. On an M4 Max: `real_golden.py` pinned 246 s for the 2B and 90 s for the 0.8B, `native` about 5 and 3 minutes (most of it the one-token calls), `health_check.py` about 6 and 3 minutes; the measurements are in `eidola-engine-model/AGENTS.md` → Qwen3.5.
+
+## The vision encoder
+
+`src/qwen_vision/` is the encoder of Qwen3.5, Qwen3.8 and Qwen4. Its reference is the same Transformers release's `Qwen3_5VisionModel`; Qwen4's vision classes (`qwen4_moe`) are the same code under other names, so its checkpoint runs through this one too. All three hold the encoder in BF16. `qwen_golden/pinned_vision.py` lists what is pinned besides the text model's operations: `F.linear` with a bias, the patch convolution, `F.layer_norm`, both GELUs, and attention without a causal mask.
+
+```sh
+uv run python make_vision_synthetic.py            # tests/fixtures/qwen_vision_tiny/ (committed)
+```
+
+It also records the text model's three-axis position ids (`get_rope_index`) for prompts with no image, one, several and one at the end, and its cosines and sines at some of them.
+
+Real weights, for any of the released checkpoints; only the files that hold the encoder are read, each checked first:
+
+```sh
+uv run python real_vision_golden.py --model qwen3.5-2b --dir <dir>                     # pinned
+uv run python real_vision_golden.py --model qwen3.5-2b --dir <dir> --mode native       # PyTorch's own BF16
+uv run python real_vision_golden.py --model qwen3.5-2b --dir <dir> --mode native-f32   # and in f32
+uv run python real_vision_golden.py --model qwen3.5-2b --dir <dir> --ask               # the whole model's answer
+cd ../../../.. && EIDOLA_QWEN_VISION_DIR=<dir> \
+    cargo test --release -p eidola-engine-model --test qwen_vision_real -- --ignored --nocapture
+```

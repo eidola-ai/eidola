@@ -4,6 +4,8 @@
 //! - [`mimo`] is MiMo-V2.6; [`deepseek`] is DeepSeek-V4.1; [`qwen`] is
 //!   Qwen3.8; [`qwen4`] is Qwen4; [`muse`] is Muse Glimmer 1.5. None knows
 //!   the others exist.
+//! - [`qwen_vision`] is the vision encoder of [`qwen`]'s and [`qwen4`]'s
+//!   checkpoints. Neither calls it.
 //!
 //! What they share stays at the crate root:
 //!
@@ -31,6 +33,7 @@ pub mod muse;
 pub mod numeric;
 pub mod qwen;
 pub mod qwen4;
+pub mod qwen_vision;
 pub mod rounding;
 pub mod safetensors;
 pub mod tensor;

@@ -18,7 +18,7 @@ Qwen3.8-27B's architecture (`qwen3.8-27b.md` → The model; Transformers' `qwen3
 | head | tied to the embedding | tied | its own |
 | MTP layers | 1 (shipped) | 1 (shipped) | 1 |
 
-The same: three DeltaNet layers then one attention layer, the gated attention (head 256, sigmoid output gate, rotary on the first 64 dimensions, interleaved M-RoPE `[11, 11, 10]`), the DeltaNet's convolution of width 4 and f32 recurrent state, the 248,320-row vocabulary, 262,144 positions. The KV is 12 KiB a position over the six attention layers; the recurrent state is 18 layers of 16 × 128 × 128 f32, about 19 MB a sequence. The checkpoints store `A_log` and the DeltaNet's gated-norm weight in F32, held in BF16 as the released stacks hold them (`eidola-engine-model/AGENTS.md` → Qwen3.5). The vision tower is in the checkpoint and never read.
+The same: three DeltaNet layers then one attention layer, the gated attention (head 256, sigmoid output gate, rotary on the first 64 dimensions, interleaved M-RoPE `[11, 11, 10]`), the DeltaNet's convolution of width 4 and f32 recurrent state, the 248,320-row vocabulary, 262,144 positions. The KV is 12 KiB a position over the six attention layers; the recurrent state is 18 layers of 16 × 128 × 128 f32, about 19 MB a sequence. The checkpoints store `A_log` and the DeltaNet's gated-norm weight in F32, held in BF16 as the released stacks hold them (`eidola-engine-model/AGENTS.md` → Qwen3.5). The serving path never reads the checkpoint's vision encoder; `eidola-engine-model`'s `qwen_vision` is its reference forward, for this family, Qwen3.8 and Qwen4.
 
 ## How it is verified
 
