@@ -10,7 +10,7 @@ use eidola_engine_chat::StopCause;
 use eidola_engine_chat::json::{self, Json};
 use eidola_engine_chat::muse::{self, Answered, EncodeOptions, MusePrompt};
 use proptest::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{Answer, bytewise, ids, read, said, tokenizer, with_tokens, written};
 
 fn tools() -> Json {
@@ -45,6 +45,9 @@ const EDIT: &str = "<atem:function_calls>\n<atem:invoke name=\"edit\">\n\
 const TIDE: &str = "<atem:function_calls>\n<atem:invoke name=\"sea.tide\">\n\
     <atem:parameter name=\"at\">12</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
 const NONE: &str = "<atem:function_calls>\n<atem:invoke name=\"sea.tide\">\n</atem:invoke>\n</atem:function_calls>";
+/// As the released model sometimes writes them.
+const TWICE_NAMED: &str = "<atem:function_calls>\n<atem:invoke name=\"sea.tide.sea.tide\">\n</atem:invoke>\n</atem:function_calls>";
+const TWICE_OPENED: &str = "<atem:function_calls>\n<atem:function_calls>\n<atem:invoke name=\"sea.tide\">\n</atem:invoke>\n</atem:function_calls>";
 
 /// Answers in the trained form, each text spelling control tokens in places.
 fn answers() -> Vec<Vec<(&'static str, &'static str)>> {
@@ -206,6 +209,93 @@ fn a_cut_answer_sent_back_is_the_ids_sampled() {
     );
 }
 
+/// **Two slips of the released model are the calls they mean**: a tag that says the tool's
+/// name twice, and a block opened twice, as it wrote them. The same in the encoder's tokens
+/// and in single bytes; and cut anywhere before its end, each goes on into the ids it had
+/// and comes to the same call. A prompt writes neither, so its end is reported.
+#[test]
+fn the_released_models_slips_are_calls() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/muse/released_slips.json"
+    );
+    let slips: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let tools = json::parse(
+        r#"[
+        {"type": "function", "function": {"name": "plot", "parameters": {"type": "object",
+            "properties": {"kind": {"type": "string"}, "x": {"type": "array"}, "y": {"type": "array"},
+                "title": {"type": "string"}, "style": {"type": "object"}}}}},
+        {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}}]"#,
+    )
+    .unwrap();
+    let prompt =
+        |items: &[Item]| muse::encode(items, Some(&tools), &EncodeOptions::default()).unwrap();
+    let asked = question();
+    let first = prompt(&asked);
+    let held = ids(&first);
+    let slips = slips.as_array().unwrap();
+    assert_eq!(slips.len(), 2);
+    for (slip, tool) in slips.iter().zip(["plot", "write_file"]) {
+        let text = slip["output"].as_str().unwrap();
+        let (header, body) = text.split_once("<|message|>").unwrap();
+        let opening = written(
+            &format!(" to=self<|message|>So.<|eom|>{header}<|message|>"),
+            None,
+        );
+        let ends = written("<|eom|>", None);
+        let whole = [opening.clone(), written(body, None), ends.clone()].concat();
+        let bytes = [opening.clone(), bytewise(body.as_bytes()), ends].concat();
+        let end = StopCause::EndOfSequence;
+        let uncut = read(&first, None, Some(&tools), &whole, end);
+        let [
+            _,
+            Item::FunctionCall {
+                name, arguments, ..
+            },
+        ] = &uncut.items[..]
+        else {
+            panic!("{tool}: {:?}", uncut.items);
+        };
+        assert_eq!(name, tool);
+        let given: Value = serde_json::from_str(arguments).unwrap();
+        if tool == "plot" {
+            assert_eq!(given["title"], "y < 10");
+            assert_eq!(given["style"]["width"], 1.5);
+            assert_eq!(given["y"].as_array().unwrap().len(), 9);
+        } else {
+            assert_eq!(given["path"], "/src/queue.ts");
+            let (_, content) = body.split_once("name=\"content\">").unwrap();
+            let (content, _) = content.split_once("</atem:parameter>").unwrap();
+            assert_eq!(given["content"], content);
+        }
+        assert_eq!(uncut.severed, Some(whole.len()), "{tool}");
+        let split = read(&first, None, Some(&tools), &bytes, end);
+        assert_eq!(all(&split.items), all(&uncut.items), "{tool} in bytes");
+        assert_eq!(split.severed, Some(bytes.len()), "{tool} in bytes");
+
+        // Every cut in its header and its tags, and some in the long text between.
+        let cuts = (opening.len() - 6..whole.len())
+            .filter(|cut| *cut < 150 || cut + 40 > whole.len() || cut % 41 == 0);
+        for cut in cuts {
+            let (before, after) = whole.split_at(cut);
+            let answer = read(&first, None, Some(&tools), before, StopCause::MaxTokens);
+            assert!(answer.resumes, "{tool} cut {cut}");
+            let sent = sent_back(&asked, &held, before, &answer);
+            let next = prompt(&sent);
+            let now = [&held[..], before].concat();
+            assert_eq!(difference(&ids(&next), &now), None, "{tool} cut {cut}");
+            let rest = read(&next, sent.last(), Some(&tools), after, end);
+            assert_eq!(
+                joined(&answer, &rest),
+                all(&uncut.items),
+                "{tool} cut {cut}"
+            );
+            assert_eq!(rest.severed, Some(after.len()), "{tool} cut {cut}");
+        }
+    }
+}
+
 /// A header in other ids than a prompt's does not come back: no item carries its lengths.
 /// Until its message has one, the unfinished item does.
 #[test]
@@ -361,6 +451,8 @@ fn soup() -> impl Strategy<Value = Vec<u32>> {
             TIDE,
             TIDE,
             NONE,
+            TWICE_NAMED,
+            TWICE_OPENED,
             "<atem:function_calls>\n",
             "</atem:invoke>",
             "é",

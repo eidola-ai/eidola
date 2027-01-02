@@ -108,6 +108,64 @@ fn a_header_in_a_tools_message_leaves_what_is_before_it() {
     }
 }
 
+/// A tag may say its message's tool twice, and a block be opened twice; nothing else that
+/// the two disagree in is a call, nor a doubled name that is a tool's own.
+#[test]
+fn a_call_doubled_in_its_name_or_its_opening_is_one() {
+    let f = || json!({"type": "function", "function": {"name": "f"}});
+    let doubled = || json!({"type": "function", "function": {"name": "f.f"}});
+    let within = || json!({"type": "function", "namespace": "n", "function": {"name": "f"}});
+    let own = || json!({"type": "function", "namespace": "f", "function": {"name": "f"}});
+    let said = |tools: &[serde_json::Value], to: &str, text: &str| {
+        let tools = json::parse(&json!(tools).to_string()).unwrap();
+        let text = format!(" to={to}<|message|>{text}<|eom|>");
+        shown(&text, Some(&tools), StopCause::EndOfSequence).0
+    };
+    assert_eq!(said(&[f()], "f", &call("f.f", "")), "![f {}]");
+    assert_eq!(said(&[within()], "n.f", &call("n.f.n.f", "")), "![n/f {}]");
+    assert_eq!(said(&[f(), doubled()], "f.f", &call("f.f", "")), "[f.f {}]");
+    for (tools, to, tag) in [
+        (vec![f(), doubled()], "f", "f.f"),
+        (vec![f(), own()], "f", "f.f"),
+        (vec![f(), doubled()], "f.f", "f"),
+        (vec![f()], "f.f", "f.f"),
+        (vec![f()], "f.f", "f"),
+        (vec![f()], "f", "f.f.f"),
+        (vec![f()], "f", "f."),
+        (vec![f()], "f", "ff"),
+        (vec![f()], "f", "f.g"),
+        (vec![f()], "f", "g.f"),
+        (vec![within()], "n.f", "f"),
+        (vec![within()], "n.f", "f.f"),
+        (vec![within()], "n.f", "n.n.f"),
+    ] {
+        let text = call(tag, "");
+        assert_eq!(
+            said(&tools, to, &text),
+            format!("![M {text}]c"),
+            "{to} {tag}"
+        );
+    }
+
+    const OPENED: &str = "<atem:function_calls>\n";
+    let twice = format!("{OPENED}{}", call("f", ""));
+    assert_eq!(said(&[f()], "f", &twice), "![f {}]");
+    assert_eq!(
+        said(&[f()], "f", &format!("{OPENED}{}", call("f.f", ""))),
+        "![f {}]"
+    );
+    for text in [
+        format!("{OPENED}{twice}"),
+        format!("{twice}\n</atem:function_calls>"),
+        format!("{twice} so"),
+        twice.replace("\n</atem:function_calls>", ""),
+        twice.replace("</atem:invoke>", ""),
+    ] {
+        let got = said(&[f()], "f", &text);
+        assert_eq!(got, format!("![M {text}]c"));
+    }
+}
+
 /// A call is given back as its tool was declared: in its namespace, or by a name that
 /// has a dot itself.
 #[test]

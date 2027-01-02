@@ -99,11 +99,16 @@ const PARAMETER_END: &str = "</atem:parameter>";
 /// for the whitespace between them, and the tags around the block where they are. An
 /// argument ends at the first `</atem:parameter>`, and what follows has to be a tag again,
 /// so one whose own text holds that tag is no call. `None` where there is none.
+///
+/// The model sometimes writes the block's opening tag twice. That is read as once where
+/// the block is otherwise whole, its closing tag the last of the text.
 pub(super) fn calls(text: &str) -> Option<Calls<'_>> {
     let opened = text.find(CALLS);
     let begun = opened.or_else(|| text.find(INVOKE))?;
     let before = &text[..begun];
     let mut rest = &text[begun + opened.map_or(0, |_| CALLS.len())..];
+    let again = opened.and_then(|_| rest.trim_start().strip_prefix(CALLS));
+    rest = again.unwrap_or(rest);
     let mut calls = Vec::new();
     while let Some(at) = rest.trim_start().strip_prefix(INVOKE) {
         let (name, mut at) = attribute(at)?;
@@ -121,12 +126,10 @@ pub(super) fn calls(text: &str) -> Option<Calls<'_>> {
         }
         calls.push(Invoke { name, arguments });
     }
-    if opened.is_some()
-        && let Some(after) = rest.trim_start().strip_prefix(CALLS_END)
-    {
-        rest = after;
-    }
-    (!calls.is_empty()).then_some(Calls {
+    let closed = opened.and_then(|_| rest.trim_start().strip_prefix(CALLS_END));
+    rest = closed.unwrap_or(rest);
+    let whole = closed.is_some() && rest.trim().is_empty();
+    (!calls.is_empty() && (again.is_none() || whole)).then_some(Calls {
         before,
         calls,
         after: rest,
@@ -250,6 +253,12 @@ mod tests {
             (format!("{CALLS}{one}{one}{CALLS_END}"), ("", 2, "")),
             (one.to_string(), ("", 1, "")),
             (format!("{CALLS}\n{one}"), ("", 1, "")),
+            // The opening tag twice.
+            (format!("{CALLS}\n{whole}"), ("", 1, "")),
+            (
+                format!("a {CALLS}{CALLS}{one}{one}{CALLS_END}\n"),
+                ("a ", 2, "\n"),
+            ),
         ] {
             let (before, calls, after) = expected;
             assert_eq!(
@@ -261,6 +270,12 @@ mod tests {
         for text in [
             String::new(),
             format!("{CALLS}{CALLS_END}"),
+            format!("{CALLS}{CALLS}{CALLS_END}"),
+            format!("{CALLS}{CALLS}{whole}"),
+            format!("{CALLS}\n{CALLS}\n{one}"),
+            format!("{CALLS}\n{whole}\n{CALLS_END}"),
+            format!("{CALLS}\n{whole} b"),
+            format!("{CALLS}\n{whole}{whole}"),
             whole.replace("</atem:invoke>", ""),
             whole.replace(" v\n", "a</atem:parameter>b"),
             whole.replace("name=\"k\"", "name=\"k\" x"),

@@ -11,6 +11,10 @@
 //! recipient and its own tag. Otherwise no message's text is lost, where vLLM's parsers
 //! drop some of it (`tests/muse_vllm_differential.rs`).
 //!
+//! Two slips of the released model are read as the calls they mean: a tag that doubles
+//! the recipient's name, `f.f` in a message to `f`, unless a tool is declared by that
+//! name too ([`names`]), and a block's opening tag written twice ([`grammar::calls`]).
+//!
 //! - **Any other recipient's** text is given out as said to the user, whatever it holds,
 //!   and so is a message's to nobody. So is a tool's whose text is no call
 //!   ([`super::grammar`]), and any text around a call.
@@ -485,9 +489,15 @@ impl OutputParser {
     fn close_call(&mut self, name: &str, turn: bool, out: &mut Vec<Part>) {
         let raw = std::mem::take(&mut self.raw);
         let body = String::from_utf8_lossy(&raw[self.body_at..]);
-        let found =
-            grammar::calls(&body).filter(|found| found.calls.iter().all(|call| call.name == name));
-        let (Some(found), Some(tools)) = (found, &self.tools) else {
+        let found = self.tools.as_ref().and_then(|tools| {
+            let found = grammar::calls(&body)?;
+            let named = found
+                .calls
+                .iter()
+                .all(|call| names(&call.name, name, tools));
+            named.then_some((found, tools))
+        });
+        let Some((found, tools)) = found else {
             self.severed = true;
             stray(&body, turn, out);
             return;
@@ -602,6 +612,17 @@ impl OutputParser {
     pub fn in_reasoning(&self) -> bool {
         self.state == State::Body(Body::Reasoning) && !self.ended
     }
+}
+
+/// Whether a call's tag names the tool its message is to: by its name, or by that twice,
+/// with a dot, where no tool has such a name.
+fn names(tag: &str, tool: &str, tools: &Tools) -> bool {
+    let doubled = || {
+        tag.strip_prefix(tool)
+            .and_then(|rest| rest.strip_prefix('.'))
+            == Some(tool)
+    };
+    tag == tool || (doubled() && !tools.schemas.contains(tag))
 }
 
 /// What a text that is no answer of the model's is given out as.
