@@ -9,7 +9,7 @@ use eidola_engine_chat::json::{self, Json};
 use eidola_engine_chat::muse::{self, Begun, EncodeOptions, OutputParser, Part};
 use eidola_engine_chat::{FinishReason, PrefixedCallIds, StopCause};
 use serde_json::json;
-use support::{ids, tokenizer, written};
+use support::{bytewise, ids, tokenizer, written};
 
 fn tools() -> Json {
     let tools = r#"[
@@ -31,6 +31,11 @@ fn parser(tools: Option<&Json>) -> OutputParser {
 /// What is given out of `text` in order, joined, with `!` where the parser first says
 /// that it can no longer be continued: before what the same step gives out.
 fn shown(text: &str, tools: Option<&Json>, cause: StopCause) -> (String, FinishReason) {
+    shown_of(&written(text, None), tools, cause)
+}
+
+/// [`shown`], of ids.
+fn shown_of(ids: &[u32], tools: Option<&Json>, cause: StopCause) -> (String, FinishReason) {
     let mut parser = parser(tools);
     let mut out = String::new();
     let mut severed = false;
@@ -53,8 +58,8 @@ fn shown(text: &str, tools: Option<&Json>, cause: StopCause) -> (String, FinishR
             }
         }
     };
-    for id in written(text, None) {
-        let parts = parser.push_token(tokenizer(), id).unwrap();
+    for id in ids {
+        let parts = parser.push_token(tokenizer(), *id).unwrap();
         show(parts, parser.is_severed());
     }
     let finished = parser.finish(cause);
@@ -63,6 +68,56 @@ fn shown(text: &str, tools: Option<&Json>, cause: StopCause) -> (String, FinishR
         out.push_str(&format!("[U {text}]"));
     }
     (out, finished.reason)
+}
+
+/// A `<|message|>` in a tool's message names another recipient from the bytes the model
+/// wrote, which need be no text: nothing before that text is touched, whether the name is
+/// all there is or has a broken character, and a name that has one is nobody's.
+#[test]
+fn a_header_in_a_tools_message_leaves_what_is_before_it() {
+    let tools = json::parse(r#"[{"type": "function", "function": {"name": "f"}}]"#).unwrap();
+    let call = call("f", "");
+    for (body, expected) in [
+        // The whole text, after nothing and after a space.
+        (&b"to=user"[..], "![M Hi]f"),
+        (b" to=user", "![M Hi]f"),
+        (b"A to=user", "![M A ]c[M Hi]f"),
+        (b"\xff to=user", "![M \u{fffd} ]c[M Hi]f"),
+        // No recipient's name: the tool's message goes on.
+        (b" to=\xff", "![M  to=\u{fffd}<|message|>Hi]f"),
+        (b"to=\xff", "![M to=\u{fffd}<|message|>Hi]f"),
+        (b"to=f\xe6", "![M to=f\u{fffd}<|message|>Hi]f"),
+        (b"\xffto=user", "![M \u{fffd}to=user<|message|>Hi]f"),
+        (b"to=", "![M to=<|message|>Hi]f"),
+        (b"", "![M <|message|>Hi]f"),
+    ] {
+        let ids = |before: &str| {
+            [
+                written(&format!(" to=f<|message|>{before}"), None),
+                bytewise(body),
+                written("<|message|>Hi<|eot|>", None),
+            ]
+            .concat()
+        };
+        let (got, _) = shown_of(&ids(""), Some(&tools), StopCause::EndOfSequence);
+        assert_eq!(got, expected, "{}", body.escape_ascii());
+        // A call before it is still one.
+        let (got, _) = shown_of(&ids(&call), Some(&tools), StopCause::EndOfSequence);
+        assert!(got.starts_with("![f {}]"), "{}: {got}", body.escape_ascii());
+    }
+}
+
+/// In a text being given out, a broken character ends a name as it does in a header.
+#[test]
+fn a_broken_name_in_a_text_is_nobodys() {
+    let ids = [
+        written(" to=self<|message|>So to=user", None),
+        bytewise(&[0xe6]),
+        written("<|message|>Hi<|eot|>", None),
+    ]
+    .concat();
+    let (got, _) = shown_of(&ids, None, StopCause::EndOfSequence);
+    assert_eq!(got, "[R So to=user!\u{fffd}<|message|>Hi]");
 }
 
 /// A message says what it is as it begins, so that one whose end never comes can be sent

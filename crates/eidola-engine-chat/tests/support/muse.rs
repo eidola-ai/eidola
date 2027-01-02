@@ -11,6 +11,7 @@ use eidola_engine_chat::json::{self, Json};
 use eidola_engine_chat::muse::{
     self, Begun, EncodeOptions, Finished, MusePrompt, OutputParser, Part, ReasoningEffort,
 };
+use eidola_engine_chat::replay::Codec as _;
 use eidola_engine_chat::{ChatFormat, PrefixedCallIds, StopCause, Tokenizer, ToolSchemas};
 use serde_json::Value;
 
@@ -124,6 +125,12 @@ pub fn sampled(text: &str, picks: &[usize]) -> Vec<u32> {
         rest = &rest[end..];
     }
     ids
+}
+
+/// `bytes`, an ordinary token to each.
+pub fn bytewise(bytes: &[u8]) -> Vec<u32> {
+    let id = |byte: &u8| tokenizer().ordinary_token(&[*byte]).unwrap();
+    bytes.iter().map(id).collect()
 }
 
 pub fn lengths(ids: &[u32]) -> Option<TokenLengths> {

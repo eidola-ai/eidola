@@ -9,10 +9,9 @@ use eidola_common::items::Item;
 use eidola_engine_chat::StopCause;
 use eidola_engine_chat::json::{self, Json};
 use eidola_engine_chat::muse::{self, Answered, EncodeOptions, MusePrompt};
-use eidola_engine_chat::replay::Codec;
 use proptest::prelude::*;
 use serde_json::json;
-use support::{Answer, ids, read, said, tokenizer, with_tokens, written};
+use support::{Answer, bytewise, ids, read, said, tokenizer, with_tokens, written};
 
 fn tools() -> Json {
     let tools = r#"[
@@ -264,6 +263,31 @@ fn joined(answer: &Answer, rest: &Answer) -> Vec<(Option<eidola_common::items::P
     [all(before), all(&rest.items)].concat()
 }
 
+/// What is unfinished and begins with letters is one token with the end of the prompt's
+/// `assistant`, where nothing says how it was sampled. Its text is still its own.
+#[test]
+fn an_unfinished_text_in_one_token_with_the_role_is_its_own() {
+    let asked = question();
+    for text in ["e", "ante", "s to=self", "é"] {
+        let raw: Item =
+            serde_json::from_value(json!({"type": "unfinished", "content": text})).unwrap();
+        let sent = [&asked[..], std::slice::from_ref(&raw)].concat();
+        for (more, reads) in [("", text.to_string()), ("xy", format!("{text}xy"))] {
+            let more = tokenizer().encode(more).unwrap();
+            let again = read(
+                &prompt(&sent),
+                Some(&raw),
+                None,
+                &more,
+                StopCause::MaxTokens,
+            );
+            let said = all(&again.items);
+            assert_eq!(said, [(None, reads)], "{text:?}");
+            assert!(again.resumes, "{text:?}");
+        }
+    }
+}
+
 /// A header the model writes inside its reasoning is read as one though the answer was cut
 /// in it: its beginning is then the prompt's.
 #[test]
@@ -342,8 +366,51 @@ fn soup() -> impl Strategy<Value = Vec<u32>> {
     let raw = prop::sample::select(vec![0xff_u8, 0xe6, 0x9d, 0xb1, b'<', b'|']);
     prop_oneof![
         6 => part.prop_map(|text| written(text, None)),
-        1 => raw.prop_map(|byte| vec![tokenizer().ordinary_token(&[byte]).unwrap()]),
+        1 => raw.prop_map(|byte| bytewise(&[byte])),
+        3 => readdressed(),
     ]
+}
+
+/// A message, in each state a message can be in, whose text or header names a recipient
+/// before another `<|message|>`: from the text's start or after more of it, and with bytes
+/// of broken characters in the name and right before and after it.
+fn readdressed() -> impl Strategy<Value = Vec<u32>> {
+    let opening = prop::sample::select(
+        &[
+            "",
+            "<|start|>assistant",
+            "<|start|>assistant to=edit<|message|>",
+            "<|start|>assistant to=sea.tide<|message|>",
+            "<|start|>assistant to=self<|message|>",
+            "<|start|>assistant to=user<|message|>",
+            "<|start|>assistant to=no.tool<|message|>",
+        ][..],
+    );
+    let before = prop::sample::select(&["", "", " ", "é", "text ", TIDE][..]);
+    let name =
+        prop::sample::select(&["edit", "sea.tide", "self", "user", "commentary", "nobody"][..]);
+    let broken = prop::collection::vec(
+        (
+            any::<prop::sample::Index>(),
+            prop::sample::select(vec![0xff_u8, 0xe6, 0x9d]),
+        ),
+        0..3,
+    );
+    let after = prop::sample::select(&["", "", "", " ", "é"][..]);
+    (opening, before, name, broken, after).prop_map(|(opening, before, name, broken, after)| {
+        let mut named = format!("to={name}").into_bytes();
+        for (at, byte) in broken {
+            named.insert(at.index(named.len() + 1), byte);
+        }
+        [
+            written(opening, None),
+            written(before, None),
+            bytewise(&named),
+            written(after, None),
+            written("<|message|>", None),
+        ]
+        .concat()
+    })
 }
 
 proptest! {
@@ -376,6 +443,11 @@ proptest! {
             let rest = read(&next, sent.last(), Some(&tools), &sampled[cut..], StopCause::EndOfSequence);
             prop_assert_eq!(joined(&answer, &rest), all(&whole.items));
             prop_assert_eq!(rest.severed.map(|at| at + cut), whole.severed);
+
+            // Sent back as its texts alone, it is read as the same.
+            let texts: Vec<Item> = sent.iter().map(|item| with_tokens(item, None)).collect();
+            let rest = read(&prompt(&texts), texts.last(), Some(&tools), &sampled[cut..], StopCause::EndOfSequence);
+            prop_assert_eq!(joined(&answer, &rest), all(&whole.items));
 
             // Cut again.
             let left = &sampled[cut..];

@@ -104,13 +104,21 @@ pub struct Begun(From);
 
 #[derive(Clone, Debug)]
 enum From {
-    /// `<|start|>assistant`, and then the ids of the unfinished item's text, if the
-    /// prompt has one.
-    First(Vec<u32>),
-    /// The end of a message, and then the ids of the unfinished item's text.
-    Later(Vec<u32>),
+    /// `<|start|>assistant`, and then the unfinished item's text, if the prompt has one.
+    First(Own),
+    /// The end of a message, and then the unfinished item's text.
+    Later(Own),
     /// An item's text, of which this is the end.
-    Text(Body, String),
+    Text(Body, Vec<u8>),
+}
+
+/// An unfinished item's text in its prompt.
+#[derive(Clone, Debug, Default)]
+struct Own {
+    ids: Vec<u32>,
+    /// How many bytes of the first id are the prompt's, which wrote them before the text
+    /// and in one token with its beginning.
+    before: usize,
 }
 
 impl Begun {
@@ -118,21 +126,29 @@ impl Begun {
     pub fn after(tokenizer: &Tokenizer, prompt: &MusePrompt, ids: &[u32]) -> Begun {
         let text = prompt.prompt.text();
         Begun(match &prompt.ending {
-            Ending::Turn => From::First(Vec::new()),
-            Ending::Closed => From::Later(Vec::new()),
+            Ending::Turn => From::First(Own::default()),
+            Ending::Closed => From::Later(Own::default()),
             Ending::Text { start, phase } => {
                 let body = phase.map_or(Body::Reasoning, Body::Said);
-                From::Text(body, tail(&text[*start..]).to_string())
+                From::Text(body, tail(&text.as_bytes()[*start..]).to_vec())
             }
             Ending::Unfinished { start, first } => {
                 let mut bytes = text.len() - start;
+                let mut before = 0;
                 let own = ids.iter().rev().take_while(|id| {
                     let length = tokenizer.token_bytes(**id).map_or(0, <[u8]>::len);
                     let held = bytes > 0;
+                    if held {
+                        before = length.saturating_sub(bytes);
+                    }
                     bytes = bytes.saturating_sub(length);
                     held
                 });
-                let own = ids[ids.len() - own.count()..].to_vec();
+                let own = own.count();
+                let own = Own {
+                    ids: ids[ids.len() - own..].to_vec(),
+                    before,
+                };
                 if *first {
                     From::First(own)
                 } else {
@@ -144,12 +160,8 @@ impl Begun {
 }
 
 /// The end of `text` that can hold a recipient's name ([`grammar::recipient`]).
-fn tail(text: &str) -> &str {
-    let mut at = text.len().saturating_sub(TAIL_BYTES);
-    while !text.is_char_boundary(at) {
-        at += 1;
-    }
-    &text[at..]
+fn tail(text: &[u8]) -> &[u8] {
+    &text[text.len().saturating_sub(TAIL_BYTES)..]
 }
 
 /// Longer than any tool's name that a request may declare.
@@ -173,8 +185,9 @@ pub struct OutputParser {
     header: Vec<u32>,
     /// Decodes the current text.
     detok: Detokenizer,
-    /// The end of the text given out.
-    tail: String,
+    /// The end of the current text as it was sampled, of any message's: what a header in
+    /// the middle of it is read from, since the text given out may be other bytes.
+    tail: Vec<u8>,
     /// The current text's item has begun.
     begun: bool,
     ended: bool,
@@ -228,7 +241,7 @@ impl OutputParser {
             body_at: 0,
             header: Vec::new(),
             detok: Detokenizer::new(false),
-            tail: String::new(),
+            tail: Vec::new(),
             begun: false,
             ended: false,
             severed: false,
@@ -241,7 +254,17 @@ impl OutputParser {
             early: Vec::new(),
         };
         match begun.0 {
-            From::First(ids) | From::Later(ids) => {
+            From::First(own) | From::Later(own) => {
+                let mut ids = own.ids.into_iter();
+                if own.before > 0
+                    && let Some(id) = ids.next()
+                    && let Some(bytes) = tokenizer.token_bytes(id)
+                {
+                    // Not read as a whole id: a header that begins so is not in a
+                    // prompt's ids, which is what it is held to.
+                    parser.raw.extend_from_slice(&bytes[own.before..]);
+                    parser.header.push(id);
+                }
                 for id in ids {
                     let parts = parser.push_token(tokenizer, id)?;
                     parser.early.extend(parts);
@@ -312,6 +335,12 @@ impl OutputParser {
     }
 
     fn text(&mut self, bytes: &[u8], out: &mut Vec<Part>) {
+        if matches!(self.state, State::Body(_)) {
+            self.tail.extend_from_slice(bytes);
+            if self.tail.len() > 2 * TAIL_BYTES {
+                self.tail = tail(&self.tail).to_vec();
+            }
+        }
         match self.state {
             State::Header | State::Body(Body::Tool(_)) => self.raw.extend_from_slice(bytes),
             State::Body(_) => {
@@ -338,10 +367,6 @@ impl OutputParser {
             });
             self.raw.clear();
         }
-        self.tail.push_str(&text);
-        if self.tail.len() > 2 * TAIL_BYTES {
-            self.tail = tail(&self.tail).to_string();
-        }
         out.push(Part::Text(text));
     }
 
@@ -349,24 +374,26 @@ impl OutputParser {
     fn message(&mut self, tokenizer: &Tokenizer, bytes: &[u8], out: &mut Vec<Part>) {
         let recipient = match self.state {
             State::Header => {
-                let header = String::from_utf8_lossy(&self.raw[self.message_at..]).into_owned();
-                let found = grammar::recipient(&header).map(|(_, name)| name.to_string());
-                let whole = found
+                let header = &self.raw[self.message_at..];
+                let found = grammar::recipient(header).map(|(_, name)| name.to_string());
+                let own = found
                     .as_ref()
-                    .is_some_and(|name| header == format!("{}{name}", grammar::lead(self.first)));
-                self.severed |= !whole || !self.header_comes_back(tokenizer, &header);
+                    .map(|name| format!("{}{name}", grammar::lead(self.first)));
+                let comes_back = own.is_some_and(|own| {
+                    own.as_bytes() == header && self.header_comes_back(tokenizer, &own)
+                });
+                self.severed |= !comes_back;
                 found
             }
             State::Body(_) => {
                 self.severed = true;
-                let held = &self.raw[self.raw.len().saturating_sub(TAIL_BYTES)..];
-                let held = String::from_utf8_lossy(held);
-                let text = if self.begun { &self.tail } else { &*held };
-                let Some((at, name)) = grammar::recipient(text) else {
+                let Some((at, name)) = grammar::recipient(&self.tail) else {
                     return self.text(bytes, out);
                 };
-                let (spelled, name) = (text.len() - at, name.to_string());
+                let (spelled, name) = (self.tail.len() - at, name.to_string());
                 if !self.begun {
+                    // `raw` ends in the whole text, and the tail is the end of that: this
+                    // leaves everything before the text.
                     self.raw.truncate(self.raw.len() - spelled);
                 }
                 self.end(false, out);
@@ -450,10 +477,9 @@ impl OutputParser {
     fn close_call(&mut self, name: &str, turn: bool, out: &mut Vec<Part>) {
         let raw = std::mem::take(&mut self.raw);
         let body = String::from_utf8_lossy(&raw[self.body_at..]);
-        let tools = self.tools.as_ref().expect("a tool's message has tools");
         let found =
             grammar::calls(&body).filter(|found| found.calls.iter().all(|call| call.name == name));
-        let Some(found) = found else {
+        let (Some(found), Some(tools)) = (found, &self.tools) else {
             self.severed = true;
             stray(&body, turn, out);
             return;

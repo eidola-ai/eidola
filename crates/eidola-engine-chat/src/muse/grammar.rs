@@ -49,9 +49,18 @@ fn ends_a_name(c: char) -> bool {
     c == '<' || c.is_whitespace() || c.is_control()
 }
 
-/// The recipient that `text` ends by naming, and where its `to=` is: what stands before a
-/// `<|message|>`, in a header or wherever else the model wrote one.
-pub(super) fn recipient(text: &str) -> Option<(usize, &str)> {
+/// The recipient that `written` ends by naming, and where in it its `to=` is: what stands
+/// before a `<|message|>`, in a header or wherever else the model wrote one. It is read
+/// from bytes, which need be no text: a name with a broken character is nobody's, and what
+/// is broken before the name's own word changes nothing.
+pub(super) fn recipient(written: &[u8]) -> Option<(usize, &str)> {
+    // The text that `written` ends in, and where it is.
+    let last = written.utf8_chunks().last()?;
+    if !last.invalid().is_empty() {
+        return None;
+    }
+    let text = last.valid();
+    let from = written.len() - text.len();
     let text = text.trim_end_matches([' ', '\t']);
     let word = text
         .char_indices()
@@ -60,7 +69,8 @@ pub(super) fn recipient(text: &str) -> Option<(usize, &str)> {
         .last()
         .map_or(text.len(), |(at, _)| at);
     let name = text[word..].strip_prefix("to=")?;
-    (!name.is_empty()).then_some((word, name))
+    let broken = word == 0 && from > 0;
+    (!name.is_empty() && !broken).then_some((from + word, name))
 }
 
 /// A call as it is written: its name, and each argument's name and text.
@@ -200,10 +210,26 @@ mod tests {
 
     #[test]
     fn a_recipient_is_the_last_word() {
-        assert_eq!(recipient(" to=self"), Some((1, "self")));
-        assert_eq!(recipient("so\nto=a.b \t"), Some((3, "a.b")));
+        assert_eq!(recipient(b" to=self"), Some((1, "self")));
+        assert_eq!(recipient(b"to=self"), Some((0, "self")));
+        assert_eq!(recipient(b"so\nto=a.b \t"), Some((3, "a.b")));
+        assert_eq!(recipient("é to=é".as_bytes()), Some((3, "é")));
         for text in ["", "to=", "auto=self", "to=a b", "to=a\n", "self"] {
-            assert_eq!(recipient(text), None, "{text:?}");
+            assert_eq!(recipient(text.as_bytes()), None, "{text:?}");
+        }
+        // Broken before the word it is read from, and in it.
+        assert_eq!(recipient(b"\xff to=f"), Some((2, "f")));
+        assert_eq!(recipient(b"\xe6\x9d to=f"), Some((3, "f")));
+        for broken in [
+            &b" to=\xff"[..],
+            b" to=f\xff",
+            b" to=f\xe6",
+            b" to=\xfff",
+            b"\xffto=f",
+            b"to\xff=f",
+            b" to=f\xff ",
+        ] {
+            assert_eq!(recipient(broken), None, "{broken:?}");
         }
     }
 
