@@ -699,6 +699,17 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             sizing.max_model_len
         )));
     }
+    // The grammar holds a width only to the widest of any architecture.
+    let (kind, drafts) = (config.executor.kind(), sizing.draft_tokens);
+    let widest = model.architecture().max_draft_tokens(kind.into());
+    if drafts > widest {
+        return Err(BootError(format!(
+            "{} ({drafts}) exceeds the {widest} that {} drafts with the {} executor",
+            config.env.name(config::env::DRAFT_TOKENS),
+            model.architecture(),
+            kind.as_str()
+        )));
+    }
     if config.draft_steps.is_some() && !model.architecture().draft_follows_load() {
         return Err(BootError(format!(
             "{} is set, but {} drafts one width whatever the load",
@@ -804,14 +815,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             (engine, None)
         }
         (ExecutorConfig::Cpu { kv_blocks }, Served::Muse { model: reference }) => {
-            let drafter = model
-                .drafter()
-                .map(|pack| {
-                    eidola_engine_model::muse::drafter_of(pack.store().clone(), reference.config())
-                })
-                .transpose()
-                .map_err(|e| BootError(format!("cannot load the drafter: {e}")))?
-                .map(Arc::new);
+            let drafter = model.muse_drafter(reference)?.map(Arc::new);
             let exec_config = muse_cpu_config(
                 reference.config(),
                 drafter.as_ref().map(|d| d.config()),
@@ -859,32 +863,15 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         }
         // Never a fallback: a refusal here ends the boot.
         #[cfg(feature = "cuda")]
-        (
-            ExecutorConfig::Cuda {
-                kernels_dir,
-                kv_device_bytes,
-                graphs,
-                gpu_cc,
-            },
-            served,
-        ) => {
-            let settings = cuda::boot::CudaSettings {
-                kernels_dir,
-                kv_device_bytes,
-                kv_host_bytes: config.kv_host_bytes,
-                graphs: *graphs,
-                gpu_cc: *gpu_cc,
-            };
+        (ExecutorConfig::Cuda { .. }, served) => {
+            let settings = cuda::boot::CudaSettings::of(&config)
+                .ok_or_else(|| BootError("no settings of the cuda executor's".into()))?;
             let start = match served {
                 Served::Mimo { .. } => start_cuda::<cuda::boot::Mimo>,
                 Served::DeepSeek { .. } => start_cuda::<cuda::boot::DeepSeek>,
                 Served::Qwen { .. } => start_cuda::<cuda::boot::Qwen>,
                 Served::Qwen4 { .. } => start_cuda::<cuda::boot::Qwen4>,
-                Served::Muse { .. } => {
-                    return Err(BootError(
-                        "Muse Glimmer 1.5 is served on the cpu executor only".into(),
-                    ));
-                }
+                Served::Muse { .. } => start_cuda::<cuda::boot::Muse>,
             };
             start(
                 &model,

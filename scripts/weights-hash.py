@@ -10,7 +10,9 @@ Python standard library only (3.11 or later, for tomllib).
         chat_template.jinja, generation_config.json,
         model.safetensors.index.json, tiktoken.model, and
         tokenizer_config.json beside a tiktoken.model. This is what an
-        Eidola engine computes when it starts.
+        Eidola engine computes when it starts. A directory without a
+        tokenizer is refused, unless its config.json says it is a drafter,
+        which has none.
 
     weights-hash.py verify CATALOG.toml DIR
         Check DIR against a catalog file (models/<family>/<label>.toml, or the
@@ -44,6 +46,9 @@ REQUIRED = ["config.json"]
 # A tokenizer: one of these at least.
 TOKENIZERS = ["tokenizer.json", "tiktoken.model"]
 OPTIONAL = ["model.safetensors.index.json", "chat_template.jinja", "generation_config.json"]
+# What config.json's `architectures` says of a drafter: a model that only
+# guesses another's next tokens, and reads and writes that model's ids.
+DRAFTERS = [["DFlash2DraftModel"]]
 TIKTOKEN = "tiktoken.model"
 # Covered only beside a tiktoken.model.
 TIKTOKEN_CONFIG = "tokenizer_config.json"
@@ -83,6 +88,16 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+def is_drafter(directory):
+    """Whether config.json says the directory holds a drafter."""
+    try:
+        with open(os.path.join(directory, "config.json"), "rb") as f:
+            config = json.load(f)
+    except ValueError:
+        return False
+    return isinstance(config, dict) and config.get("architectures") in DRAFTERS
+
+
 def directory_hash(directory):
     """The weights hash of a directory, as the engine computes it."""
     present = os.listdir(directory)
@@ -93,8 +108,8 @@ def directory_hash(directory):
     for name in REQUIRED:
         if name not in names:
             raise SystemExit(f"{directory}: {name} is missing")
-    if not any(n in names for n in TOKENIZERS):
-        raise SystemExit(f"{directory}: no tokenizer ({' or '.join(TOKENIZERS)})")
+    if not any(n in names for n in TOKENIZERS) and not is_drafter(directory):
+        raise SystemExit(f"{directory}: no tokenizer ({' or '.join(TOKENIZERS)}), and {REQUIRED[0]} is no drafter's")
     if not any(n.endswith(SHARD_SUFFIX) for n in names):
         raise SystemExit(f"{directory}: no *{SHARD_SUFFIX} shard")
     return aggregate([(n, file_sha256(os.path.join(directory, n))) for n in names])

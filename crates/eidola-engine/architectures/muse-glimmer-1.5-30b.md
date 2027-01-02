@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on the CPU executor, drafting; it refuses to start one on a GPU. No catalog row or deployment names it.
+**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on either executor, drafting. On one B200 the released model ran behind it at every draft width it is served at, with the same answers at each, and every answer that was cut and resumed (565) ended as the uncut one. No catalog row or deployment names it.
 
 ## The model
 
@@ -67,7 +67,7 @@ This leaves unseen: an error in attention smaller than the 0.13 % already there;
 
 ## The CPU executor
 
-`eidola-engine-cpu`'s `muse` module runs the reference forward's own code over paged f32 KV: one global group and one `Sliding { 2048 }` group, each with its own block count, and no per-slot state. It takes the model and its own configuration, so it needs no `Architecture` variant; the node cannot select it until there is one.
+`eidola-engine-cpu`'s `muse` module runs the reference forward's own code over paged f32 KV: one global group and one `Sliding { 2048 }` group, each with its own block count, and no per-slot state.
 
 Verified on both synthetic fixtures, every position of every step against the dense forward: assorted chunkings and step budgets, interleaved requests, a request alone and beside others, hits at all three retained points, preemption, sequences of many windows in a small sliding pool, global layers without a rotary position, greedy ties at the soft cap, and the released code's logits for the golden sequence through the engine. The fixtures' window is 16 positions; the released 2,048 runs over the BF16 fixture's weights with the window set by the test, since no tensor's shape depends on it. On the released NVFP4 checkpoint (`tests/muse_real.rs`) the first four layers, one of them global, match over two short interleaved requests and a prefix hit; the whole model has not run through the engine.
 
@@ -114,6 +114,6 @@ Its host tests run the same planner and, for our own kernels, the same bodies wi
 
 ## Outstanding work
 
-- Wider draft caps, for this architecture alone: a deployment drafts at most 8 tokens on the CPU and 3 on CUDA (`Architecture::max_draft_tokens`), and this drafter was trained to draft 15 in one pass. With them, draft steps in its deployment (`DRAFT_STEPS`, `Architecture::draft_follows_load`).
+- Draft steps in its deployment (`DRAFT_STEPS`, `Architecture::draft_follows_load`): a node drafts at most 8 tokens on the CPU and 7 on CUDA (`Architecture::max_draft_tokens`).
 - A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
-- Serving on a GPU: the node's Muse arm for the CUDA executor, a catalog row and a deployment.
+- Serving on a GPU: a catalog row and a deployment.

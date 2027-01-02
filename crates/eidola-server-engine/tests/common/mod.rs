@@ -78,6 +78,14 @@ pub static MUSE: DevModel = DevModel::new(
 )
 .drafted_by(fixture::MUSE_DRAFTER_DIR);
 
+/// Muse's dev model as the CUDA kernels take it: NVFP4 weights, heads 128 wide.
+pub static MUSE_D128: DevModel = DevModel::new(
+    MUSE_MODEL_ID,
+    "engine-dev-model-muse-d128",
+    fixture::ensure_muse_d128_dev_model,
+)
+.drafted_by(fixture::MUSE_DRAFTER_DIR);
+
 /// The chat parts of a model that a test knows its model has.
 pub trait ChatParts {
     /// A text format's tokenizer.

@@ -133,3 +133,27 @@ want = module.aggregate([(n, module.hashlib.sha256(data[n]).hexdigest()) for n i
 assert module.directory_hash(str(root)) == want
 print("a tiktoken vocabulary and its special tokens: ok")
 PY
+
+# A drafter has no tokenizer. The node's tests
+# (`a_drafters_hash_is_the_scripts`) hold the same directory to the same hash.
+drafter=crates/eidola-engine-model/tests/fixtures/muse_tiny_d128/drafter
+expected=0750e4271c049122f98f8f89876acd16c47445b4ea31ef17e3cf84d83dfb49e2
+actual=$(python3 -I "$script" hash "$drafter")
+[ "$actual" = "$expected" ] || { echo "the drafter's hash is $actual, not $expected" >&2; exit 1; }
+piped=$(cd "$drafter" && "${sum[@]}" config.json model.safetensors | "${sum[@]}" | cut -d' ' -f1)
+[ "$piped" = "$expected" ] || { echo "sha256sum procedure gives $piped for the drafter" >&2; exit 1; }
+refused_hash() {
+  if python3 -I "$script" hash "$tmp/w" >"$tmp/out" 2>&1; then
+    echo "hash accepted $1" >&2; exit 1
+  fi
+  grep -q "$2" "$tmp/out" || { echo "hash refused $1, but not with \"$2\":" >&2; cat "$tmp/out" >&2; exit 1; }
+}
+fresh; rm "$tmp/w/tokenizer.json"
+refused_hash "a model without its tokenizer" "no tokenizer"
+for config in '{"architectures": ["MuseGlimmerForConditionalGeneration"]}' '{"architectures": "DFlash2DraftModel"}' '[]' 'not JSON'; do
+  printf '%s' "$config" > "$tmp/w/config.json"
+  refused_hash "a directory without a tokenizer whose config.json is $config" "no tokenizer"
+done
+rm -rf "$tmp/w"; cp -R "$drafter" "$tmp/w"; rm "$tmp/w/model.safetensors"
+refused_hash "a drafter without its weights" "no \*.safetensors shard"
+echo "a drafter, and no other model without a tokenizer: ok"

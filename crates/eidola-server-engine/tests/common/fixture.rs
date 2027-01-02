@@ -106,6 +106,13 @@ const MUSE_IMAGE: u32 = 200_092;
 pub const MUSE_DRAFTER_DIR: &str = "drafter";
 
 const QWEN_WIDENED: [&str; 2] = ["model.language_model.embed_tokens.weight", "lm_head.weight"];
+/// With their scales, which only NVFP4 matrices have.
+const MUSE_WIDENED: [&str; 4] = [
+    QWEN_WIDENED[0],
+    QWEN_WIDENED[1],
+    "model.language_model.embed_tokens.weight_scale",
+    "lm_head.weight_scale",
+];
 
 /// Every input file of the Qwen3.8 derivation.
 fn qwen_input_files() -> Vec<PathBuf> {
@@ -134,8 +141,7 @@ fn qwen4_input_files() -> Vec<PathBuf> {
 }
 
 /// Every input file of the Muse derivation.
-fn muse_input_files() -> Vec<PathBuf> {
-    let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/muse_tiny_bf16");
+fn muse_input_files(tiny: &Path) -> Vec<PathBuf> {
     let chat = crates_dir().join("eidola-engine-chat/tests/fixtures/muse");
     vec![
         tiny.join("config.json"),
@@ -248,11 +254,24 @@ pub fn ensure_qwen4_dev_model(out: &Path) -> std::io::Result<()> {
 
 /// [`ensure_dev_model`] for the Muse Glimmer 1.5 dev model.
 pub fn ensure_muse_dev_model(out: &Path) -> std::io::Result<()> {
+    ensure_muse_dev_model_of("muse_tiny_bf16", out)
+}
+
+/// The same from the model crate's NVFP4 fixture with heads 128 wide, which the CUDA
+/// kernels run.
+pub fn ensure_muse_d128_dev_model(out: &Path) -> std::io::Result<()> {
+    ensure_muse_dev_model_of("muse_tiny_d128", out)
+}
+
+fn ensure_muse_dev_model_of(fixture: &str, out: &Path) -> std::io::Result<()> {
+    let tiny = crates_dir()
+        .join("eidola-engine-model/tests/fixtures")
+        .join(fixture);
     let fingerprint = fingerprint_of(
         "eidola-server-engine muse dev model v1",
-        &muse_input_files(),
+        &muse_input_files(&tiny),
     )?;
-    ensure_built(out, &fingerprint, write_muse_dev_model)
+    ensure_built(out, &fingerprint, |out| write_muse_dev_model(&tiny, out))
 }
 
 /// [`ensure_dev_model`] for the Qwen3.5 dev model.
@@ -267,7 +286,7 @@ pub fn ensure_qwen35_dev_model(out: &Path) -> std::io::Result<()> {
 fn ensure_built(
     out: &Path,
     fingerprint: &str,
-    write: fn(&Path) -> std::io::Result<()>,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let current = |dir: &Path| {
         std::fs::read_to_string(dir.join(FINGERPRINT_FILE)).is_ok_and(|f| f == fingerprint)
@@ -454,9 +473,8 @@ pub fn write_qwen4_dev_model(out: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes the Muse Glimmer 1.5 dev model into `out` (module docs).
-pub fn write_muse_dev_model(out: &Path) -> std::io::Result<()> {
-    let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/muse_tiny_bf16");
+/// Writes the Muse Glimmer 1.5 dev model of the fixture at `tiny` into `out` (module docs).
+fn write_muse_dev_model(tiny: &Path, out: &Path) -> std::io::Result<()> {
     let chat = crates_dir().join("eidola-engine-chat/tests/fixtures/muse");
     let (tiny_drafter, drafter) = (tiny.join("drafter"), out.join(MUSE_DRAFTER_DIR));
     std::fs::create_dir_all(&drafter)?;
@@ -472,7 +490,7 @@ pub fn write_muse_dev_model(out: &Path) -> std::io::Result<()> {
     std::fs::write(out.join("config.json"), canonical_json(&config, true))?;
     let file = widened_safetensors(
         &tiny.join("model.safetensors"),
-        &QWEN_WIDENED,
+        &MUSE_WIDENED,
         MUSE_VOCAB,
         &[],
     )?;
@@ -547,10 +565,10 @@ pub fn write_qwen35_dev_model(out: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The safetensors file at `path` with the BF16 matrices named in `widened` grown to
+/// The safetensors file at `path` with the matrices named in `widened` grown to
 /// `rows` rows (the original rows first, then deterministic random rows at the scale of
-/// the original), the rows `zeroed` names of a matrix set to zero, every other tensor
-/// copied.
+/// the original), and those of packed numbers (NVFP4's values and scales) by their own rows
+/// again, the rows `zeroed` names of a BF16 matrix set to zero, every other tensor copied.
 fn widened_safetensors(
     path: &Path,
     widened: &[&str],
@@ -583,8 +601,11 @@ fn widened_safetensors(
             .iter()
             .map(|d| d.as_u64().unwrap())
             .collect();
-        if widened.contains(&name.as_str()) {
-            assert_eq!(entry["dtype"], "BF16");
+        if widened.contains(&name.as_str()) && entry["dtype"] != "BF16" {
+            let row = tensor.len() / shape[0] as usize;
+            tensor = tensor.iter().copied().cycle().take(rows_to * row).collect();
+            shape[0] = rows_to as u64;
+        } else if widened.contains(&name.as_str()) {
             let (rows, cols) = (shape[0] as usize, shape[1] as usize);
             let scale = tensor
                 .as_chunks::<2>()

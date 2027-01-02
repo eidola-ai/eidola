@@ -87,7 +87,7 @@ use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZ
 use eidola_engine_chat::{ChatFormat, Tokenizer};
 use eidola_engine_model::deepseek::{DsConfig, DsLoadOptions, DsModel, DsWeights};
 use eidola_engine_model::mimo::{LoadOptions, MimoConfig, MimoModel, ModelWeights};
-use eidola_engine_model::muse::{DrafterConfig, MuseConfig, MuseModel};
+use eidola_engine_model::muse::{DrafterConfig, MuseConfig, MuseDrafter, MuseModel};
 use eidola_engine_model::qwen::config::LayerKind;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel, QwenWeights, WeightFormat};
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights};
@@ -670,6 +670,14 @@ impl LoadedModel {
     /// ([`DrafterPack::open`]).
     pub fn with_drafter(self, drafter: Option<DrafterPack>) -> Self {
         LoadedModel { drafter, ..self }
+    }
+
+    /// The drafter of `muse`, this node's model, over its verified weights, if it drafts.
+    pub fn muse_drafter(&self, muse: &MuseModel) -> Result<Option<MuseDrafter>, crate::BootError> {
+        (self.drafter.as_ref())
+            .map(|pack| eidola_engine_model::muse::drafter_of(pack.store().clone(), muse.config()))
+            .transpose()
+            .map_err(|e| crate::BootError(format!("cannot load the drafter: {e}")))
     }
 
     /// The drafter's weights, where it is a model of its own.

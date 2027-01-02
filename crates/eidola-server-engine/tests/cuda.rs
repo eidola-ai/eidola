@@ -231,15 +231,15 @@ fn an_unsupported_model_is_refused_by_the_executor_before_the_device() {
     assert!(err.contains("hidden_size"), "{err}");
 }
 
-/// A draft width past the model's MTP layers, and a block size past its cap, are refused
-/// by the configuration grammar; a KV budget that cannot hold one sequence is the node's
-/// refusal, before the device. Drafting within the model's MTP layers passes every
+/// A draft width past the widest of any model, and a block size past its cap, are refused
+/// by the configuration grammar; a width past this model's own, and a KV budget that cannot
+/// hold one sequence, are the node's refusals, before the device. Drafting within the model's MTP layers passes every
 /// host-side check and reaches the device.
 #[test]
 fn wide_drafts_and_a_small_kv_budget_are_refused_before_the_device() {
     let (dir, hash) = flash_shaped_dir();
     let mut map = cuda_env(dir, hash);
-    map.insert(env::DRAFT_TOKENS, "4".into());
+    map.insert(env::DRAFT_TOKENS, "8".into());
     let err = config_from(&map).unwrap_err();
     assert!(
         err.contains(env::DRAFT_TOKENS) && err.contains("cuda"),
@@ -476,14 +476,6 @@ fn deepseek_budgets_are_refused_before_the_devices() {
     let err = boot_err(&map);
     assert!(err.contains("must divide the block size"), "{err}");
     assert!(!err.contains(NO_DEVICE), "{err}");
-
-    let mut map = ds_cuda_env();
-    map.insert(env::DRAFT_TOKENS, "4".into());
-    let err = config_from(&map).unwrap_err();
-    assert!(
-        err.contains(env::DRAFT_TOKENS) && err.contains("cuda"),
-        "{err}"
-    );
 }
 
 /// With `GPU_CC=required`, every other model is refused by the same check, over its own
@@ -504,6 +496,141 @@ fn every_model_checks_gpu_cc_before_its_devices() {
             assert!(err.contains(&cc_refusal(devices)), "{err}");
             assert!(!err.contains(NO_DEVICE), "{err}");
         }
+    }
+}
+
+/// Every model is held to its own draft width, which the grammar, knowing no model, allows
+/// past: refused before the device, whatever drafts the model's weights hold.
+#[test]
+fn every_model_is_held_to_its_own_draft_width() {
+    let (dir, hash) = flash_shaped_dir();
+    for (mut map, widest) in [
+        (cuda_env(dir, hash), 3),
+        (ds_cuda_env(), 3),
+        (qwen_cuda_env(), 3),
+        (qwen4_cuda_env(), 3),
+    ] {
+        map.insert(env::DRAFT_TOKENS, (widest + 1).to_string());
+        config_from(&map).unwrap();
+        let err = boot_err(&map);
+        let why = format!("({}) exceeds the {widest} that", widest + 1);
+        assert!(err.contains(&why) && err.contains("cuda"), "{err}");
+    }
+}
+
+/// The CUDA executor's settings over the Muse dev model of the kernels' head width, and its
+/// drafter's.
+fn muse_cuda_env(drafts: u32) -> HashMap<&'static str, String> {
+    let mut map = cuda_env(MUSE_D128.dir(), MUSE_D128.hash());
+    map.insert(env::MODEL_ID, MUSE_D128.id.into());
+    map.insert(env::KV_DEVICE_BYTES, (64u64 << 20).to_string());
+    map.insert(env::DRAFT_TOKENS, drafts.to_string());
+    if drafts > 0 {
+        let drafter = MUSE_D128.drafter().unwrap();
+        map.insert(env::DRAFTER_DIR, drafter.dir);
+        map.insert(env::DRAFTER_SHA256, drafter.sha256);
+    }
+    map
+}
+
+/// A Muse configuration the node accepts on the host goes on to the device and, without
+/// one, fails closed there: drafting or not, at the widest its models draft, with widths
+/// that follow the load, with graphs on or off. Never a CPU fallback.
+#[test]
+fn muse_reaches_the_device_and_fails_closed_without_it() {
+    for (k, steps, graphs) in [
+        (0, "", "off"),
+        (3, "", "on"),
+        (7, "", "off"),
+        (7, "7:1-2,3:3-4,0", "on"),
+    ] {
+        let mut map = muse_cuda_env(k);
+        map.insert(env::CUDA_GRAPHS, graphs.into());
+        if !steps.is_empty() {
+            map.insert(env::DRAFT_STEPS, steps.into());
+        }
+        let err = boot_err(&map);
+        if !Gpu::available() {
+            assert!(err.contains(NO_DEVICE), "{k}: {err}");
+        }
+    }
+    let mut map = muse_cuda_env(3);
+    map.insert(env::GPU_CC, "required".into());
+    if !driver_reports_cc(1) {
+        let err = boot_err(&map);
+        assert!(err.contains(&cc_refusal(1)), "{err}");
+    }
+}
+
+/// Before the device: drafts without the drafter's weights, a drafter that is not the one
+/// named, two budgets, a budget that holds no sequence beside the windows, a host tier that
+/// holds no conversation, and weights the kernels do not run.
+#[test]
+fn muse_refusals_come_before_the_device() {
+    let refused = |drafts: u32, overrides: &[(&'static str, &str)], needles: &[&str]| {
+        let mut map = muse_cuda_env(drafts);
+        for &(k, v) in overrides {
+            match v {
+                "" => map.remove(k),
+                v => map.insert(k, v.to_string()),
+            };
+        }
+        let err = boot_err(&map);
+        for needle in needles {
+            assert!(err.contains(needle), "{overrides:?}: {err}");
+        }
+        assert!(!err.contains(NO_DEVICE), "{overrides:?}: {err}");
+    };
+    refused(
+        3,
+        &[(env::DRAFTER_DIR, ""), (env::DRAFTER_SHA256, "")],
+        &[env::DRAFTER_DIR, "drafts with a model of its own"],
+    );
+    let wrong = "ab".repeat(32);
+    refused(
+        3,
+        &[(env::DRAFTER_SHA256, &wrong)],
+        &["the drafter", "weights hash"],
+    );
+    let two = format!("{0},{0}", 64u64 << 20);
+    refused(0, &[(env::KV_DEVICE_BYTES, &two)], &["device budgets"]);
+    refused(
+        3,
+        &[(env::KV_DEVICE_BYTES, "4096")],
+        &[env::KV_DEVICE_BYTES],
+    );
+    refused(3, &[(env::KV_HOST_BYTES, "4096")], &[env::KV_HOST_BYTES]);
+    let (bf16, hash) = (MUSE.dir().display().to_string(), MUSE.hash());
+    refused(
+        0,
+        &[(env::WEIGHTS_DIR, &bf16), (env::WEIGHTS_SHA256, hash)],
+        &["NVFP4", "cpu executor"],
+    );
+}
+
+/// The executor is configured with everything the node was told: the widths that follow the
+/// load, graphs, and both tiers' blocks.
+#[test]
+fn the_nodes_muse_settings_reach_the_executor() {
+    use eidola_server_engine::cuda::boot::{CudaBoot, CudaSettings, Muse};
+    let model = MUSE_D128.loaded();
+    for (drafts, steps) in [(0, None), (3, None), (7, Some("7:1-2,3:3-4,0"))] {
+        let mut map = muse_cuda_env(drafts);
+        map.insert(env::KV_HOST_BYTES, (32u64 << 20).to_string());
+        map.insert(env::CUDA_GRAPHS, "on".into());
+        if let Some(steps) = steps {
+            map.insert(env::DRAFT_STEPS, steps.into());
+        }
+        let node = config_from(&map).unwrap();
+        let settings = CudaSettings::of(&node).unwrap();
+        let muse = Muse::configure(&model, &node.sizing, &node.cache, &settings).unwrap();
+        let c = muse.config();
+        assert_eq!(c.draft_tokens, drafts);
+        assert_eq!(c.draft_steps.is_some(), steps.is_some());
+        assert_eq!(c.graphs, CudaGraphs::On);
+        assert_eq!(c.sampleable_vocab_size, model.sampleable_vocab_size());
+        assert!(c.num_blocks > 1 && c.window_blocks > 1, "{drafts}");
+        assert!(c.host_blocks > 1 && c.window_host_blocks > 1, "{drafts}");
     }
 }
 
@@ -1415,6 +1542,7 @@ async fn real_flash_serves_what_the_executor_computes() {
             kv_host_bytes,
             graphs,
             gpu_cc,
+            draft_steps: None,
         };
         let exec = eidola_server_engine::cuda::boot::prepare::<
             eidola_server_engine::cuda::boot::Mimo,
@@ -1653,6 +1781,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
             kv_host_bytes,
             graphs,
             gpu_cc,
+            draft_steps: None,
         };
         let exec = eidola_server_engine::cuda::boot::prepare::<
             eidola_server_engine::cuda::boot::Qwen4,

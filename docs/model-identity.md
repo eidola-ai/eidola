@@ -29,11 +29,13 @@ Across the entire serving path, identity is enforced structurally:
 
 **What it does not pin:** identical token-by-token output across different software or hardware. The weights hash pins *the model files*; the inference engine's code and compiled kernels are pinned separately by each [engine deployment's measurement](architecture.md#pinning-and-attestation). Loading the same verified weights in another engine will produce outputs that agree in substance, though differences in floating-point execution and sampling mean they won't match to the exact token.
 
+Some models are served with a second, much smaller model, a *drafter*, that guesses the next few tokens so answers arrive sooner. The model itself checks every guess and keeps only those it would have produced, so a drafter changes how fast an answer comes and not what it says. Its files have a hash of their own, computed the same way, which is pinned by the engine deployment's measurement and not by the model's weights hash.
+
 ## How the hash is computed
 
 The weights hash is deliberately simple to compute without Eidola's code:
 
-1. Collect the covered files at the top level of the model's weights directory: every `.safetensors` shard, plus `config.json`, its tokenizer (`tokenizer.json`, or a tiktoken vocabulary `tiktoken.model`), and — when present — `chat_template.jinja`, `generation_config.json`, and `model.safetensors.index.json`. Beside a `tiktoken.model`, `tokenizer_config.json` (its special tokens) is covered too; elsewhere it is not. Subdirectories are not read by the engine and are excluded.
+1. Collect the covered files at the top level of the model's weights directory: every `.safetensors` shard, plus `config.json`, its tokenizer (`tokenizer.json`, or a tiktoken vocabulary `tiktoken.model`), and — when present — `chat_template.jinja`, `generation_config.json`, and `model.safetensors.index.json`. Beside a `tiktoken.model`, `tokenizer_config.json` (its special tokens) is covered too; elsewhere it is not. A drafter has no tokenizer. Subdirectories are not read by the engine and are excluded.
 2. Compute the lowercase hex SHA-256 of each covered file and build a manifest with one line per file in standard `sha256sum` format: `<sha256>  <filename>\n` (two spaces between hash and name), sorted by filename in ASCII byte order. (Filenames are restricted to ASCII letters, digits, `.`, `_`, and `-`, never starting with `.` or `-`, so standard shell tools reproduce the manifest identically.)
 3. Take the lowercase hex SHA-256 of that manifest's bytes. That digest is the **weights hash**.
 
@@ -52,7 +54,7 @@ python3 scripts/weights-hash.py download models/qwen/qwen3.8-27b.toml ./weights
 # Verify a weights directory you already have against a catalog file or /v1/models entry
 python3 scripts/weights-hash.py verify models/qwen/qwen3.8-27b.toml ./weights
 
-# Compute the weights hash of any local checkpoint directory
+# Compute the weights hash of any local checkpoint directory, a drafter's too
 python3 scripts/weights-hash.py hash ./weights
 ```
 

@@ -74,6 +74,16 @@ impl ExecutorConfig {
     }
 }
 
+impl From<ExecutorKind> for eidola_common::engine_deployment::Executor {
+    fn from(kind: ExecutorKind) -> Self {
+        match kind {
+            ExecutorKind::Cpu => Self::Cpu,
+            #[cfg(feature = "cuda")]
+            ExecutorKind::Cuda => Self::Cuda,
+        }
+    }
+}
+
 impl ExecutorKind {
     /// The configuration spelling, also reported by the info endpoint.
     pub fn as_str(self) -> &'static str {
