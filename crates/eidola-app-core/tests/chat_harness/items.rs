@@ -101,6 +101,10 @@ pub fn as_chat(body: &Value, request: &items::Request) -> Value {
             _ => json!(true),
         };
     }
+    // It is in no message, and the mock prices a request by its chat form.
+    if let Some(last @ Item::Unfinished { .. }) = request.input.last() {
+        chat["unfinished"] = json!(last);
+    }
     chat["messages"] = json!(messages);
     if let Some(tools) = &request.tools {
         chat["tools"] = tools.iter().map(items::Tool::to_chat).collect();
@@ -455,10 +459,13 @@ struct Answer {
 impl Answer {
     fn new(request: &items::Request, relay: Relay) -> Self {
         let resumes = request.input.last().is_some_and(incomplete);
+        let mut items = without_status(&request.input);
+        // The answer takes its place.
+        items.pop_if(|last| matches!(last, Item::Unfinished { .. }));
         Self {
             relay,
-            base: request.input.len() - usize::from(resumes),
-            items: without_status(&request.input),
+            base: items.len() - usize::from(resumes),
+            items,
             resumes,
             created: false,
             started: 0,

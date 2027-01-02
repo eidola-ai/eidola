@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::error::AppError;
 use crate::turn_items::{
-    canonical_call, message_text, reasoning_text, said, set_incomplete, set_tokens,
+    canonical_call, message_text, reasoning_text, said, set_incomplete, set_tokens, take_unfinished,
 };
 use crate::whole_answer::AnswerHold;
 use crate::{LeadingHeaderFilter, strip_leading_header, tools};
@@ -25,9 +25,11 @@ pub(crate) enum Shown {
 pub(crate) struct Ending {
     /// A length stopped it.
     pub(crate) truncated: bool,
-    /// Its items can be sent back to go on from, and there are some.
+    /// Its items can be sent back to go on from, its unfinished one last, and
+    /// there are some.
     pub(crate) resumable: bool,
-    /// Its items, sent back as they are, render to the tokens generated.
+    /// Its items, sent back as they are, its unfinished one last, render to the
+    /// tokens generated.
     pub(crate) replays: bool,
     /// It was stopped in, or before, a segment that is none of its items. Only the
     /// proxy asks.
@@ -49,11 +51,12 @@ impl Ending {
 pub(crate) struct ItemsAnswer {
     /// The whole answer: what the request continued, and what came. As the
     /// engine gave it, so it can be sent back; the last item is `incomplete`
-    /// where the answer is `resumable`.
-    ///
-    /// An unfinished item is not among them: its text is the model's markup, not
-    /// its answer, and [`Ending::unfinished`] is all that is kept of it.
+    /// where the answer is `resumable` and no unfinished item follows it.
     pub(crate) items: Vec<Item>,
+    /// The unfinished item after `items`, to be sent back with them and for
+    /// nothing else: its text is the model's markup, not its answer. `None`
+    /// from a [`Reader::verbatim`], which does not keep it.
+    pub(crate) unfinished: Option<Item>,
     pub(crate) ending: Ending,
 }
 
@@ -109,8 +112,12 @@ impl Live {
 pub(crate) struct Dropped {
     /// The whole answer, what the request continued included, as far as it can
     /// be relied on: nothing from after it said that it can no longer be
-    /// continued, no call after its last text, and no last item without text.
+    /// continued, no call after the last text it gave, and no last item
+    /// without text.
     pub(crate) items: Vec<Item>,
+    /// The unfinished item the request ended with, where nothing that can be
+    /// relied on came in its place: the answer still goes on from it.
+    pub(crate) unfinished: Option<Item>,
     /// The content and the reasoning of `items` that this request gave.
     pub(crate) content: String,
     pub(crate) reasoning: String,
@@ -160,6 +167,12 @@ pub(crate) struct Reader {
     stage: Stage,
     /// The last item that started is an unfinished one, which is not in `items`.
     unfinished: bool,
+    /// That item, where its text is kept at all.
+    raw: Option<Item>,
+    keeps_raw: bool,
+    /// The unfinished item the request ended with, which output item 0 takes
+    /// the place of.
+    replaced: Option<Item>,
     /// Where the answer said that it can no longer be continued.
     not_continuable: Option<Mark>,
     /// What the request continued, its items and the texts of them.
@@ -208,13 +221,15 @@ impl Reader {
     /// request named.
     pub(crate) fn new(begun: &[Item], asked: &str, ceiling: usize) -> Self {
         let mut items = begun.to_vec();
+        let replaced = take_unfinished(&mut items);
         set_incomplete(&mut items, false);
+        let resumes = replaced.is_none() && !items.is_empty();
         // The first line is judged where the answer's first message starts.
         let spoke = items.iter().any(|i| matches!(i, Item::Message { .. }));
         Self {
             asked: asked.to_string(),
-            base: items.len().saturating_sub(1),
-            resumes: !items.is_empty(),
+            base: items.len() - usize::from(resumes),
+            resumes,
             begun: (
                 items.len(),
                 message_text(&items).len(),
@@ -225,6 +240,9 @@ impl Reader {
             next: 0,
             stage: Stage::Opening,
             unfinished: false,
+            raw: None,
+            keeps_raw: true,
+            replaced,
             not_continuable: None,
             header: if spoke {
                 LeadingHeaderFilter::passing()
@@ -244,11 +262,13 @@ impl Reader {
     }
 
     /// [`Self::new`], for an answer passed on exactly as the model wrote it:
-    /// no first line is held back or judged.
+    /// no first line is held back or judged, and it is not gone on with here, so
+    /// an unfinished item's text is not kept.
     #[cfg(feature = "desktop")]
     pub(crate) fn verbatim(begun: &[Item], asked: &str, ceiling: usize) -> Self {
         Self {
             header: LeadingHeaderFilter::passing(),
+            keeps_raw: false,
             ..Self::new(begun, asked, ceiling)
         }
     }
@@ -326,6 +346,9 @@ impl Reader {
                     return Ok(None);
                 }
                 if self.unfinished {
+                    if let Some(Item::Unfinished { content, .. }) = &mut self.raw {
+                        content.push_str(&delta);
+                    }
                     return Ok(None);
                 }
                 Ok(match self.items.last_mut() {
@@ -405,10 +428,22 @@ impl Reader {
                 if replay.as_ref().is_some_and(|r| r.tokens.len() != given) {
                     return Err(unusable("its token lengths are not its items'"));
                 }
-                // The lengths are of the whole answer, whose last item is not kept.
-                let replay = replay.filter(|_| !self.unfinished);
+                // The lengths are of every item, the last one too.
+                let whole = !self.unfinished || self.raw.is_some();
                 // Lengths of nothing say nothing of what a request went on from.
-                let replays = replay.is_some() && given > 0;
+                let mut replay = replay.filter(|_| whole && given > 0);
+                let replays = replay.is_some();
+                if let (Some(raw), Some(replay)) = (&mut self.raw, &mut replay) {
+                    set_tokens(raw, replay.tokens.pop().flatten());
+                }
+                // The lengths of an item before an unfinished one can reach into
+                // its text, which has changed.
+                if self.replaced.take().is_some()
+                    && !replays
+                    && let Some(at) = self.base.checked_sub(1)
+                {
+                    set_tokens(&mut self.items[at], None);
+                }
                 if given > 0 {
                     let output = &mut self.items[self.base..];
                     match replay {
@@ -422,13 +457,16 @@ impl Reader {
                         None => {}
                     }
                 }
-                let last = self.items.last();
+                // An answer goes on from a text or from an unfinished item.
+                let open = match self.items.last() {
+                    _ if self.unfinished => self.raw.is_some(),
+                    last => matches!(last, Some(Item::Message { .. } | Item::Reasoning { .. })),
+                };
                 let resumable = truncated
                     && continuable == Some(true)
                     && self.not_continuable.is_none()
-                    && !self.unfinished
-                    && matches!(last, Some(Item::Message { .. } | Item::Reasoning { .. }));
-                set_incomplete(&mut self.items, resumable);
+                    && open;
+                set_incomplete(&mut self.items, resumable && !self.unfinished);
                 self.ending = Some(Ending {
                     truncated,
                     resumable,
@@ -498,7 +536,9 @@ impl Reader {
         {
             set_tokens(last, None);
         }
+        let unfinished = self.replaced.take().filter(|_| items.len() == begun);
         Dropped {
+            unfinished,
             items: self.items.into_iter().map(canonical_call).collect(),
             content,
             reasoning,
@@ -526,6 +566,10 @@ impl Reader {
         self.items.push(match started {
             StartedItem::Unfinished => {
                 self.unfinished = true;
+                self.raw = self.keeps_raw.then(|| Item::Unfinished {
+                    content: String::new(),
+                    tokens: None,
+                });
                 return Ok(());
             }
             StartedItem::Message { .. } => Item::Message {
@@ -587,6 +631,7 @@ impl Reader {
             .ok_or_else(crate::whole_answer::stream_ended_unfinished)?;
         Ok(ItemsAnswer {
             items: self.items,
+            unfinished: self.raw,
             ending,
         })
     }
@@ -622,6 +667,7 @@ pub(crate) fn strip_header(items: &mut [Item], first: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use eidola_common::items::TokenLengths;
     use serde_json::json;
 
     use super::*;
@@ -859,8 +905,9 @@ mod tests {
         }
     }
 
-    /// The raw text a length left is no part of what is shown or kept, the items
-    /// before it are whole, and the answer is cut and not yet to be gone on with.
+    /// The raw text a length left is no part of what is shown or of the items,
+    /// which are whole. It is kept beside them as it came, to go on from, unless
+    /// the answer is another app's.
     #[test]
     fn an_unfinished_item_is_not_part_of_the_answer() {
         const RAW: &str = "<tool_call>\n<function=f>";
@@ -892,9 +939,32 @@ mod tests {
             assert_eq!(answer.items.len(), before.len());
             assert!(!format!("{:?}", answer.items).contains("tool_call"));
             assert!(!answer.items.iter().any(turn_items::is_incomplete));
+            assert!(answer.items.iter().all(|item| item.tokens().is_some()));
             let ending = answer.ending;
             assert!(ending.truncated && ending.unfinished);
-            assert!(!ending.resumable && !ending.replays);
+            assert!(ending.resumable && ending.replays);
+            assert_eq!(answer.unfinished, Some(raw(RAW, Some("L"))));
+
+            // Not where it says that it cannot be, or does not say.
+            let mut unsaid = cut(true);
+            unsaid.as_object_mut().unwrap().remove("continuable");
+            for end in [cut(false), unsaid] {
+                let events = [&events[..events.len() - 1], &[end]].concat();
+                assert!(!read(&[], &events).unwrap().ending.resumable);
+            }
+
+            #[cfg(feature = "desktop")]
+            {
+                let mut reader = Reader::verbatim(&[], "m", 1_000);
+                for event in &events {
+                    reader.read(event);
+                }
+                let answer = reader.finish().unwrap();
+                assert!(answer.unfinished.is_none());
+                assert!(answer.items.iter().all(|item| item.tokens().is_none()));
+                let ending = answer.ending;
+                assert!(ending.unfinished && !ending.resumable && !ending.replays);
+            }
 
             // It is the last item, of an answer a length ended.
             let end = events.len() - 1;
@@ -902,6 +972,104 @@ mod tests {
             assert!(read(&[], &whole).is_err());
             let more = [&events[..end], &[started(at + 1, message())]].concat();
             assert!(read(&[], &more).unwrap_err().contains("out of order"));
+        }
+    }
+
+    fn raw(content: &str, lengths: Option<&str>) -> Item {
+        Item::Unfinished {
+            content: content.into(),
+            tokens: lengths.map(|l| TokenLengths::parse(l.into()).unwrap()),
+        }
+    }
+
+    /// Whatever the first item of an answer is, it takes the place of the
+    /// unfinished one the request ended with. The items before that are kept,
+    /// and the lengths of the last of them, which can reach into its text, only
+    /// where the whole answer comes with its own.
+    #[test]
+    fn an_answer_takes_the_place_of_an_unfinished_item() {
+        let mut before = turn_items::message(Role::Assistant, "One.");
+        set_tokens(&mut before, TokenLengths::parse("BH".into()));
+        let begun = [before.clone(), raw("<tool_call>", Some("L"))];
+        let call = json!({"type": "function_call", "call_id": "c", "name": "n"});
+        for item in [message(), json!({"type": "reasoning"}), call] {
+            for replays in [true, false] {
+                let mut end = done(json!({}));
+                if replays {
+                    end["replay"] = json!({"tokens": ["C"]});
+                }
+                let events = [
+                    created("m"),
+                    started(0, item.clone()),
+                    delta(0, "{}"),
+                    closed(0),
+                    end,
+                ];
+                let answer = read(&begun, &events).unwrap();
+                assert_eq!(answer.items.len(), 2);
+                assert_eq!(said(&answer.items[0]), "One.");
+                assert_eq!(answer.items[0].tokens().is_some(), replays);
+                assert_eq!(answer.items[1].tokens().is_some(), replays);
+                assert_eq!(answer.unfinished, None);
+                assert_eq!(answer.ending.replays, replays);
+            }
+        }
+        // It can be cut off in turn.
+        let events = [
+            created("m"),
+            started(0, json!({"type": "unfinished"})),
+            delta(0, "<tool_call>\n"),
+            closed(0),
+            cut(true),
+        ];
+        let answer = read(&begun, &events).unwrap();
+        assert_eq!(answer.items.len(), 1);
+        assert_eq!(answer.unfinished, Some(raw("<tool_call>\n", None)));
+        assert!(answer.ending.resumable);
+    }
+
+    /// An answer lost while it takes the place of an unfinished item goes on
+    /// from that item until something that can be relied on has come, and then
+    /// never again.
+    #[test]
+    fn a_lost_answer_gives_its_unfinished_item_up_for_text() {
+        let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "n"});
+        let calls = [
+            Item::FunctionCall {
+                call_id: "a".into(),
+                name: "n".into(),
+                arguments: "{}".into(),
+                namespace: None,
+                tokens: None,
+            },
+            raw("<tool_call>", None),
+        ];
+        // How many items are kept after each event, the calls before the cut
+        // among them.
+        let events = [
+            (created("m"), 1),
+            (started(0, call("b")), 1),
+            (delta(0, "{}"), 1),
+            (closed(0), 1),
+            (started(1, message()), 1),
+            (delta(1, "So then."), 3),
+            (closed(1), 3),
+            (started(2, call("c")), 3),
+        ];
+        for lost in 1..=events.len() {
+            let mut reader = Reader::new(&calls, "m", 100_000);
+            for (event, _) in &events[..lost] {
+                reader.read(event);
+            }
+            let kept = reader.dropped();
+            let expected = events[lost - 1].1;
+            assert_eq!(kept.items.len(), expected, "lost after {lost}");
+            assert_eq!(
+                kept.unfinished.is_some(),
+                expected == 1,
+                "lost after {lost}"
+            );
+            assert!(kept.exact);
         }
     }
 

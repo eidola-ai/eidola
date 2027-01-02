@@ -103,6 +103,11 @@ pub(crate) fn reasoning_text(items: &[Item]) -> String {
         .collect()
 }
 
+/// How much text `items` say.
+pub(crate) fn text_len(items: &[Item]) -> usize {
+    items.iter().filter_map(said).map(str::len).sum()
+}
+
 /// Mark the last item as cut off, to be continued, or clear the mark.
 pub(crate) fn set_incomplete(items: &mut [Item], incomplete: bool) {
     if let Some(Item::Message { status, .. } | Item::Reasoning { status, .. }) = items.last_mut() {
@@ -121,6 +126,34 @@ pub(crate) fn is_incomplete(item: &Item) -> bool {
             ..
         }
     )
+}
+
+/// Take the unfinished item `items` end with out of them, if they do. The
+/// lengths of the item before it can reach into its text, and are left as they
+/// are.
+pub(crate) fn take_unfinished(items: &mut Vec<Item>) -> Option<Item> {
+    items.pop_if(|last| matches!(last, Item::Unfinished { .. }))
+}
+
+/// Leave of an answer what is written down: its text, without an unfinished item
+/// or any call. Whether that is what the model first generated of it, so that it
+/// can be gone on from: whether no text came after a call.
+///
+/// The lengths of the last item left are of more than it says where something
+/// was taken off after it, and go with that.
+pub(crate) fn back_to_text(items: &mut Vec<Item>) -> bool {
+    let whole = items.len();
+    while items.last().is_some_and(|item| said(item).is_none()) {
+        items.pop();
+    }
+    let kept = items.len();
+    if kept < whole
+        && let Some(last) = items.last_mut()
+    {
+        set_tokens(last, None);
+    }
+    items.retain(|item| said(item).is_some());
+    items.len() == kept
 }
 
 /// Set an item's token lengths; an output has none.
@@ -501,6 +534,25 @@ pub(crate) fn before_answer(mut input: Vec<Item>, answer: &[Item]) -> Option<Vec
     Some(input)
 }
 
+/// [`before_answer`], of an `input` that ended with an unfinished item, which
+/// has been taken out. The answer was written without the calls it had before
+/// that item, and no prompt ends with a call.
+pub(crate) fn before_cut_answer(mut input: Vec<Item>, answer: &[Item]) -> Option<Vec<Item>> {
+    while input
+        .pop_if(|i| matches!(i, Item::FunctionCall { .. }))
+        .is_some()
+    {}
+    let begun = match input.last() {
+        Some(Item::Message { role, .. }) => *role == Role::Assistant,
+        last => last.is_some_and(is_reasoning),
+    };
+    if begun {
+        before_answer(input, answer)
+    } else {
+        Some(input)
+    }
+}
+
 /// The body of a request for items.
 pub(crate) fn request_body(
     model: &str,
@@ -716,6 +768,78 @@ mod tests {
         assert_eq!(written(&items, false).len(), 1);
         assert_eq!(written(&items, true).len(), 2);
         assert!(written(&items[1..], true).is_empty());
+    }
+
+    fn raw() -> Item {
+        Item::Unfinished {
+            content: "<tool_call>".into(),
+            tokens: None,
+        }
+    }
+
+    /// What is taken off the end of an answer takes the lengths of what it came
+    /// after with it, and one taken from its middle leaves another text than was
+    /// generated.
+    #[test]
+    fn an_answer_goes_back_to_its_text() {
+        let told = said_as("One.", None);
+        for (answer, left, exact, lengths) in [
+            (vec![told.clone()], 1, true, true),
+            (vec![told.clone(), raw()], 1, true, false),
+            (
+                vec![told.clone(), call("a", "{}", None), call("b", "{}", None)],
+                1,
+                true,
+                false,
+            ),
+            (
+                vec![told.clone(), call("a", "{}", None), raw()],
+                1,
+                true,
+                false,
+            ),
+            (vec![call("a", "{}", None), raw()], 0, true, false),
+            (
+                vec![said_as("And.", None), call("a", "{}", None), told.clone()],
+                2,
+                false,
+                true,
+            ),
+        ] {
+            let mut items = answer;
+            assert_eq!(back_to_text(&mut items), exact, "{items:?}");
+            assert_eq!(items.len(), left);
+            let has = items.last().is_some_and(|i| i.tokens().is_some());
+            assert_eq!(has, lengths, "{items:?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_of_an_answer_cut_inside_a_call_is_what_came_before_it() {
+        let prompt = || {
+            vec![
+                message(Role::User, "u"),
+                call("a", "{}", None),
+                call_output("a", "found"),
+            ]
+        };
+        let answer = [reasoning("One."), said_as("The moon pulls.", None)];
+        for begun in [
+            vec![],
+            vec![call("b", "{}", None)],
+            vec![reasoning("One.")],
+            vec![
+                reasoning("One."),
+                said_as("The moon pulls.", None),
+                call("b", "{}", None),
+            ],
+        ] {
+            let sent = [prompt(), begun].concat();
+            let found = before_cut_answer(sent, &answer).unwrap();
+            assert_eq!(values(&found), values(&prompt()));
+        }
+        let other = [prompt(), vec![reasoning("Another.")]].concat();
+        assert!(before_cut_answer(other, &answer).is_none());
     }
 
     #[test]

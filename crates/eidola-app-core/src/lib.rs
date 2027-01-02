@@ -11885,6 +11885,7 @@ impl Inner {
             truncated,
             // No chat completion says whether it can be gone on with.
             resumable: false,
+            unfinished: None,
             returned: None,
         })))
     }
@@ -11902,11 +11903,12 @@ impl Inner {
         let RoundAnswer {
             request_body,
             record_id,
-            items,
+            mut items,
             tool_calls,
             tokens,
             truncated,
             resumable,
+            unfinished,
             returned,
         } = answer;
         prep.note_answered(&request_body, tokens, returned.as_deref())
@@ -11914,7 +11916,32 @@ impl Inner {
         // The answer holds the one it continued, which leaves the context with
         // it: a tool round that follows is replayed as any is, and the round
         // after that is an ordinary request.
-        prep.context.take_answer();
+        let begun = prep.context.take_answer();
+
+        // **An answer that stopped at its ceiling is continued at once**,
+        // where the engine says it can be continued exactly and the answer is
+        // still under the model's limit. The caller has every delta so far, and
+        // the next request's deltas follow them.
+        //
+        // Before its calls are looked at: **no tool runs while the answer that
+        // called it may still go on**. Its finished calls go back in the
+        // request, and run once, when the answer they end up in is over. That
+        // is also where a length ended it for good: each of them is whole, the
+        // model is told what it gave, and can ask again for what was cut off.
+        if resumable && prep.continues_answer(tokens.output) {
+            let gained = turn_items::text_len(&items) > turn_items::text_len(&begun);
+            items.extend(unfinished);
+            prep.carry_answer(Exchange { record_id }, tokens, items, gained);
+            self.bus.emit(Change::Record);
+            return Ok(RoundOutcome::Continued);
+        }
+        // The text of an unfinished item goes no further. The lengths of the
+        // item before it can reach into it.
+        if unfinished.is_some()
+            && let Some(last) = items.last_mut()
+        {
+            turn_items::set_tokens(last, None);
+        }
 
         if !tool_calls.is_empty() {
             prep.persist_tool_call_action(&items, tokens.input, tokens.output, record_id)
@@ -11970,16 +11997,10 @@ impl Inner {
         // the ending — a parser that dropped an unfinished construct or a lossy
         // final character makes it false, and a server that does not say so is
         // never trusted), and this side's header strip must have taken nothing.
+        //
+        // One cut off inside a call is continued from its text before the call,
+        // which the model then writes again: the call's own text is not kept.
         let exchange = Exchange { record_id };
-        // **An answer that stopped at its ceiling is continued at once**,
-        // where the engine says it can be continued exactly and the answer is
-        // still under the model's limit. The caller has every delta so far, and
-        // the next request's deltas follow them.
-        if resumable && prep.continues_answer(tokens.output) {
-            prep.carry_answer(exchange, tokens, items);
-            self.bus.emit(Change::Record);
-            return Ok(RoundOutcome::Continued);
-        }
         // The answer's tokens are every request it took.
         let tokens = prep.answer.tokens.plus(tokens);
 
@@ -18050,10 +18071,11 @@ fn keyed_body(prep: &TurnPrep, body: &serde_json::Value) -> (crate::transport::B
 }
 
 /// The answer a continuation extends: the last items of its context, the last
-/// of them `incomplete`.
+/// of them `incomplete`, or an unfinished one.
 #[derive(Debug)]
 struct Continuation {
-    /// Which text of the answer the prompt ends inside.
+    /// Which text of the answer the prompt ends inside. An unfinished item is no
+    /// reasoning.
     field: ContinueField,
     /// Where the answer begins in the context's items.
     from: usize,
@@ -18159,8 +18181,11 @@ struct RoundAnswer {
     /// The engine says it can be continued exactly, and `items` is what it
     /// generated.
     resumable: bool,
-    /// The whole answer as the engine gave it, where the engine says that
-    /// these items render to the tokens it generated.
+    /// What the ceiling left of a call, to be sent back after `items` and
+    /// nothing else ([`items_answer::ItemsAnswer::unfinished`]).
+    unfinished: Option<Item>,
+    /// The whole answer as the engine gave it, `unfinished` last, where the
+    /// engine says that these items render to the tokens it generated.
     returned: Option<Vec<Item>>,
 }
 
@@ -18172,8 +18197,13 @@ impl RoundAnswer {
         answer: items_answer::ItemsAnswer,
         begun: &[Item],
     ) -> Self {
-        let items_answer::ItemsAnswer { mut items, ending } = answer;
-        let returned = ending.replays.then(|| items.clone());
+        let items_answer::ItemsAnswer {
+            mut items,
+            unfinished,
+            ending,
+        } = answer;
+        let whole = || items.iter().chain(&unfinished).cloned().collect();
+        let returned = ending.replays.then(whole);
         // A continued message's first line is mid-answer, and is not judged.
         let judged = !begun.iter().any(|i| matches!(i, Item::Message { .. }));
         let stripped = judged && items_answer::strip_header(&mut items, 0);
@@ -18192,6 +18222,7 @@ impl RoundAnswer {
             },
             truncated: ending.truncated,
             resumable: ending.resumable && !stripped,
+            unfinished,
             returned,
         }
     }
@@ -18387,12 +18418,19 @@ impl TurnContext {
         }
     }
 
-    /// Take the answer the last request continued back out of the context.
+    /// Take the answer the last request continued back out of the context,
+    /// without an unfinished item: what came took its place, and the lengths
+    /// of the item before it can reach into it.
     fn take_answer(&mut self) -> Vec<Item> {
         let Some(continuation) = self.continuation.take() else {
             return Vec::new();
         };
         let mut answer = self.items.split_off(continuation.from);
+        if turn_items::take_unfinished(&mut answer).is_some()
+            && let Some(last) = answer.last_mut()
+        {
+            turn_items::set_tokens(last, None);
+        }
         turn_items::set_incomplete(&mut answer, false);
         answer
     }
@@ -19837,7 +19875,14 @@ impl TurnPrep {
     /// whole answer so far becomes the last items of the next request: the
     /// request that began the answer, which the context holds again once
     /// [`TurnContext::take_answer`] has taken any earlier part of it.
-    fn carry_answer(&mut self, exchange: Exchange, tokens: RoundTokens, answer: Vec<Item>) {
+    /// `gained` is whether this request gave any of its text.
+    fn carry_answer(
+        &mut self,
+        exchange: Exchange,
+        tokens: RoundTokens,
+        answer: Vec<Item>,
+        gained: bool,
+    ) {
         let generated = self.request_generated(tokens.output);
         self.answer.request_ids.extend(exchange.record_id);
         self.answer.tokens = self.answer.tokens.plus(tokens);
@@ -19846,8 +19891,8 @@ impl TurnPrep {
         if let Some(left) = &mut self.answer.window_left {
             *left = left.saturating_sub(generated);
         }
-        self.answer.grew = true;
-        if self.revises() {
+        self.answer.grew |= gained;
+        if self.revises() && self.answer.grew {
             self.stood = Some((self.answer.clone(), answer.clone()));
         }
         self.context.continuation = Some(Continuation::push(&mut self.context.items, answer));
@@ -19889,8 +19934,10 @@ impl TurnPrep {
         self.answer.grew |= gained > 0;
         self.answer.inexact = !dropped.exact;
         self.answer.lost = Some(cause);
-        self.context.continuation = (!dropped.items.is_empty())
-            .then(|| Continuation::push(&mut self.context.items, dropped.items));
+        let mut answer = dropped.items;
+        answer.extend(dropped.unfinished);
+        self.context.continuation =
+            (!answer.is_empty()).then(|| Continuation::push(&mut self.context.items, answer));
     }
 
     /// Take one of the turn's [`MAX_RESUMES`] to go on with the answer
@@ -19922,8 +19969,12 @@ impl TurnPrep {
     /// Take the answer a turn that cannot go on is to write, and whether it can
     /// be continued: what it carries, unless that would leave the person with
     /// less than they have. A regeneration writes only what stopped at a
-    /// ceiling, and a continued answer that gained nothing is not written
+    /// ceiling, and a continued answer that gained no text is not written
     /// again. The answer's requests are then [`Self::answer`]'s.
+    ///
+    /// **Its calls are not run**: no request is left to carry what they would
+    /// give. They go with an unfinished item, and the answer can be continued
+    /// from its text before them.
     fn take_standing(&mut self) -> Option<(Vec<Item>, bool)> {
         let (mut items, resumable) = if self.revises() {
             let (answer, items) = self.stood.take()?;
@@ -19934,11 +19985,8 @@ impl TurnPrep {
         } else {
             return None;
         };
-        // A call among them was never run, and no later turn could be sent it.
-        let all = items.len();
-        items.retain(|item| !matches!(item, Item::FunctionCall { .. }));
-        let resumable = resumable && items.len() == all;
-        Some((items, resumable))
+        let exact = turn_items::back_to_text(&mut items);
+        Some((items, resumable && exact))
     }
 
     /// Attach `body` to `request`: as JSON for every turn without a prefix
@@ -23289,7 +23337,9 @@ fn recorded_prompt(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let mut items = Vec::<Item>::deserialize(sent.get("input")?).ok()?;
-    if items.last().is_some_and(turn_items::is_incomplete) {
+    if turn_items::take_unfinished(&mut items).is_some() {
+        items = turn_items::before_cut_answer(items, answer)?;
+    } else if items.last().is_some_and(turn_items::is_incomplete) {
         items = turn_items::before_answer(items, answer)?;
     }
     let tools = tools

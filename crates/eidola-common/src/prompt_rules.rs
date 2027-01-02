@@ -1139,7 +1139,8 @@ pub fn default_thinking(format: PromptFormat) -> Thinks {
 /// What a prompt holds after an earlier answer of its conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follows {
-    /// Nothing: the answer is the last item, and is continued.
+    /// Nothing: the answer is the last item, and is continued, be it from an
+    /// unfinished item it ends with.
     Nothing,
     /// The results of the answer's tool calls, and nothing else.
     ToolResults,
@@ -1236,6 +1237,16 @@ mod tests {
         json!({"role": "assistant", "tool_calls": [
             {"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}
         ]})
+    }
+
+    /// A request that goes on from an unfinished item declares the answer it ends
+    /// by the rule of one that goes on from a message.
+    #[test]
+    fn a_format_that_takes_an_unfinished_item_back_keeps_the_answer_before_it() {
+        for format in PromptFormat::ALL {
+            let keeps = keeps_answer(format, true, true, Follows::Nothing);
+            assert!(keeps || !format.continues_unfinished(), "{format:?}");
+        }
     }
 
     #[test]
