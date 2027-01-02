@@ -75,11 +75,13 @@ These deductions reduce the balance available for conversion or a refund, includ
 
 ## 6. Anonymous tokens — the privacy boundary
 
-> **In short:** Converting credits to anonymous tokens is irreversible. The token protocol separates your account from your use of the service. Tokens expire within about two weeks, and unused value in them is lost when they expire.
+> **In short:** Converting credits to anonymous tokens is irreversible. The token protocol separates your account from your use of the service. The app converts some credits automatically. Tokens expire within about ten weeks, and unused value in them is lost when they expire.
 
 The service lets you convert account credits into anonymous credit tokens (ACTs). Conversion is final. The tokens' cryptographic proofs do not reveal which account funded them. This separation is built into the protocol; the [privacy policy](/privacy/) explains the information the service and its providers handle.
 
-Tokens expire on a short schedule set by cryptographic key rotation — currently no more than about two weeks from issuance. Their expiration is separate from the expiration of the account credits used to obtain them. The app provisions tokens automatically in small amounts as you use the service, so that little value sits at risk of lapsing; convert manually only what you expect to use.
+Tokens expire on a fixed schedule set by cryptographic key rotation — currently no more than about ten weeks from issuance, and sooner for tokens issued later in a rotation. Their expiration is separate from the expiration of the account credits used to obtain them, and may be earlier or later.
+
+The app converts credits automatically in limited amounts: it may convert a small amount as soon as credit arrives in your account, and more as you use the service. Credits converted automatically are treated like any others you convert: they are not eligible for a refund under section 5. Limiting these amounts reduces the value at risk of lapsing but does not eliminate it; convert manually only what you expect to use.
 
 ## 7. Acceptable use
 

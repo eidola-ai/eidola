@@ -21,7 +21,7 @@ Eidola separates **buying credits** from **spending them**, so your billing hist
 
 You almost never need to convert credits manually. While Eidola is open, it quietly converts small portions of your account balance into anonymous credit tokens ahead of time, spaced out at random intervals unrelated to when you chat. When you send a message, your app simply pulls an already-buffered token from your wallet.
 
-If you open Eidola for the first time, return after a quiet week, or run a one-off terminal command with the desktop app closed, your wallet may not have a token ready yet. In that case your app converts a token right before sending your message — it works seamlessly, though that single first spend happens close in time to the conversion (subsequent spends from its change are fully separated again).
+If you open Eidola for the first time, return after a long break, or run a one-off terminal command with the desktop app closed, your wallet may not have a token ready yet. In that case your app converts a token right before sending your message — it works seamlessly, though that single first spend happens close in time to the conversion (subsequent spends from its change are fully separated again).
 
 To learn more about how tokens, refunds, and key schedules work under the hood, see [Anonymous credits](../anonymous-credits.md).
 
