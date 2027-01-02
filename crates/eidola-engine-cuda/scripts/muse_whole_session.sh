@@ -62,6 +62,7 @@ muse_ops() {
     local rc=0
     device_test_named muse_ops kernels_equal_the_model_crate || rc=1
     device_test_named muse_ops every_bf16_value_quantises_to_the_references_code || rc=1
+    device_test_named muse_ops fused_kernels_equal_the_reference_forms || rc=1
     device_test_named muse_ops attention_cuts_agree || rc=1
     return "$rc"
 }
@@ -142,7 +143,10 @@ muse_released() {
     if [ -z "$DRY_RUN" ] && { [ -z "$EIDOLA_MUSE_DIR" ] || [ -z "${EIDOLA_MUSE_STEPS:-}" ]; }; then
         die "set EIDOLA_MUSE_DIR and EIDOLA_MUSE_STEPS"
     fi
-    device_test_named muse_ops released_layers_from_the_references_inputs
+    local rc=0
+    device_test_named muse_ops fused_kernels_equal_the_reference_forms_on_real_states || rc=1
+    device_test_named muse_ops released_layers_from_the_references_inputs || rc=1
+    return "$rc"
 }
 muse_bench() {
     if [ -n "$DRY_RUN" ]; then

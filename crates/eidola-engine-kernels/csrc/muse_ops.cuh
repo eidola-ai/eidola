@@ -30,7 +30,8 @@ DS_FN uint64_t scale_at(uint32_t r, uint32_t b, uint32_t k) {
 
 // ---- the MLP input's quantiser ----
 
-// The codes of 16 elements, two words, and their scale's code.
+// The codes of 16 elements, two words, and their scale's code. This and `quant_thread` are
+// the reference form; the kernel runs `muse_fused.cuh`'s, which the host check holds to it.
 DS_FN uint32_t quantise(const float* v, float gain, float back, uint32_t* w) {
   float amax = 0.0f;
   QW_UNROLL
@@ -116,9 +117,10 @@ struct QW_ALIGN16 NormsShared {
   float r;
 };
 
-// A row a block. Each norm's sum runs on 16 lanes, one after another in the reference's
-// order; the threads past the first warp bring that norm's weight to shared memory
-// meanwhile, so neither waits for the other.
+// The form for few rows, a row a block, and the reference of the one for many (`norms_rows`,
+// `muse_fused.cuh`), which the host check holds to it. Each norm's sum runs on 16 lanes, one after another
+// in the model crate's order; the threads past the first warp bring that norm's weight to
+// shared memory meanwhile.
 template <class P>
 DS_FN void norms_block(const MuNormsParams& p, uint32_t row, const P& par, NormsShared& sh) {
   if (row >= p.rows) return;

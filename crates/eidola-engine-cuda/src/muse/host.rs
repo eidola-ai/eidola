@@ -61,6 +61,9 @@ impl MuseKernels for HostDevice {
         macro_rules! run {
             ($($kind:ident $family:literal),*) => {
                 match l {
+                    Launch::Norms(p) if l.name() == "norms_few" => {
+                        self.run("muse_norms_few", *p, Ok(grid))
+                    }
                     $(Launch::$kind(p) => self.run($family, *p, Ok(grid)),)*
                 }
             };

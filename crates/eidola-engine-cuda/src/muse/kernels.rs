@@ -13,19 +13,29 @@ use crate::module::{Kernel, KernelDir, KernelModule};
 use crate::qwen::kernels::attention_grid;
 use crate::{CudaError, Gpu, Result};
 
-/// The images, one per set of entries: those that divide, and the rest.
-pub const IMAGES: [(&str, &[&str]); 2] = [
+/// The images, one per set of entries: those that divide, those written with fused
+/// multiply-adds, and the rest.
+pub const IMAGES: [(&str, &[&str]); 3] = [
     ("muse_ops", &["conv", "top", "scores", "lin4", "lin16"]),
     (
         "muse_ops_div",
-        &["quant", "gate", "norms", "heads", "attn", "cap", "path"],
+        &["gate", "norms_few", "heads", "attn", "cap", "path"],
     ),
+    ("muse_fused", &["quant", "norms"]),
 ];
 
 /// Threads a block of every kernel here has.
 const THREADS: u32 = 256;
 /// Heads a block takes, a warp each.
 const HEADS: u32 = THREADS / 32;
+/// The most rows of the joined norms that take the form for few rows: one for each of a
+/// B200's 148 processors. Up to there its larger blocks each have a processor of their own
+/// and are the faster; from there on they share one, and the smaller blocks are. Both give
+/// the same bits.
+const NORMS_FEW: u32 = 148;
+/// The most rows the other form takes one a block: a B200's 148 processors hold eight of
+/// its blocks each (28 KB of shared memory a block, of 227). Past them, two a block.
+const NORMS_APART: u32 = 148 * 8;
 /// The driver's grid limits.
 const MAX_X: u64 = 0x7fff_ffff;
 const MAX_Y: u32 = 65_535;
@@ -87,6 +97,7 @@ impl Launch<'_> {
         match self {
             Launch::Quant(_) => "quant",
             Launch::Gate(_) => "gate",
+            Launch::Norms(p) if p.rows <= NORMS_FEW => "norms_few",
             Launch::Norms(_) => "norms",
             Launch::Heads(_) => "heads",
             Launch::Attn(_) => "attn",
@@ -166,7 +177,8 @@ impl Launch<'_> {
                     ensure(aligned(&[p.codes], 8) && p.scales != 0, "norms: outputs")?;
                     ensure(input_scale(p.gain, p.back), "norms: input scale")?;
                 }
-                items(p.rows.into(), 1)
+                // The kernel reads the rows a block takes from the grid.
+                items(p.rows.into(), if p.rows > NORMS_APART { 2 } else { 1 })
             }
             Launch::Heads(p) => {
                 ensure(aligned(&[p.x, p.out], 8) && p.heads > 0, "heads: null")?;
@@ -315,5 +327,45 @@ impl MuseOps {
         // SAFETY: the one argument is the kernel's by-value struct, its size checked; the
         // driver copies it. The addresses are the caller's.
         unsafe { kernel.launch(gpu.stream(), grid, &mut [params.cast_mut()]) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The joined norms' form and its rows a block follow the number of rows alone.
+    #[test]
+    fn the_joined_norms_form_follows_the_rows() {
+        for (rows, name, blocks) in [
+            (1, "norms_few", 1),
+            (148, "norms_few", 148),
+            (149, "norms", 149),
+            (1184, "norms", 1184),
+            (1185, "norms", 593),
+        ] {
+            let p = NormsParams {
+                x: 64,
+                x_weight: 64,
+                h: 128,
+                h_weight: 64,
+                out: 64,
+                codes: 0,
+                scales: 0,
+                x_eps: 1e-5,
+                h_eps: 1e-5,
+                gain: 1.0,
+                back: 1.0,
+                rows,
+                n: 64,
+            };
+            let l = Launch::Norms(&p);
+            assert_eq!(l.name(), name, "{rows}");
+            assert_eq!(l.grid().expect("a launch"), [blocks, 1, 1], "{rows}");
+        }
+        // Every name a launch takes is one of an image's.
+        for name in ["norms", "norms_few"] {
+            assert!(IMAGES.iter().any(|(_, names)| names.contains(&name)));
+        }
     }
 }
