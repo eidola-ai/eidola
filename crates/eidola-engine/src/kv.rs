@@ -178,19 +178,24 @@
 //!   that boundary after the base was stored. A hit of `m` blocks additionally requires
 //!   entry `m - 1` to hold a snapshot, which becomes the sequence's base; the KV of a
 //!   longer match is recomputed.
-//! - **Reclaiming.** Under pressure on the state pool the least recently used idle
-//!   snapshot is demoted to the host tier (when it is ciphertext with nothing queued) or
-//!   taken back from its entry and zeroed; the entry stays, its point no longer a hit.
-//!   Snapshots are ordered by when they were last attached, resumed from or released by
-//!   the sequence that left them, then by retention point: branch first, continuation
-//!   next, regeneration (where a client's declared prefix rests) last. A snapshot a
-//!   waiting request's hit would resume from is *awaited* ([`KvManager::await_snapshot`])
+//! - **Reclaiming.** Under pressure on the state pool the idle snapshots no current point
+//!   or branch needs go first (the points windows are kept for, above): to a free host
+//!   buffer if there is one, and never in place of another host snapshot. After them the
+//!   least recently used idle snapshot is demoted to the host tier (when it is ciphertext
+//!   with nothing queued) or taken back from its entry and zeroed; the entry stays, its
+//!   point no longer a hit. So a pool of two buffers for each idle conversation and four
+//!   for each running one (one more where a request names a fourth point), past the pad,
+//!   keeps every conversation's snapshots however long the others go on. Within either
+//!   kind, snapshots are ordered by when they were last attached, resumed from or
+//!   released by the sequence that left them, then by retention point: branch first,
+//!   continuation next, regeneration (where a client's declared prefix rests) last. A
+//!   snapshot a waiting request's hit would resume from is *awaited* ([`KvManager::await_snapshot`])
 //!   and reclaimed after every other: under a backlog the snapshot a queued request will
 //!   resume from is the least recently used of all, and taking it turns that request's
 //!   hit into a recomputation of its whole prompt. Pressure on a KV
 //!   pool demotes an entry's KV blocks alone, or evicts entries (their snapshots with
-//!   them), as it would without a state; pressure on the state's host tier zeroes the
-//!   least recently used host snapshot. No entry is evicted to make room for a state.
+//!   them), as it would without a state; pressure on the state's host tier zeroes a host
+//!   snapshot, chosen in the same order. No entry is evicted to make room for a state.
 //! - **Nonces.** A snapshot is handed to its entry rather than sealed with it, so its
 //!   nonce comes from its attachment, as a chain-covered block's does; within one
 //!   attachment the buffer is never written.
@@ -449,6 +454,11 @@ struct Entry {
 /// [`KvManager::end_await`] when the request runs or ends.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AwaitedSnapshot(EntryId);
+
+/// An idle snapshot as it is ordered for reclaiming, the least first: whether a request
+/// awaits it, whether a current point needs it ([`KvManager::needed`]), when it was last
+/// used, its retention point; then its entry and buffer.
+type StateVictim = (bool, bool, Millis, u8, EntryId, u32);
 
 /// A branch point's snapshot, reclaimed first among snapshots last used together.
 const RANK_BRANCH: u8 = 0;
@@ -1269,7 +1279,7 @@ impl KvManager {
         self.seqs.insert(id, seq);
     }
 
-    /// Keeps the window before `id`'s position `at` for a later request, although `id`
+    /// Keeps the window (and snapshot) before `id`'s position `at` for a later request, although `id`
     /// runs past it: the last block boundary before the final token of a prompt of `at`
     /// tokens, which `id`'s own begins with. Until a request under the same lineage retains
     /// a point without holding this one, it is a point like a sequence's newest. Called
@@ -1278,7 +1288,8 @@ impl KvManager {
         let bs = self.block_size;
         let seq = self.seqs.get_mut(&id).expect("live sequence");
         let point = legal_block(seq.methods.as_ref(), bs, at.saturating_sub(1) / bs);
-        if point == 0 || !seq.retain || self.attention.iter().all(|a| *a == AttentionKind::Full) {
+        let sliding = self.attention.iter().any(|a| *a != AttentionKind::Full);
+        if point == 0 || !seq.retain || !(sliding || self.state.is_some()) {
             return;
         }
         seq.held = point;
@@ -2180,7 +2191,8 @@ impl KvManager {
                     (b != NULL_STATE && idle).then_some((e.state_used, e.state_rank, eid, b))
                 })
                 .collect();
-            by_entries.sort_unstable_by_key(|&v| (self.entries[&v.2].awaited > 0, v));
+            by_entries
+                .sort_unstable_by_key(|&v| (self.entries[&v.2].awaited > 0, self.needed(v.2), v));
             assert_eq!(
                 self.state_victims(p, host),
                 by_entries,
@@ -2540,7 +2552,7 @@ impl KvManager {
     }
 
     /// A free state buffer: from the free list, else by demoting (with a host tier) or
-    /// taking back the least recently used idle snapshot.
+    /// taking back the first idle snapshot to go ([`StateVictim`]).
     fn alloc_state(&mut self) -> Option<u32> {
         let p = self.state?;
         loop {
@@ -2549,13 +2561,28 @@ impl KvManager {
                 return Some(b);
             }
             let victims = self.state_victim_keys(p, false);
-            let &(_, _, _, first, _) = victims.iter().min()?;
+            let &(awaited, needed, _, _, first, buffer) = victims.iter().min()?;
+            // Nobody is about to resume from it: it takes no host snapshot's place.
+            if !awaited && !needed {
+                let host = if self.settled_state(p, buffer) {
+                    self.free_host_block(p)
+                } else {
+                    None
+                };
+                if let Some(h) = host {
+                    self.move_state_to_host(p, first, h);
+                } else {
+                    self.detach_block(first, p);
+                    self.stripped_states += 1;
+                }
+                continue;
+            }
             let demoted = self.has_host_tier()
                 && victims
                     .iter()
-                    .filter(|v| self.settled_state(p, v.4))
+                    .filter(|v| self.settled_state(p, v.5))
                     .min()
-                    .is_some_and(|v| self.demote_state(p, v.3));
+                    .is_some_and(|v| self.demote_state(p, v.4));
             if !demoted {
                 self.detach_block(first, p);
                 self.stripped_states += 1;
@@ -2573,14 +2600,14 @@ impl KvManager {
         let mut keys = self.state_victim_keys(p, host);
         keys.sort_unstable();
         keys.into_iter()
-            .map(|(_, used, rank, eid, b)| (used, rank, eid, b))
+            .map(|(_, _, used, rank, eid, b)| (used, rank, eid, b))
             .collect()
     }
 
     /// [`Self::state_victims`] unordered, each with its reclaim order's key first (whether
     /// it is awaited): the first reclaimed is the least, so a caller after one victim
     /// takes the minimum rather than sorting them all.
-    fn state_victim_keys(&self, p: usize, host: bool) -> Vec<(bool, Millis, u8, EntryId, u32)> {
+    fn state_victim_keys(&self, p: usize, host: bool) -> Vec<StateVictim> {
         let pool = &self.pools[p];
         let holders = if host {
             &self.host[p].holder
@@ -2598,6 +2625,7 @@ impl KvManager {
                 let e = &self.entries[&eid];
                 (e.shield == 0).then_some((
                     e.awaited > 0,
+                    self.needed(eid),
                     e.state_used,
                     e.state_rank,
                     eid,
@@ -2620,6 +2648,13 @@ impl KvManager {
         let Some(h) = self.alloc_state_host(p) else {
             return false;
         };
+        self.move_state_to_host(p, eid, h);
+        true
+    }
+
+    /// Queues the copy of entry `eid`'s settled snapshot to host buffer `h`, which it owns
+    /// from here on, and frees its device buffer.
+    fn move_state_to_host(&mut self, p: usize, eid: EntryId, h: u32) {
         let e = self.entries.get_mut(&eid).expect("demoted entry exists");
         let b = std::mem::replace(&mut e.blocks[p], NULL_STATE);
         e.host[p] = h;
@@ -2632,18 +2667,17 @@ impl KvManager {
         });
         self.decref(p, b);
         self.tier.demoted_blocks += 1;
-        true
     }
 
-    /// A free host state buffer, taking back the least recently used host snapshot if
-    /// there is none (its entry stays).
+    /// A free host state buffer, taking back the first host snapshot to go ([`StateVictim`])
+    /// if there is none (its entry stays).
     fn alloc_state_host(&mut self, p: usize) -> Option<u32> {
         loop {
             if let Some(h) = self.host[p].free.pop() {
                 self.pending_host_zero.remove(&(p as u32, h));
                 return Some(h);
             }
-            let &(_, _, _, eid, _) = self.state_victim_keys(p, true).iter().min()?;
+            let &(_, _, _, _, eid, _) = self.state_victim_keys(p, true).iter().min()?;
             self.detach_block(eid, p);
             self.tier.host_drops += 1;
         }

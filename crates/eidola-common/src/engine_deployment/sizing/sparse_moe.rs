@@ -19,7 +19,8 @@ pub const SPARSE_MOE_POSITIONS_PER_STATE: u64 = 8192;
 /// regeneration points), pooled across seats. A cached conversation keeps
 /// its KV and its continuation point's snapshot, so the margin grows with
 /// the KV the cache can hold, and neither pool runs out long before the
-/// other. The core reclaims snapshots least recently used first, demoting
+/// other. The core reclaims the snapshots no conversation would resume from
+/// first, then the least recently used, demoting
 /// them to the host tier when there is one, unpins a sequence's branch and
 /// regeneration points under pressure, and preempts the newest sequence when
 /// no buffer is left. Saturates.
