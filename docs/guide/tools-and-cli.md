@@ -88,7 +88,7 @@ Coding agents and similar tools resend a long, growing conversation on every req
 - **A tool that names none** is cached only if you turn on **Cache automatically** for its key in **Settings → Proxy**, or run `eidola proxy key cache <id> auto` (`named` turns it off again; `eidola proxy key list` shows each key's ID and setting). Its requests are then grouped by how each prompt begins.
 - A request that repeats what an earlier one sent is priced at the model's cached rate for that part, as your own conversations are. Where the model is shown its earlier answer exactly as it wrote it, and the tool sends that answer back unchanged, the answer is included.
 
-`eidola launch opencode` has OpenCode name a cache for each session, so a launched agent is cached without that setting.
+An agent started with [`eidola launch`](#launching-a-coding-agent) names a cache for each session, so it is cached without that setting.
 
 Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
 
@@ -96,7 +96,31 @@ Requests under one key can be linked to each other by the server that answers th
 
 `GET /v1/models` and `GET /v1/models/{id}` give each model's context window as `context_length` and its longest answer as `max_output_tokens`, both in tokens, so a tool can shorten a conversation before it stops fitting. A limit Eidola does not know is left out: an external server's when it publishes none or you pinned its model list, an on-device model's context window until the model is loaded, and an on-device model's longest answer always.
 
-`eidola launch opencode` reads the chosen model's limits from the proxy and gives them to OpenCode, so the proxy must be running first.
+[`eidola launch`](#launching-a-coding-agent) reads the chosen model's limits from the proxy and gives them to the agent, so the proxy must be running first.
+
+### Launching a coding agent
+
+`eidola launch` starts a coding agent you have installed on a model the proxy offers. The settings it passes last for that session, and your own settings for the agent are not changed:
+
+```sh
+read -rs EIDOLA_PROXY_KEY && export EIDOLA_PROXY_KEY
+eidola launch codex --model <model>@<backend>
+```
+
+The first line reads the key without showing it or leaving it in your shell's history. The agent, and any command it runs, can read the key from its environment. Add `--prompt '…'` to run one prompt instead of opening the terminal interface.
+
+| Agent | Command | Needs |
+| --- | --- | --- |
+| Codex | `eidola launch codex` | Codex 0.180.0 or newer |
+| OpenCode | `eidola launch opencode` | OpenCode 2.x |
+
+**Codex** needs no OpenAI login. Launched sessions use a Codex folder of their own, so your `~/.codex` is neither read nor changed:
+
+- Settings, MCP servers, skills and instructions you keep in `~/.codex` do not apply. A project's own `AGENTS.md` does, unless you tell Codex you do not trust the project.
+- Codex asks once more whether you trust each project. `/resume` lists launched sessions only.
+- The folder is `eidola-launch/codex`, beside Eidola's own data folder (in `~/Library/Application Support` on macOS). It holds those sessions' conversations. Delete it to remove them.
+
+Web search, viewing image files, plugins, analytics and the update check are off. Codex still fetches a public announcement file from GitHub when its terminal interface opens, which tells GitHub your IP address and nothing about the session. It warns that it has no metadata for the model, and uses at most 272,000 tokens of a larger context window. Its `/model` list names OpenAI's models, which the proxy does not offer: to change models, launch again. With `--prompt`, Codex must be in a Git repository, and can only read files there until you have answered its trust question for that project in the terminal interface.
 
 ### Requests a hosted model cannot answer
 
