@@ -119,9 +119,11 @@ fn cases() -> Vec<Case> {
 fn spec_matches(spec: &TmaSpec, rec: &Value) {
     let dtype = match spec.dtype {
         TmaType::U8 => 0,
+        TmaType::U16 => 1,
         TmaType::I32 => 3,
         TmaType::F32 => 7,
         TmaType::Bf16 => 9,
+        TmaType::Fp4 => 13,
         TmaType::Fp4Unpacked => 14,
     };
     let swizzle = match spec.swizzle {

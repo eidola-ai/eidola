@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter.** No CUDA executor yet. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
+**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** Nothing is deployed on either executor, and the node offers neither. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
 
 ## The model
 
@@ -79,6 +79,14 @@ Verified at every width of the fixtures' block (0 to 7) and at 3, 7 and 15 with 
 
 **What the window costs.** A retained prefix-cache point needs the 2,047 positions before it in all 39 sliding layers: 16 blocks of 128, 81.8 MB, as much as 6,144 positions of global KV, and 41.9 MB more in the drafter's five when drafting. Two points less than a window apart share the blocks they have in common. Windows, not conversation length, can therefore be what limits the cache, and a conversation whose window was taken back is recomputed from the last point that still has one, or from its start.
 
+## The CUDA executor
+
+`eidola-engine-cuda`'s `muse` module runs the target and the block drafter on one GPU, over three paged KV groups: one global, one `Sliding { 2048 }`, and the drafter's own. As for the CPU executor, a request's tokens are chosen from the target's logits under its own seed, so drafts change only the number of steps. It has two profiles: *exact* equals the reference forward bit for bit and is for checking; *fast* is for serving, and is held to bounds.
+
+The attention's and the head's weights are kept in BF16, and the MLP's run on the tensor cores in FP4. Steps of one shape replay captured graphs, for no drafts and for whole blocks; any other runs the same launches directly.
+
+Its host tests run the same planner and, for our own kernels, the same bodies without a GPU. The tests that need a card skip themselves without one.
+
 ## Where the code will live
 
 | Crate | Muse code |
@@ -97,4 +105,4 @@ Verified at every width of the fixtures' block (0 to 7) and at 3, 7 and 15 with 
 - The variant, with the chat layer's prompt format.
 - Wider draft caps, for this architecture alone: a deployment drafts at most 8 tokens on the CPU and 3 on CUDA (`Architecture::max_draft_tokens`), and this drafter was trained to draft 15 in one pass.
 - A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
-- The CUDA executor, and a comparison with a GPU serving stack on the released checkpoint.
+- Serving on a GPU: the node's Muse arm for the CUDA executor, a catalog row and a deployment.

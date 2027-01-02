@@ -11,9 +11,13 @@ use crate::{CudaError, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TmaType {
     U8,
+    U16,
     I32,
     F32,
     Bf16,
+    /// Packed e2m1 pairs, moved as they are (`CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B`);
+    /// extents count 4-bit elements.
+    Fp4,
     /// Packed e2m1 pairs in memory, unpacked to one byte each in shared
     /// memory (`CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B`); extents count 4-bit
     /// elements.
@@ -57,9 +61,9 @@ pub struct TmaSpec {
 impl TmaSpec {
     fn bits_per_element(&self) -> u64 {
         match self.dtype {
-            TmaType::Fp4Unpacked => 4,
+            TmaType::Fp4 | TmaType::Fp4Unpacked => 4,
             TmaType::U8 => 8,
-            TmaType::Bf16 => 16,
+            TmaType::U16 | TmaType::Bf16 => 16,
             TmaType::I32 | TmaType::F32 => 32,
         }
     }
@@ -72,9 +76,11 @@ impl TmaSpec {
         }
         let dtype = match self.dtype {
             TmaType::U8 => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+            TmaType::U16 => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT16,
             TmaType::I32 => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_INT32,
             TmaType::F32 => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
             TmaType::Bf16 => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+            TmaType::Fp4 => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B,
             TmaType::Fp4Unpacked => sys::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
         };
         let l2 = match self.l2 {
