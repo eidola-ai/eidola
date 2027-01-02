@@ -1644,6 +1644,14 @@ impl Executor for DsCudaExecutor {
         &self.spec
     }
 
+    fn clear(&mut self) -> std::result::Result<bool, ExecutorError> {
+        // Both halves, whatever one of them says.
+        let encoder = self.encoder.scrub_all();
+        let decoder = self.decoder.scrub_all();
+        encoder.and(decoder).map_err(err)?;
+        Ok(true)
+    }
+
     fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {
         self.steps += 1;
         self.run(step).map_err(err)
@@ -2236,9 +2244,7 @@ mod tests {
         s.maintenance = std::mem::take(&mut down.maintenance);
         x.execute(&s).unwrap();
         assert!(x.host_block_bytes(1, 2).unwrap().iter().any(|b| *b != 0));
-        for n in [&mut x.encoder, &mut x.decoder] {
-            n.scrub_all().unwrap();
-        }
+        assert!(x.clear().unwrap());
         assert!(x.scratch_is_zero().unwrap());
         for group in 0..4 {
             for block in 0..12 {
@@ -2306,9 +2312,7 @@ mod tests {
             );
         }
         set_failed(true);
-        for n in [&mut x.encoder, &mut x.decoder] {
-            assert!(n.scrub_all().is_err(), "the device's error is reported");
-        }
+        assert!(x.clear().is_err(), "the device's error is reported");
         set_failed(false);
         for group in 0..4 {
             assert!(

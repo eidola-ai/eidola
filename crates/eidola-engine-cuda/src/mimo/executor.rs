@@ -1499,6 +1499,14 @@ impl Executor for CudaExecutor {
         &self.spec
     }
 
+    fn clear(&mut self) -> std::result::Result<bool, ExecutorError> {
+        // The host tier even when the device failed: nothing else zeroes it.
+        let device = self.scrub_device();
+        let host = self.kv.scrub_host(&self.gpu);
+        (device.and(host)).map_err(|e| ExecutorError(e.to_string()))?;
+        Ok(true)
+    }
+
     fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {
         self.steps += 1;
         let rows = !step.seqs.is_empty();

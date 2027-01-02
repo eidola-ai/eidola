@@ -122,6 +122,7 @@ fn child_node_with_a_panicking_engine() {
         stopped_tx,
     )
     .unwrap();
+    let cleared = handle.cleared();
     std::thread::spawn(move || {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
@@ -139,6 +140,7 @@ fn child_node_with_a_panicking_engine() {
         "127.0.0.1:0".parse().unwrap(),
         router,
         stopped_rx,
+        cleared,
         Drain::new(Admission::new(1), DrainConfig::DEFAULT),
         std::future::pending(),
         |addr| {
@@ -209,15 +211,28 @@ struct Seen {
     steps: std::sync::atomic::AtomicU64,
     /// The last step ran no row and zeroed blocks: a flush of freed KV.
     ended_zeroing: std::sync::atomic::AtomicBool,
+    cleared: std::sync::atomic::AtomicBool,
     dropped: std::sync::atomic::AtomicBool,
 }
 
-/// The mock executor at 20 ms a step, reporting to [`Seen`].
-struct Slow(MockExecutor, std::sync::Arc<Seen>);
+/// The mock executor at 20 ms a step, reporting to [`Seen`]. It says it is cleared ahead of
+/// being dropped where `clears`, and takes `drop_takes` to be dropped.
+struct Slow {
+    inner: MockExecutor,
+    seen: std::sync::Arc<Seen>,
+    clears: bool,
+    drop_takes: Duration,
+}
 
 impl Executor for Slow {
     fn spec(&self) -> &ModelSpec {
-        self.0.spec()
+        self.inner.spec()
+    }
+    fn clear(&mut self) -> Result<bool, ExecutorError> {
+        self.seen
+            .cleared
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.clears)
     }
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         use eidola_engine::executor::Maintenance;
@@ -225,8 +240,8 @@ impl Executor for Slow {
         if !step.seqs.is_empty() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        self.1.steps.fetch_add(1, Ordering::SeqCst);
-        self.1.ended_zeroing.store(
+        self.seen.steps.fetch_add(1, Ordering::SeqCst);
+        self.seen.ended_zeroing.store(
             step.seqs.is_empty()
                 && step
                     .maintenance
@@ -234,13 +249,14 @@ impl Executor for Slow {
                     .any(|m| matches!(m, Maintenance::Zero { .. })),
             Ordering::SeqCst,
         );
-        self.0.execute(step)
+        self.inner.execute(step)
     }
 }
 
 impl Drop for Slow {
     fn drop(&mut self) {
-        self.1
+        std::thread::sleep(self.drop_takes);
+        self.seen
             .dropped
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -256,7 +272,7 @@ struct SlowNode {
     node: std::thread::JoinHandle<Result<(), eidola_server_engine::BootError>>,
 }
 
-fn slow_node() -> SlowNode {
+fn slow_node(clears: bool, drop_takes: Duration) -> SlowNode {
     let seen = std::sync::Arc::new(Seen::default());
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
     let spec = mimo_like_spec(
@@ -267,10 +283,12 @@ fn slow_node() -> SlowNode {
     let executor_seen = seen.clone();
     let handle = worker::spawn(
         move || {
-            Ok(Slow(
-                MockExecutor::new(spec, MockConfig::default()),
-                executor_seen,
-            ))
+            Ok(Slow {
+                inner: MockExecutor::new(spec, MockConfig::default()),
+                seen: executor_seen,
+                clears,
+                drop_takes,
+            })
         },
         SchedulerConfig {
             eos_token_ids: Vec::new(),
@@ -280,6 +298,7 @@ fn slow_node() -> SlowNode {
         stopped_tx,
     )
     .unwrap();
+    let cleared = handle.cleared();
     let admission = Admission::new(1);
     let drain = Drain::new(admission.clone(), DrainConfig::DEFAULT);
     let router = axum::Router::new().route(
@@ -306,6 +325,7 @@ fn slow_node() -> SlowNode {
             "127.0.0.1:0".parse().unwrap(),
             router,
             stopped_rx,
+            cleared,
             drain,
             async move {
                 let _ = shutdown_rx.await;
@@ -335,7 +355,7 @@ fn a_graceful_shutdown_cancels_what_outlasts_the_drain() {
         addr,
         shutdown,
         node,
-    } = slow_node();
+    } = slow_node(false, Duration::from_millis(500));
     let mut conn = std::net::TcpStream::connect(addr).unwrap();
     conn.write_all(b"GET /hold HTTP/1.1\r\nhost: x\r\n\r\n")
         .unwrap();
@@ -380,7 +400,7 @@ fn a_graceful_shutdown_of_an_idle_node_ends_after_the_withdrawal() {
         shutdown,
         node,
         ..
-    } = slow_node();
+    } = slow_node(false, Duration::from_millis(500));
     let start = std::time::Instant::now();
     shutdown.send(()).unwrap();
     assert!(node.join().unwrap().is_ok());
@@ -392,4 +412,27 @@ fn a_graceful_shutdown_of_an_idle_node_ends_after_the_withdrawal() {
         "it took {took:?}"
     );
     assert!(seen.dropped.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// An engine that has cleared its memory is not waited for while it frees it: the node
+/// returns with the executor cleared and not yet dropped.
+#[test]
+fn a_graceful_shutdown_does_not_wait_for_cleared_memory_to_be_freed() {
+    use std::sync::atomic::Ordering;
+    let SlowNode {
+        seen,
+        shutdown,
+        node,
+        ..
+    } = slow_node(true, Duration::from_secs(20));
+    let start = std::time::Instant::now();
+    shutdown.send(()).unwrap();
+    assert!(node.join().unwrap().is_ok());
+    let took = start.elapsed();
+    assert!(
+        took < DrainConfig::DEFAULT.withdrawal + Duration::from_secs(1),
+        "it took {took:?}"
+    );
+    assert!(seen.cleared.load(Ordering::SeqCst), "it was cleared");
+    assert!(!seen.dropped.load(Ordering::SeqCst), "nor is it freed yet");
 }

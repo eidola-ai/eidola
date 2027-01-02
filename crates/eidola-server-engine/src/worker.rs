@@ -60,7 +60,7 @@ use eidola_engine::engine::{
 };
 use eidola_engine::executor::Executor;
 use eidola_engine::kv::PoolUsage;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Events buffered per request before a reader that stopped reading is cut off.
 pub const EVENT_BUFFER: usize = 256;
@@ -311,6 +311,7 @@ pub struct EngineHandle {
     stats: Arc<Mutex<Stats>>,
     pools: Arc<Mutex<Vec<PoolUsage>>>,
     healthy: Arc<AtomicBool>,
+    cleared: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for EngineHandle {
@@ -373,6 +374,14 @@ impl EngineHandle {
 
     pub fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)
+    }
+
+    /// Turns true once the engine, every handle gone, has zeroed what it held of any request
+    /// and has only to free its memory ([`Executor::clear`]). An executor that clears as it
+    /// is dropped never turns it: the engine thread's end says so then. Keeping this does
+    /// not keep the engine running.
+    pub fn cleared(&self) -> watch::Receiver<bool> {
+        self.cleared.clone()
     }
 }
 
@@ -472,6 +481,7 @@ where
     let stats = Arc::new(Mutex::new(Stats::default()));
     let pools = Arc::new(Mutex::new(Vec::new()));
     let healthy = Arc::new(AtomicBool::new(false));
+    let (cleared_tx, cleared) = watch::channel(false);
     let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
     let thread_stats = stats.clone();
     let thread_pools = pools.clone();
@@ -525,6 +535,7 @@ where
                 counters: Stats::default(),
                 started: Instant::now(),
                 sweep_interval,
+                cleared: cleared_tx,
             }
             .run();
             drop(exit);
@@ -539,6 +550,7 @@ where
         stats,
         pools,
         healthy,
+        cleared,
     })
 }
 
@@ -700,6 +712,7 @@ struct Worker<E: Executor> {
     counters: Stats,
     started: Instant,
     sweep_interval: Duration,
+    cleared: watch::Sender<bool>,
 }
 
 impl<E: Executor> Worker<E> {
@@ -746,7 +759,7 @@ impl<E: Executor> Worker<E> {
                     Ok(cmd) => self.handle(cmd),
                     Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
                     // Every handle is gone: the process is shutting down.
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return self.clear(),
                 }
             }
             while let Ok(cmd) = self.inbox.try_recv() {
@@ -785,6 +798,16 @@ impl<E: Executor> Worker<E> {
                 }
             }
             self.publish();
+        }
+    }
+
+    /// Clears the executor and says so, before the thread goes on to free it.
+    fn clear(mut self) {
+        match self.engine.clear() {
+            Ok(cleared) => {
+                self.cleared.send_replace(cleared);
+            }
+            Err(_) => tracing::error!("the engine could not clear all of its memory"),
         }
     }
 

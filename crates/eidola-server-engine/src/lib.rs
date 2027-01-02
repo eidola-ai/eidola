@@ -106,7 +106,8 @@ pub const TEARDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a graceful shutdown waits, after the runtime is down, for the engine thread
 /// to release what the cancelled requests held (their KV zeroed or left encrypted, their
-/// keys dropped) and stop.
+/// keys dropped) and zero its memory. Freeing that memory is not waited for: a driver takes
+/// several seconds over a large host tier, and the process's end frees it as well.
 pub const ENGINE_SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
 /// The time the platform gives the node's container between `SIGTERM` and `SIGKILL`:
@@ -194,14 +195,16 @@ fn engine_stop() -> BootError {
 ///
 /// After a graceful shutdown the teardown drops every request still open, whose guards
 /// cancel them in the engine, and with the router gone the engine thread stops once it
-/// has run the maintenance they left. This waits for that, up to
+/// has run the maintenance they left and cleared its memory. This waits for that, up to
 /// [`ENGINE_SETTLE_LIMIT`], so the process does not exit under the engine while it zeroes
-/// freed KV. The caller must hold no [`EngineHandle`] of its own by then: the engine
-/// thread runs for as long as one exists.
+/// what it held: for `cleared` ([`EngineHandle::cleared`]), or for the thread's end, whose
+/// executor then cleared as it was dropped. The caller must hold no [`EngineHandle`] of its
+/// own by then: the engine thread runs for as long as one exists.
 pub fn run(
     bind: std::net::SocketAddr,
     router: axum::Router,
     mut engine_stopped: oneshot::Receiver<()>,
+    mut cleared: tokio::sync::watch::Receiver<bool>,
     drain: Arc<Drain>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     on_listening: impl FnOnce(std::net::SocketAddr),
@@ -232,10 +235,16 @@ pub fn run(
             .enable_time()
             .build()
             .map_err(|e| BootError(format!("cannot start the runtime: {}", e.kind())))?;
-        let settled = settle
-            .block_on(async { tokio::time::timeout(ENGINE_SETTLE_LIMIT, engine_stopped).await });
+        let clear = async {
+            // An error is the sender gone with the thread, never having cleared ahead of it.
+            if cleared.wait_for(|cleared| *cleared).await.is_err() {
+                let _ = engine_stopped.await;
+            }
+        };
+        let settled =
+            settle.block_on(async { tokio::time::timeout(ENGINE_SETTLE_LIMIT, clear).await });
         if settled.is_err() {
-            tracing::warn!("the engine did not stop within its limit");
+            tracing::warn!("the engine did not clear its memory within its limit");
         }
     }
     result

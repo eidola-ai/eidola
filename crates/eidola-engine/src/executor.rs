@@ -700,6 +700,16 @@ pub trait Executor {
 
     /// Executes one step.
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError>;
+
+    /// Zeroes everything that can hold request data, for a process about to end, and returns
+    /// whether all of it is zero. Nothing is executed afterwards.
+    ///
+    /// Freeing that memory can take many seconds (a driver's page-locked memory does), and a
+    /// process may end without it, so an executor that frees any like it clears here. `false`
+    /// is the answer of one that clears as it is dropped: whoever asked then waits for that.
+    fn clear(&mut self) -> Result<bool, ExecutorError> {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
