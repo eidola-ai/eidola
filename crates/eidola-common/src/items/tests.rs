@@ -928,7 +928,7 @@ fn an_answer_is_kept_by_format_and_by_what_follows() {
     let keeps = prompt_rules::keeps_answer;
     for (thinks, tools) in [(true, true), (true, false), (false, true), (false, false)] {
         for follows in [Follows::ToolResults, Follows::User] {
-            for format in [F::MimoV26, F::Qwen38, F::Qwen4] {
+            for format in [F::MimoV26, F::Qwen38, F::Qwen4, F::MuseGlimmer15] {
                 assert!(keeps(format, thinks, tools, follows));
             }
             assert_eq!(
@@ -1369,9 +1369,18 @@ fn events_are_exactly_this() {
         (
             Event::ItemStarted {
                 index: 1,
-                item: StartedItem::Message,
+                item: StartedItem::Message { phase: None },
             },
             json!({"type": "item.started", "index": 1, "item": {"type": "message"}}),
+        ),
+        (
+            Event::ItemStarted {
+                index: 1,
+                item: StartedItem::Message {
+                    phase: Some(Phase::Commentary),
+                },
+            },
+            json!({"type": "item.started", "index": 1, "item": {"type": "message", "phase": "commentary"}}),
         ),
         (
             Event::ItemStarted {

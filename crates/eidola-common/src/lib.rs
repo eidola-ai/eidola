@@ -122,7 +122,9 @@
 //!   `N = SAFE_COST_FACTOR_NUM / SAFE_COST_FACTOR_DEN`, so a prompt is never
 //!   charged for fewer than `1 / N` of the tokens it can become: the
 //!   worst-case actual/charged token ratio on the byte term is exactly `N`.
-//!   A model's per-token price is set knowing that.
+//!   A model's per-token price is set knowing that. Words a format adds to every
+//!   prompt are in neither term: Muse Glimmer 1.5's own system message is about
+//!   110 tokens, so a very short prompt of its is charged for fewer than it has.
 
 pub mod architecture;
 pub mod embed;

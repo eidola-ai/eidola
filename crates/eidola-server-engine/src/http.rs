@@ -935,7 +935,7 @@ impl ItemEvents {
             self.answer = Answer::continuing(item, &mut events);
         }
         if let Some(decoder) = &mut self.decoder {
-            self.answer.push(decoder.opening(), &mut events);
+            self.answer.open(decoder, &mut events);
             // It is the request's own text: nothing is generated yet.
             for event in &mut events {
                 if let Event::ItemDelta { output_tokens, .. } = event {

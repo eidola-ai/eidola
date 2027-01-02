@@ -38,7 +38,7 @@ fn text_of(model: &LoadedModel, ids: &[u32]) -> String {
     let mut bytes = Vec::new();
     for id in ids {
         let token = match model.codec() {
-            Codec::Text { tokenizer, .. } => tokenizer.token(*id),
+            Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.token(*id),
             Codec::Qwen4(tokenizer) => tokenizer.token(*id),
         };
         bytes.extend_from_slice(token.expect("a token of the model's").0);
@@ -46,11 +46,12 @@ fn text_of(model: &LoadedModel, ids: &[u32]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The markup of each call in `text`, in either of the forms the formats have.
+/// The markup of each call in `text`, in any of the forms the formats have.
 fn calls(text: &str) -> Vec<&str> {
     let forms = [
         ("<tool_call>", "</tool_call>"),
         ("<｜DSML｜ invoke", "</｜DSML｜ invoke>"),
+        ("<atem:invoke", "</atem:invoke>"),
     ];
     let mut found = Vec::new();
     for (open, close) in forms {
@@ -70,6 +71,7 @@ fn values(call: &str) -> Vec<&str> {
     let forms = [
         ("<parameter=", "</parameter>"),
         ("<｜DSML｜ parameter", "</｜DSML｜ parameter>"),
+        ("<atem:parameter", "</atem:parameter>"),
     ];
     let mut found = Vec::new();
     for (open, close) in forms {

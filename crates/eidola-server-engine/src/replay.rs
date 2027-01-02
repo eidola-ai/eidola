@@ -16,6 +16,9 @@
 //! before that one, which a later request has too: they must come back as well, in the
 //! lengths this request sent them with.
 //!
+//! Muse Glimmer 1.5's answer is checked as the items it is
+//! (`eidola_engine_chat::muse::Answered`), an unfinished one among them.
+//!
 //! **The check is never in the way.** It starts once the engine has finished the request,
 //! whose seat and KV are then another's, and runs on the blocking pool, at most
 //! [`CONCURRENT_CHECKS`] at once, while the answer's frames go on being written. The
@@ -40,6 +43,7 @@ use eidola_common::engine_protocol::ContinueField;
 use eidola_common::items::events::Replay;
 use eidola_common::items::{Content, Item, TokenLengths};
 use eidola_engine_chat::json::Json;
+use eidola_engine_chat::muse::Answered;
 use eidola_engine_chat::replay::{Codec, Lengths, Slot, last_turn, sampled_lengths};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
@@ -92,12 +96,21 @@ struct NotContinued;
 /// What a request keeps for its answer's check.
 pub struct Checked {
     request: AnswerOf,
-    /// The turn the answer is, as it was generated: the prompt's last, which the answer
-    /// continues (its generation header, or for a continuation the message so far), and
-    /// the ids sampled.
-    turn: Vec<u32>,
-    /// How many of them are the prompt's.
-    prompt: usize,
+    sampled: Sampled,
+}
+
+/// An answer as it was generated.
+enum Sampled {
+    /// As the one assistant message it is.
+    Turn {
+        /// The prompt's last turn, which the answer continues (its generation header, or
+        /// for a continuation the message so far), and the ids sampled.
+        turn: Vec<u32>,
+        /// How many of them are the prompt's.
+        prompt: usize,
+    },
+    /// As items.
+    Items(Answered),
 }
 
 impl Checked {
@@ -107,17 +120,28 @@ impl Checked {
         let start = match model.codec() {
             ModelCodec::Text { tokenizer, .. } => last_turn(&**tokenizer, prompt),
             ModelCodec::Qwen4(tokenizer) => last_turn(&**tokenizer, prompt),
+            ModelCodec::Muse(tokenizer) => {
+                return Some(Checked {
+                    request,
+                    sampled: Sampled::Items(Answered::to(tokenizer, prompt)),
+                });
+            }
         }?;
         request.tools.is_ok().then(|| Checked {
             request,
-            turn: prompt[start..].to_vec(),
-            prompt: prompt.len() - start,
+            sampled: Sampled::Turn {
+                turn: prompt[start..].to_vec(),
+                prompt: prompt.len() - start,
+            },
         })
     }
 
     /// The next ids the answer was generated in, its end-of-sequence included.
     pub fn sampled(&mut self, ids: &[u32]) {
-        self.turn.extend_from_slice(ids);
+        match &mut self.sampled {
+            Sampled::Turn { turn, .. } => turn.extend_from_slice(ids),
+            Sampled::Items(answered) => answered.sampled(ids),
+        }
     }
 
     /// The `replay` of the answer, given out as `items`, for the request that has them as
@@ -129,15 +153,25 @@ impl Checked {
         sent_back: SentBack,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Replay> {
-        let Checked {
-            request,
-            turn,
-            prompt,
-        } = self;
+        let Checked { request, sampled } = self;
         let text: usize = items.iter().map(text_bytes).sum();
-        if text > CHECKED_BYTES_PER_TOKEN * (turn.len() + 1024) {
+        let tokens = match &sampled {
+            Sampled::Turn { turn, .. } => turn.len(),
+            Sampled::Items(answered) => answered.len(),
+        };
+        if text > CHECKED_BYTES_PER_TOKEN * (tokens + 1024) {
             return None;
         }
+        let (turn, prompt) = match sampled {
+            Sampled::Turn { turn, prompt } => (turn, prompt),
+            Sampled::Items(answered) => {
+                let ModelCodec::Muse(tokenizer) = model.codec() else {
+                    return None;
+                };
+                let tokens = answered.lengths(tokenizer, &items, cancelled).ok()??;
+                return Some(Replay { tokens });
+            }
+        };
         let continuation = sent_back.continuation(&items).ok()?;
         // A continued message's reasoning is not among them: it is the prompt's, which is
         // not compared. All of a turn with an unfinished item is.

@@ -270,7 +270,7 @@ impl ChatReader {
             index: self.next,
             item: match kind {
                 Text::Reasoning => StartedItem::Reasoning,
-                Text::Said | Text::Refused => StartedItem::Message,
+                Text::Said | Text::Refused => StartedItem::Message { phase: None },
             },
         });
         self.next += 1;

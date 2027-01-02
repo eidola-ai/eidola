@@ -1173,7 +1173,7 @@ pub(super) mod tests {
     }
 
     /// A drafter's weights are named exactly where the model drafts with a model of
-    /// its own, which no architecture does yet.
+    /// its own, as Muse Glimmer 1.5 does.
     #[test]
     fn a_drafters_weights_are_named_exactly_where_needed() {
         let check = |needs, has| drafter_as_needed("DRAFTER_DIR", "M", needs, has);
@@ -1186,9 +1186,16 @@ pub(super) mod tests {
         map.insert(env::DRAFTER_SHA256, "cd".repeat(32));
         let with = parse_map(&map).unwrap();
         for architecture in Architecture::ALL {
-            assert!(!architecture.drafter_is_a_pack());
-            check_drafter("DRAFTER_DIR", architecture, 3, plain.drafter.as_ref()).unwrap();
-            check_drafter("DRAFTER_DIR", architecture, 3, with.drafter.as_ref()).unwrap_err();
+            let own = architecture == Architecture::MuseGlimmer15Dense30B;
+            assert_eq!(architecture.drafter_is_a_pack(), own);
+            for drafts in [0, 3] {
+                let needs = own && drafts > 0;
+                let taken = |drafter: Option<&DrafterWeights>| {
+                    check_drafter("DRAFTER_DIR", architecture, drafts, drafter).is_ok()
+                };
+                assert_eq!(taken(plain.drafter.as_ref()), !needs, "{architecture}");
+                assert_eq!(taken(with.drafter.as_ref()), needs, "{architecture}");
+            }
         }
     }
 

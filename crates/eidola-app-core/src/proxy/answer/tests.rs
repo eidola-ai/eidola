@@ -76,7 +76,7 @@ fn chunks_are_read_as_items_in_the_order_they_came() {
             "0 +th \"th\"",
             "0 +ink \"think\"",
             "0 done",
-            "1 Message \"\"",
+            "1 Message { phase: None } \"\"",
             "1 +hi \"hi\"",
             "1 done",
         ]
@@ -125,7 +125,10 @@ fn a_continuation_starts_with_what_it_goes_on_from() {
     .unwrap();
     let chunks = [delta(json!({"content": "two"})), finish("stop")];
     let (seen, answer) = read(Wire::Chat, Some(&begun), &chunks, true);
-    assert_eq!(seen[1..3], ["0 Message \"one \"", "0 +two \"one two\""]);
+    assert_eq!(
+        seen[1..3],
+        ["0 Message { phase: None } \"one \"", "0 +two \"one two\""]
+    );
     let items = answer.expect("whole").answer.items;
     assert_eq!(items.len(), 1);
     assert_eq!(crate::turn_items::said(&items[0]), Some("one two"));

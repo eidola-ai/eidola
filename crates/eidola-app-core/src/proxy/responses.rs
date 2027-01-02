@@ -972,7 +972,7 @@ impl Writer {
             Event::ItemStarted { index, item } => {
                 let mut out = self.close(items, false);
                 let id = new_id(match item {
-                    StartedItem::Message => "msg",
+                    StartedItem::Message { .. } => "msg",
                     StartedItem::Reasoning => "rs",
                     StartedItem::FunctionCall { .. } => "fc",
                     StartedItem::Unfinished => "",

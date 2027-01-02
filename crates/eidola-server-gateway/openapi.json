@@ -1970,6 +1970,17 @@
               "type"
             ],
             "properties": {
+              "phase": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Phase",
+                    "description": "Its place in its turn, where the model's format says so before the text: a\nmessage whose [`Event::ItemDone`] never came is sent back with it. The same\nas that event's. Absent where only what follows the message says, and of one\nthat the request continues, which the client has."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "type": {
                 "type": "string",
                 "enum": [

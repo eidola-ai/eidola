@@ -169,7 +169,7 @@ fn answer(events: Vec<Event>) -> Value {
 /// The member an item's text is.
 fn text_member(item: &StartedItem) -> &'static str {
     match item {
-        StartedItem::Message | StartedItem::Reasoning | StartedItem::Unfinished => "content",
+        StartedItem::Message { .. } | StartedItem::Reasoning | StartedItem::Unfinished => "content",
         StartedItem::FunctionCall { .. } => "arguments",
     }
 }

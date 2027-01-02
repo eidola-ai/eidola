@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** Nothing is deployed on either executor, and the node offers neither. `eidola_common::architecture::Architecture` has no variant for it: a variant names its prompt format, and the chat layer has none for this model.
+**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on the CPU executor, drafting; it refuses to start one on a GPU. No catalog row or deployment names it.
 
 ## The model
 
@@ -109,12 +109,11 @@ Its host tests run the same planner and, for our own kernels, the same bodies wi
 | `eidola-engine-chat` | `src/muse/`; `tests/muse_*`; `tests/fixtures/muse/` |
 | `eidola-engine-cpu` | `src/muse/`; `tests/muse_*` |
 | `eidola-engine-kernels`, `eidola-engine-cuda` | `csrc/muse_*`; `src/muse/`, `tests/muse_*`, `examples/muse_*`, `scripts/muse_*` |
-| `eidola-server-engine` | the Muse arms of `lib.rs`, `cuda.rs`, `model.rs`, `pipeline.rs` |
+| `eidola-server-engine` | `src/muse.rs` (its prompts and answers); the Muse arms of `lib.rs`, `model.rs`, `pipeline.rs`, `replay.rs` |
 | `models/`, `deploy/engine/` | a catalog row and a deployment |
 
 ## Outstanding work
 
-- The variant, with the chat layer's prompt format.
 - Wider draft caps, for this architecture alone: a deployment drafts at most 8 tokens on the CPU and 3 on CUDA (`Architecture::max_draft_tokens`), and this drafter was trained to draft 15 in one pass. With them, draft steps in its deployment (`DRAFT_STEPS`, `Architecture::draft_follows_load`).
 - A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
 - Serving on a GPU: the node's Muse arm for the CUDA executor, a catalog row and a deployment.

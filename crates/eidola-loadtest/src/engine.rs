@@ -249,7 +249,7 @@ async fn respond(
         let _ = tx
             .send(event(&Event::ItemStarted {
                 index: 0,
-                item: StartedItem::Message,
+                item: StartedItem::Message { phase: None },
             }))
             .await;
         for generated in 1..=output {

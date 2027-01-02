@@ -15,7 +15,8 @@
 //! caller), then the reasoning and tool-call parsers ([`OutputParser::push_text`]).
 //! Qwen4's tokens go to its own parser as ids (`qwen4::OutputParser`), which splits at
 //! the control tokens' ids, through the stop sequences matched over the ids' bytes
-//! ([`TokenStopMatcher`]).
+//! ([`TokenStopMatcher`]). So do Muse Glimmer 1.5's (`crate::muse`), whose parser
+//! gives out items' parts, and whose prompt is rendered from the request's items.
 //!
 //! # Stop sequences
 //!
@@ -35,6 +36,7 @@ use std::sync::Arc;
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
 use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+use eidola_common::items::Item;
 use eidola_common::prompt_rules::{
     self, Conversation, PromptFormat, ReasoningEffort, Thinking, Thinks,
 };
@@ -44,6 +46,7 @@ use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::deepseek::{self, EncodeOptions};
 use eidola_engine_chat::json::Json;
 use eidola_engine_chat::mimo::RenderOptions;
+use eidola_engine_chat::muse::{Begun, Part, Tools};
 use eidola_engine_chat::qwen;
 use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer};
 use eidola_engine_chat::reasoning::ReasoningTokens;
@@ -54,8 +57,9 @@ use eidola_engine_chat::{
 };
 
 use crate::error::ApiError;
-use crate::items::ValidRequest;
+use crate::items::{Chat, ValidRequest, conversation};
 use crate::model::{Codec, LoadedModel, TextPrompt};
+use crate::muse;
 
 /// How a response's tokens are read, by the tokenizer that encoded its prompt.
 #[derive(Debug)]
@@ -71,6 +75,12 @@ pub enum Decoding {
         tokenizer: Arc<Qwen4Tokenizer>,
         thinks: bool,
         tools: Option<ToolSchemas>,
+    },
+    /// Muse Glimmer 1.5: into its parser as ids, from where the prompt ended.
+    Muse {
+        tokenizer: Arc<Tokenizer>,
+        begun: Begun,
+        tools: Option<Tools>,
     },
 }
 
@@ -90,7 +100,7 @@ impl IntoDecoding for Decoding {
 ///
 /// # Panics
 ///
-/// For a Qwen4 model, whose responses are read as ids.
+/// For a Qwen4 or Muse model, whose responses are read as ids.
 impl IntoDecoding for OutputConfig {
     fn into_decoding(self, model: &LoadedModel) -> Decoding {
         match model.codec() {
@@ -98,7 +108,7 @@ impl IntoDecoding for OutputConfig {
                 tokenizer: tokenizer.clone(),
                 output: self,
             },
-            Codec::Qwen4(_) => panic!("a Qwen4 response is read as ids"),
+            Codec::Qwen4(_) | Codec::Muse(_) => panic!("the response is read as ids"),
         }
     }
 }
@@ -116,7 +126,8 @@ pub struct Prepared {
     pub request: Request,
     pub prompt_tokens: u32,
     pub output: Decoding,
-    /// What the prompt ends in the raw text of, for the decoder to go on from.
+    /// What the prompt ends in the raw text of, for the decoder to go on from. Not Muse's,
+    /// whose [`Begun`] has it.
     pub resumed: Option<Resumed>,
     /// The request's stop sequences, for every decoding.
     pub stop: Vec<String>,
@@ -150,11 +161,20 @@ pub fn prepare(
 /// client reads before it pays. Its renderer never refuses what this accepts
 /// (`tests/prompt_rules.rs` holds the two to one verdict both ways).
 pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiError> {
+    check_messages(model, req, &crate::items::chat_messages(&req.items))
+}
+
+/// [`check_format`] of `messages`, which `req`'s items say.
+fn check_messages(
+    model: &LoadedModel,
+    req: &ValidRequest,
+    messages: &[Json],
+) -> Result<(), ApiError> {
     let conversation = Conversation {
-        messages: req.messages.as_array().unwrap_or_default(),
+        messages,
         tools: req.tools.as_ref(),
         continuation: req.continuation,
-        unfinished: req.unfinished.is_some(),
+        unfinished: req.ends_unfinished(),
     };
     let format = model.codec().format();
     prompt_rules::check(format, &conversation)
@@ -180,11 +200,43 @@ pub fn prepare_checked(
     id: RequestId,
     req: ValidRequest,
 ) -> Result<Prepared, ApiError> {
+    prepare_as(model, salts, max_model_len, id, req, conversation)
+}
+
+/// [`prepare`], of chat `messages` in place of `req`'s items, for the formats written for
+/// them. Public for the property test that holds the two to one prompt.
+#[doc(hidden)]
+pub fn prepare_messages(
+    model: &LoadedModel,
+    salts: &SaltDeriver,
+    max_model_len: u32,
+    id: RequestId,
+    req: ValidRequest,
+    messages: Json,
+) -> Result<Prepared, ApiError> {
+    check_messages(model, &req, messages.as_array().unwrap_or_default())?;
+    prepare_as(model, salts, max_model_len, id, req, |items| Chat {
+        messages,
+        turns: Vec::new(),
+        unfinished: conversation(items).unfinished,
+    })
+}
+
+/// [`prepare_checked`], the items made the messages and lengths a chat format takes by
+/// `conversation`.
+fn prepare_as(
+    model: &LoadedModel,
+    salts: &SaltDeriver,
+    max_model_len: u32,
+    id: RequestId,
+    req: ValidRequest,
+    conversation: impl FnOnce(Vec<Item>) -> Chat,
+) -> Result<Prepared, ApiError> {
     // The setting the format renders: what `check_format` accepted.
     let thinks = prompt_rules::thinking(model.codec().format(), thinking_of(&req))
         .map_err(|refusal| ApiError::invalid(refusal.to_string()))?;
     let ValidRequest {
-        messages,
+        items,
         tools,
         parse_tools,
         max_output_tokens,
@@ -196,9 +248,7 @@ pub fn prepare_checked(
         stop,
         cache_key,
         continuation,
-        unfinished,
         cached_prefix,
-        turns,
         ..
     } = req;
     let defaults = model.defaults();
@@ -216,44 +266,65 @@ pub fn prepare_checked(
     };
     drop(cache_key);
 
-    // An unfinished item follows the reasoning, as the content does.
-    let within = continuation.or(unfinished.as_ref().map(|_| ContinueField::Content));
-    let resumes = resumes_from(model.codec().format(), &messages, within, thinks);
-    let after_calls = messages
-        .as_array()
-        .and_then(|all| all.last())
-        .is_some_and(|m| {
-            m.get("tool_calls")
-                .and_then(Json::as_array)
-                .is_some_and(|calls| !calls.is_empty())
-        });
-    let raw = unfinished.as_deref();
-
     // Only the template's own text becomes control tokens: one spelled by the
     // request's data is encoded as the text it is.
     let limit = max_model_len as usize;
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     // Qwen4's prompts report the spans earlier turns generated, which an engine that
     // chunks prompt spans runs serially (`eidola_engine::span`).
-    let (tokens, generated_spans, output) = match model.codec() {
+    let fits = |tokens: Option<Vec<u32>>| {
+        // The window refusal precedes any cached-prefix budget refusal. A caller
+        // cannot make this prompt fit by retrying without its declaration.
+        tokens.ok_or_else(|| ApiError::ContextLengthExceeded(format!(
+            "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
+        )))
+    };
+    let (tokens, generated_spans, output, asked, resumed) = match model.codec() {
+        Codec::Muse(tokenizer) => {
+            let (prompt, tools) = muse::render(&items, tools.as_ref(), parse_tools, thinks)?;
+            let continues =
+                continuation.is_some() || matches!(items.last(), Some(Item::Unfinished { .. }));
+            drop(items);
+            let tokens = fits(
+                tokenizer
+                    .encode_runs_as_sampled(&prompt.prompt, &prompt.lengths, limit)
+                    .map_err(invalid)?,
+            )?;
+            let output = Decoding::Muse {
+                tokenizer: tokenizer.clone(),
+                begun: Begun::after(tokenizer, &prompt, &tokens),
+                tools,
+            };
+            let asked = muse::asked_by(tokenizer, &tokens, continues);
+            (tokens, Vec::new(), output, asked, None)
+        }
         Codec::Qwen4(tokenizer) => {
+            let chat = conversation(items);
+            let goes_on = GoesOn::from(PromptFormat::Qwen4, &chat, continuation, thinks);
+            let raw = chat.unfinished.as_deref();
             let (prompt, tools) =
-                render_qwen4(messages, tools, parse_tools, continuation, raw, thinks)?;
+                render_qwen4(chat.messages, tools, parse_tools, continuation, raw, thinks)?;
             let output = Decoding::Qwen4 {
                 tokenizer: tokenizer.clone(),
                 // A continued answer's prompt has closed its reasoning.
-                thinks: prompt.effort().thinks() && within != Some(ContinueField::Content),
+                thinks: prompt.effort().thinks() && goes_on.within != Some(ContinueField::Content),
                 tools,
             };
-            match tokenizer
-                .encode_prompt_as_sampled(&prompt, &turns, limit)
+            let (tokens, spans) = tokenizer
+                .encode_prompt_as_sampled(&prompt, &chat.turns, limit)
                 .map_err(invalid)?
-            {
-                Some((tokens, spans)) => (Some(tokens), spans, output),
-                None => (None, Vec::new(), output),
-            }
+                .unzip();
+            let tokens = fits(tokens)?;
+            let asked = (goes_on.asked)
+                .and_then(|(answer, continued)| asked_by(&**tokenizer, &tokens, answer, continued));
+            let resumed = goes_on.resumed(chat.unfinished);
+            (tokens, spans.unwrap_or_default(), output, asked, resumed)
         }
         Codec::Text { tokenizer, prompt } => {
+            let chat = conversation(items);
+            let goes_on = GoesOn::from(model.codec().format(), &chat, continuation, thinks);
+            let raw = chat.unfinished.as_deref();
+            let messages = chat.messages;
             let (prompt, output) = match prompt {
                 TextPrompt::DeepSeek => {
                     render_deepseek(messages, tools, parse_tools, continuation, raw, thinks)?
@@ -266,27 +337,22 @@ pub fn prepare_checked(
                     render_qwen(template, messages, tools, parse_tools, continuation, thinks)?
                 }
             };
-            let tokens = tokenizer
-                .encode_prompt_as_sampled(&prompt, &turns, limit)
-                .map_err(invalid)?;
+            let tokens = fits(
+                tokenizer
+                    .encode_prompt_as_sampled(&prompt, &chat.turns, limit)
+                    .map_err(invalid)?,
+            )?;
             let output = Decoding::Text {
                 tokenizer: tokenizer.clone(),
                 output,
             };
-            (tokens, Vec::new(), output)
+            let asked = (goes_on.asked)
+                .and_then(|(answer, continued)| asked_by(&**tokenizer, &tokens, answer, continued));
+            let resumed = goes_on.resumed(chat.unfinished);
+            (tokens, Vec::new(), output, asked, resumed)
         }
     };
-    // The window refusal precedes any cached-prefix budget refusal. A caller
-    // cannot make this prompt fit by retrying without its declaration.
-    let tokens = tokens
-        .ok_or_else(|| ApiError::ContextLengthExceeded(format!(
-            "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
-        )))?;
     let prompt_tokens = tokens.len() as u32;
-    let resumed = resumes.and_then(|(answer, continued)| match model.codec() {
-        Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continued),
-        Codec::Text { tokenizer, .. } => asked_by(&**tokenizer, &tokens, answer, continued),
-    });
     // The declaration prices the prompt at `cached_tokens + new_tokens` at most: a longer
     // one is refused here, before the engine sees it.
     if cached_prefix.is_some_and(|p| u64::from(prompt_tokens) > p.prompt_limit()) {
@@ -311,15 +377,52 @@ pub fn prepare_checked(
             cache,
             required_cached_tokens: cached_prefix.map_or(0, |p| p.cached_tokens),
             generated_spans,
-            resumed_prompt_tokens: resumed.map_or(0, |tokens| tokens as u32),
+            resumed_prompt_tokens: asked.map_or(0, |tokens| tokens as u32),
         },
         prompt_tokens,
         output,
-        resumed: unfinished.map(|raw| Resumed { raw, after_calls }),
+        resumed,
         stop,
         window_bound,
         declared: cached_prefix.is_some(),
     })
+}
+
+/// What a chat format's prompt goes on with, where its last message is not whole.
+struct GoesOn {
+    /// The field it ends inside or, for an unfinished item, after: an unfinished item
+    /// follows the reasoning, as the content does.
+    within: Option<ContinueField>,
+    /// The answer a later request goes on from the prompt of ([`resumes_from`]).
+    asked: Option<(usize, Option<&'static str>)>,
+    /// The last message has a finished call.
+    after_calls: bool,
+}
+
+impl GoesOn {
+    fn from(
+        format: PromptFormat,
+        chat: &Chat,
+        continuation: Option<ContinueField>,
+        thinks: Option<Thinks>,
+    ) -> GoesOn {
+        let unfinished = chat.unfinished.as_ref().map(|_| ContinueField::Content);
+        let within = continuation.or(unfinished);
+        let last = chat.messages.as_array().and_then(|all| all.last());
+        let calls = last.and_then(|last| last.get("tool_calls"));
+        GoesOn {
+            within,
+            asked: resumes_from(format, &chat.messages, within, thinks),
+            after_calls: (calls.and_then(Json::as_array)).is_some_and(|calls| !calls.is_empty()),
+        }
+    }
+
+    fn resumed(&self, unfinished: Option<String>) -> Option<Resumed> {
+        unfinished.map(|raw| Resumed {
+            raw,
+            after_calls: self.after_calls,
+        })
+    }
 }
 
 /// The answer whose prompt a later request goes on from instead of from this one, counted
@@ -362,6 +465,8 @@ fn answer_header(format: PromptFormat, reasons: bool) -> &'static str {
         (PromptFormat::MimoV26 | PromptFormat::Qwen4, false) => "<think></think>",
         (PromptFormat::DeepSeekV41, false) => "</think>",
         (PromptFormat::Qwen38 | PromptFormat::Qwen35, false) => "<think>\n\n</think>\n\n",
+        // Rendered from items, which `muse::asked_by` reads.
+        (PromptFormat::MuseGlimmer15, _) => "",
     }
 }
 
@@ -707,11 +812,11 @@ pub enum RenderedAnswer {
     Qwen4(qwen4::Qwen4Prompt),
 }
 
-/// Renders `messages`, which end with an answer, as a prompt of `model`'s that holds the
-/// answer does, with the same `tools` and thinking setting: as an earlier turn, nothing
-/// after it; or, with a `continuation`, as the last, open at the end of that field, or with
-/// the raw text of an `unfinished` item after it, which is what [`prepare`] renders for a
-/// request that continues it.
+/// Renders a chat format's `messages`, which end with an answer, as a prompt of `model`'s
+/// that holds the answer does, with the same `tools` and thinking setting: as an earlier
+/// turn, nothing after it; or, with a `continuation`, as the last, open at the end of that
+/// field, or with the raw text of an `unfinished` item after it, which is what [`prepare`]
+/// renders for a request that continues it.
 pub fn render_answer(
     model: &LoadedModel,
     messages: Json,
@@ -742,6 +847,7 @@ pub fn render_answer(
             };
             RenderedAnswer::Qwen4(prompt.map_err(invalid)?)
         }
+        Codec::Muse(_) => return Err(ApiError::Internal("an answer of items is no message")),
         Codec::Text { prompt, .. } => RenderedAnswer::Text(
             match prompt {
                 TextPrompt::DeepSeek => {
@@ -792,7 +898,10 @@ pub fn random_id(prefix: &str) -> String {
 /// What one batch of engine tokens turned into.
 #[derive(Debug, Default)]
 pub struct Step {
+    /// What a chat format's answer says.
     pub delta: ChatDelta,
+    /// What an answer of items says, in order.
+    pub parts: Vec<Part>,
     /// Set when the response is complete (by the engine, or by a stop sequence here).
     pub finish: Option<FinishReason>,
     /// A stop sequence matched: the caller must cancel the engine request.
@@ -825,8 +934,8 @@ pub struct Decoder {
     window_bound: bool,
     /// A step has said [`Step::not_continuable`].
     severed: bool,
-    /// What the raw text it goes on from gave out ([`Self::resuming`]).
-    opening: ChatDelta,
+    /// What the raw text it goes on from gave out.
+    opening: Step,
     reading: Reading,
 }
 
@@ -834,6 +943,7 @@ pub struct Decoder {
 enum Reading {
     Text(Box<TextReading>),
     Qwen4(Box<Qwen4Reading>),
+    Muse(Box<muse::Reading>),
 }
 
 /// Qwen4's reading: its parser, fed ids through the stop sequences.
@@ -862,7 +972,8 @@ struct TextReading {
 }
 
 const NOT_TAKEN: ApiError = ApiError::Internal("the format takes no unfinished item");
-const UNKNOWN_TOKEN: ApiError = ApiError::Internal("the engine produced an unknown token");
+pub(crate) const UNKNOWN_TOKEN: ApiError =
+    ApiError::Internal("the engine produced an unknown token");
 
 impl Decoder {
     /// A decoder of `output`'s kind, ending the response at the first of `stop`
@@ -877,6 +988,7 @@ impl Decoder {
         call_prefix: String,
     ) -> Self {
         let ids = PrefixedCallIds(call_prefix);
+        let mut opening = Step::default();
         let reading = match output.into_decoding(&model) {
             Decoding::Qwen4 {
                 tokenizer,
@@ -890,6 +1002,15 @@ impl Decoder {
                 parsed: 0,
                 reasoning: 0,
             })),
+            Decoding::Muse {
+                tokenizer,
+                begun,
+                tools,
+            } => {
+                let mut reading = muse::Reading::new(tokenizer, begun, tools, stop, ids);
+                opening.parts = reading.opening();
+                Reading::Muse(Box::new(reading))
+            }
             Decoding::Text { tokenizer, output } => Reading::Text(Box::new(TextReading {
                 tokenizer,
                 decoded: 0,
@@ -904,7 +1025,7 @@ impl Decoder {
             done: false,
             window_bound: false,
             severed: false,
-            opening: ChatDelta::default(),
+            opening,
             reading,
         }
     }
@@ -912,12 +1033,14 @@ impl Decoder {
     /// The answer goes on from `resumed`, which is read before anything new.
     pub fn resuming(mut self, resumed: Option<Resumed>) -> Self {
         if let Some(Resumed { raw, after_calls }) = resumed {
-            self.opening = match &mut self.reading {
+            self.opening.delta = match &mut self.reading {
                 Reading::Text(text) => {
                     text.decoded = raw.len();
                     text.parser.resume(&raw, after_calls)
                 }
                 Reading::Qwen4(qwen4) => qwen4.parser.resume(&raw, after_calls),
+                // Its `Begun` has the raw text.
+                Reading::Muse(_) => return self,
             };
         }
         self
@@ -925,7 +1048,7 @@ impl Decoder {
 
     /// What the answer starts with, before its first step: of an unfinished item that is
     /// no beginning of a call, the text it is.
-    pub fn opening(&mut self) -> ChatDelta {
+    pub fn opening(&mut self) -> Step {
         std::mem::take(&mut self.opening)
     }
 
@@ -961,7 +1084,8 @@ impl Decoder {
     /// Of [`Self::completion_tokens`], those sampled inside the reasoning: its
     /// delimiters included, never a token of the answer or of a tool call
     /// (`eidola_engine_chat::reasoning::ReasoningTokens` for text formats,
-    /// `qwen4::OutputParser::in_reasoning` for Qwen4). Every token when the
+    /// `qwen4::OutputParser::in_reasoning` for Qwen4,
+    /// `muse::OutputParser::reasoning_tokens` for Muse). Every token when the
     /// output ends inside the reasoning. While the response runs, a token whose
     /// text is held back undecided (a possible delimiter, a possible stop
     /// sequence) is counted once decided; the count is exact once finished.
@@ -970,6 +1094,7 @@ impl Decoder {
         match &self.reading {
             Reading::Text(text) => text.reasoning.count(),
             Reading::Qwen4(qwen4) => qwen4.reasoning,
+            Reading::Muse(muse) => muse.reasoning_tokens(),
         }
     }
 
@@ -982,6 +1107,7 @@ impl Decoder {
         let mut step = match &mut self.reading {
             Reading::Text(text) => text.push(completion_tokens, tokens, finish)?,
             Reading::Qwen4(qwen4) => qwen4.push(completion_tokens, tokens, finish)?,
+            Reading::Muse(muse) => muse.push(completion_tokens, tokens, finish)?,
         };
         let severed = self.reading.is_severed();
         step.not_continuable = severed && !std::mem::replace(&mut self.severed, severed);
@@ -1005,6 +1131,7 @@ impl Reading {
         match self {
             Reading::Text(text) => text.parser.is_severed(),
             Reading::Qwen4(qwen4) => qwen4.parser.is_severed(),
+            Reading::Muse(muse) => muse.is_severed(),
         }
     }
 
@@ -1013,6 +1140,7 @@ impl Reading {
         match self {
             Reading::Text(text) => text.parser.resumes_exactly(),
             Reading::Qwen4(qwen4) => qwen4.parser.resumes_exactly(),
+            Reading::Muse(muse) => muse.resumes_exactly(),
         }
     }
 
@@ -1021,12 +1149,13 @@ impl Reading {
         match self {
             Reading::Text(text) => text.parser.unfinished(),
             Reading::Qwen4(qwen4) => qwen4.parser.unfinished(),
+            Reading::Muse(muse) => muse.unfinished(),
         }
     }
 }
 
 /// The parser's ending for the engine's.
-fn finish_cause(f: EngineFinish) -> Result<StopCause, ApiError> {
+pub(crate) fn finish_cause(f: EngineFinish) -> Result<StopCause, ApiError> {
     Ok(match f {
         EngineFinish::Stop => StopCause::EndOfSequence,
         // Out of KV memory reads as `length` on the wire, never continuable: a

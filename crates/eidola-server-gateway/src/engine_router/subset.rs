@@ -189,19 +189,59 @@ mod tests {
         );
         let message = refusal(on(&later_system, Architecture::Qwen35Dense2B));
         assert!(message.contains("system message only first"), "{message}");
-        // Every format takes a stop sequence and any reasoning effort.
+        // Every format takes a stop sequence and any reasoning effort, but one that
+        // always reasons.
         for architecture in Architecture::ALL {
-            for extra in [
-                "",
-                r#","stop":"x""#,
-                r#","reasoning_effort":"none""#,
-                r#","reasoning_effort":"low""#,
-            ] {
-                assert!(
-                    on(&request(extra), architecture).is_ok(),
-                    "{architecture:?} {extra}"
-                );
+            let taken = |extra| on(&request(extra), architecture).is_ok();
+            for extra in ["", r#","stop":"x""#, r#","reasoning_effort":"low""#] {
+                assert!(taken(extra), "{architecture:?} {extra}");
             }
+            assert_eq!(
+                taken(r#","reasoning_effort":"none""#),
+                architecture.prompt_format().can_go_without_reasoning(),
+                "{architecture:?}"
+            );
+        }
+    }
+
+    /// What Muse Glimmer 1.5's prompts cannot say is refused here, before any spend, and
+    /// what an answer of its own left unfinished is not.
+    #[test]
+    fn what_muse_cannot_render_is_refused() {
+        let muse = Architecture::MuseGlimmer15Dense30B;
+        let tool = |name: &str| format!(r#","tools":[{{"type":"function","name":"{name}"}}]"#);
+        let none = || r#","reasoning_effort":"none""#.to_string();
+        let two = r#","tools":[{"type":"function","name":"n.f"},{"type":"function","namespace":"n","name":"f"}]"#;
+        let call = |arguments: &str| {
+            format!(
+                r#"{ASKS},{{"type":"function_call","call_id":"c","name":"f","arguments":"{arguments}"}},{{"type":"function_call_output","call_id":"c","output":"r"}}"#
+            )
+        };
+        let unfinished = format!(r#"{ASKS},{{"type":"unfinished","content":" to=f<|message|>"}}"#);
+        for (input, extra, reason) in [
+            (ASKS, none(), "low"),
+            (ASKS, tool("self"), "its own"),
+            (ASKS, tool("a b"), "one word"),
+            (ASKS, two.to_string(), "the name of another"),
+            (&call("[1]"), tool("f"), "encodes an object"),
+            (&unfinished, none(), "low"),
+        ] {
+            let message = refusal(on(&holding(input, &extra), muse));
+            assert!(message.contains(reason), "{input} {extra}: {message}");
+        }
+        for (input, extra) in [
+            (ASKS, tool("f")),
+            (ASKS, r#","reasoning_effort":"xhigh""#.to_string()),
+            (&call(r#"{\"a\":1}"#), tool("f")),
+            (&unfinished, tool("f")),
+        ] {
+            let taken = on(&holding(input, &extra), muse);
+            assert!(taken.is_ok(), "{input} {extra}: {taken:?}");
+        }
+        for architecture in Architecture::ALL {
+            let taken = on(&holding(&unfinished, ""), architecture).is_ok();
+            let takes = architecture.prompt_format().continues_unfinished();
+            assert_eq!(taken, takes, "{architecture:?}");
         }
     }
 
