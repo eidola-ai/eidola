@@ -1,0 +1,22 @@
+[package]
+name = "eidola-engine-image"
+# Never the release version: a server image links this crate, and its
+# bytes must not move with a client-only release
+# (scripts/check-server-crate-versions.py).
+version = "0.0.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-only"
+
+# It reads untrusted files inside the enclave, with no dependency.
+[dependencies]
+
+[dev-dependencies]
+hex = "0.4"
+# The encoder whose files a client rewrites into the accepted form.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"

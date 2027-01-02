@@ -36,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ENGINES = frozenset((
     "eidola-engine", "eidola-engine-model", "eidola-engine-chat",
+    "eidola-engine-image",
     "eidola-engine-cpu", "eidola-engine-kernels", "eidola-engine-cuda",
     "eidola-server-engine",
 ))

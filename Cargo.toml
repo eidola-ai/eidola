@@ -86,6 +86,11 @@ opt-level = 3
 [profile.dev.package.eidola-engine]
 opt-level = 3
 
+# The image decoder's tests read some eighty thousand damaged files: 38 s at
+# opt-level 0 (M4 Max).
+[profile.dev.package.eidola-engine-image]
+opt-level = 3
+
 # P-384 scalar multiplication runs in this crate's own (non-generic) code, so
 # every gateway, account service and client test that issues or spends a
 # credential pays for it at this crate's opt-level.

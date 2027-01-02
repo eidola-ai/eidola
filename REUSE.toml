@@ -31,6 +31,7 @@ path = [
     "crates/eidola-engine/**",
     "crates/eidola-engine-model/**",
     "crates/eidola-engine-chat/**",
+    "crates/eidola-engine-image/**",
     "crates/eidola-engine-kernels/**",
     "crates/eidola-engine-cpu/**",
     "crates/eidola-engine-cuda/**",

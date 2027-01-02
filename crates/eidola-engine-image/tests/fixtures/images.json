@@ -1,0 +1,193 @@
+{
+ "meta": {
+  "numpy": "2.6.0",
+  "pillow": "13.1.0",
+  "libjpeg_turbo": "3.2.2",
+  "torch": "2.16.0",
+  "torchvision": "0.29.2",
+  "transformers": "5.28.0.dev0",
+  "transformers_commit": "bca8e2bce57fcb10b418a54c37b8585d35449c16"
+ },
+ "cases": [
+  {
+   "name": "one",
+   "width": 1,
+   "height": 1,
+   "pixels": "00bd082ff52ce8ccc6a52d4125f2dee2bdcba05656a126473b4bae15cb68ae1d",
+   "patches": {
+    "qwen": {
+     "rows": 8,
+     "columns": 8,
+     "values": "665c650771b6ac3649f93c9286b20b64a623311d3ca935dacd89d91c8328be5e"
+    },
+    "muse": {
+     "rows": 1,
+     "columns": 1,
+     "values": "85bc2e0a2bd0e4d105d1cbe85b5ffdc60a1fe7858f66dd93ab8b5f47f94fd449"
+    }
+   }
+  },
+  {
+   "name": "block",
+   "width": 8,
+   "height": 8,
+   "pixels": "1890fa7fd6b19dc4b6da5934192012927618cddd91a2c7e834acab27c67ccb56",
+   "patches": {
+    "qwen": {
+     "rows": 8,
+     "columns": 8,
+     "values": "9082054ea555de2a58b9cd70500928acaf4e156eaf1266bd50d7129fe0d9e40e"
+    },
+    "muse": {
+     "rows": 1,
+     "columns": 1,
+     "values": "1725cd7472e584daf24515920b87e0cd541823d52524e70a9befc765e43444c8"
+    }
+   }
+  },
+  {
+   "name": "noise",
+   "width": 61,
+   "height": 47,
+   "pixels": "41cd4715a6a5275589a04c33564a385d380e36fb0730a864758f6a9baf591005",
+   "patches": {
+    "qwen": {
+     "rows": 8,
+     "columns": 10,
+     "values": "77897a0fa4cc993a0a2c5ccac8d1af5a9d37a929c61803dcc6fdca9525b9b042"
+    },
+    "muse": {
+     "rows": 2,
+     "columns": 3,
+     "values": "0d08a117943456f6aaaca5c3d3a90214e93a34b2cd3742faa7b0db347c3ae853"
+    }
+   }
+  },
+  {
+   "name": "coarse",
+   "width": 64,
+   "height": 64,
+   "pixels": "ce4bde3dc8f6b49248e915a703695684b0295b0bc4daf947c4f0059aed54c960",
+   "patches": {
+    "qwen": {
+     "rows": 8,
+     "columns": 8,
+     "values": "357e5b521a320bd5ecc6aa66a408795858fbd739c858117f1e7f8118587458fd"
+    },
+    "muse": {
+     "rows": 3,
+     "columns": 3,
+     "values": "4580fe04d46a2dac0c5a4f0d1e48c57dc3c7efaf827351eabf6d29b1b7837c9b"
+    }
+   }
+  },
+  {
+   "name": "tall",
+   "width": 3,
+   "height": 600,
+   "pixels": "cf3b6af30a827f6b408a29474417582d4b4e9c471e811ea3de94068c77a143c2",
+   "patches": {
+    "qwen": {
+     "rows": 114,
+     "columns": 1,
+     "values": "fe50b835886cf8c177b30a70f12dd37e9b30cdf21fa1af9b60bca91c9e230cb1"
+    },
+    "muse": {
+     "rows": 22,
+     "columns": 1,
+     "values": "6ab790d1197f604233a25b37a0955c52f96239a145015be2e0b407e2a2945d37"
+    }
+   }
+  },
+  {
+   "name": "wide",
+   "width": 600,
+   "height": 3,
+   "pixels": "9cadb70d3a13e145ead9219af8f156e87390426ef76584b26de7dee74f864c9b",
+   "patches": {
+    "qwen": {
+     "rows": 1,
+     "columns": 114,
+     "values": "dd2166abf32af0dc3fd35e31df233cd801ea6fe4190a9743e18f899be6585ef7"
+    },
+    "muse": {
+     "rows": 1,
+     "columns": 22,
+     "values": "d5e695fd9a439bdacaf82aee02ce04180c07c683e10e14a32cd869e942a01e98"
+    }
+   }
+  },
+  {
+   "name": "square",
+   "width": 64,
+   "height": 64,
+   "pixels": "1f73b00af49be351a199f6bce911a60e6a8a095cbe1dec7f47d0a5920b27c1e0",
+   "patches": {
+    "qwen": {
+     "rows": 8,
+     "columns": 8,
+     "values": "628fb0491160587d6cb5c04e80d1e7918368cbec6cf3ae8431a9647d621646e4"
+    },
+    "muse": {
+     "rows": 3,
+     "columns": 3,
+     "values": "c8561f28cd837712db33ef5c5234c79d8811e8691089cfdf44577a77ba128aa4"
+    }
+   }
+  },
+  {
+   "name": "odd",
+   "width": 333,
+   "height": 251,
+   "pixels": "321b48776ed800fd9a0ed2025fb05e7c5c5a21b61bca668864581248651e381e",
+   "patches": {
+    "qwen": {
+     "rows": 8,
+     "columns": 10,
+     "values": "be829fa4885b875d1320aeff60ca4a236619acb5ac67858469309ed8f57d4865"
+    },
+    "muse": {
+     "rows": 9,
+     "columns": 12,
+     "values": "06cfc356afa94c100e417833e5d00e91d3ac3a6a64e0f52d81f0dcabaefccc4f"
+    }
+   }
+  },
+  {
+   "name": "exact",
+   "width": 448,
+   "height": 224,
+   "pixels": "402eab9b34327fd72f4dd55d4f55a3d056f79b519bce2578f89c5b02af42d1de",
+   "patches": {
+    "qwen": {
+     "rows": 7,
+     "columns": 14,
+     "values": "e2699e212d47dc8d10feb4869a10ab9568c60e969237de614b42e595d5a074b8"
+    },
+    "muse": {
+     "rows": 8,
+     "columns": 16,
+     "values": "0ae380792eb79c69091016536f0e80666824b09fcd80cc53c75576baa9bd51c8"
+    }
+   }
+  },
+  {
+   "name": "screen",
+   "width": 1920,
+   "height": 1080,
+   "pixels": "e3e655f735036d8bf0899c3d048bd95ac9cb73e8e27e8288c740dd8b42bf6f92",
+   "patches": {
+    "qwen": {
+     "rows": 34,
+     "columns": 60,
+     "values": "8714fa8b9b195a6241dd655682698a06b54eb5d5479d20b108877382abfacef8"
+    },
+    "muse": {
+     "rows": 39,
+     "columns": 69,
+     "values": "f77a4b6e34bfe90c2fc12c4e104b4fa9862e2d8f124f69766531b8105c69749d"
+    }
+   }
+  }
+ ]
+}
