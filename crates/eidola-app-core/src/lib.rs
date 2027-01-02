@@ -1979,7 +1979,24 @@ impl ModelInfo {
     /// What `effort` renders as on this model, whether or not it is one of
     /// [`Self::reasoning_choices`]; `None` where a turn sends none.
     pub fn reasoning_label(&self, effort: ReasoningEffort) -> Option<ReasoningLabel> {
-        ReasoningLabel::of(self.prompt_format()?, effort)
+        let format = self.prompt_format()?;
+        ReasoningLabel::of(format, effort_on(Some(format), effort))
+    }
+}
+
+/// The setting a turn sends for a participant set to `effort`: that, but the
+/// least reasoning `format` has where it was set to none and the model always
+/// reasons, which refuses `none`. A participant keeps its setting when its
+/// model is changed.
+fn effort_on(
+    format: Option<eidola_common::prompt_rules::PromptFormat>,
+    effort: ReasoningEffort,
+) -> ReasoningEffort {
+    match format {
+        Some(format) if effort == ReasoningEffort::None && !format.can_go_without_reasoning() => {
+            eidola_common::prompt_rules::offered_efforts(format)[0]
+        }
+        _ => effort,
     }
 }
 
@@ -19554,7 +19571,8 @@ impl TurnPrep {
     }
 
     /// The `reasoning_effort` this round's request carries: the turn's
-    /// ([`Self::reasoning_effort`]), except where it cannot apply.
+    /// ([`Self::reasoning_effort`]) as its model takes it ([`effort_on`]), except
+    /// where it cannot apply.
     fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
         // A continuation carries the setting its answer began under: MiMo's
         // template renders none on a continuation (its prompt ends inside the
@@ -19567,6 +19585,7 @@ impl TurnPrep {
         let continues_reasoning = self.context.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
+            .map(|effort| effort_on(self.route.prompt_format(), effort))
             .filter(|effort| !(continues_reasoning && *effort == ReasoningEffort::None))
             .map(|effort| serde_json::Value::from(effort.as_str()))
     }
@@ -26016,6 +26035,17 @@ mod tests {
             model(Some("Qwen35Dense2B")).reasoning_choices(),
             [(E::None, L::Off), (E::Medium, L::On)]
         );
+        let muse = model(Some("MuseGlimmer15Dense30B"));
+        assert_eq!(
+            muse.reasoning_choices(),
+            [
+                (E::Low, L::Low),
+                (E::Medium, L::Medium),
+                (E::High, L::High),
+                (E::Xhigh, L::ExtraHigh),
+            ]
+        );
+        assert_eq!(muse.reasoning_label(E::None), Some(L::Low), "as it is sent");
         assert_eq!(
             model(Some("Qwen38Dense27B")).reasoning_label(E::High),
             Some(L::ExtraHigh)

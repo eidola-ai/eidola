@@ -555,9 +555,14 @@ impl Reader {
 
     fn start(&mut self, started: StartedItem, index: u32) -> Result<(), AppError> {
         if index == 0 && self.resumes {
-            return match (self.items.last(), started) {
-                (Some(Item::Message { .. }), StartedItem::Message { .. })
-                | (Some(Item::Reasoning { .. }), StartedItem::Reasoning) => Ok(()),
+            return match (self.items.last_mut(), started) {
+                (Some(Item::Message { phase, .. }), StartedItem::Message { phase: gave }) => {
+                    if gave.is_some() {
+                        *phase = gave;
+                    }
+                    Ok(())
+                }
+                (Some(Item::Reasoning { .. }), StartedItem::Reasoning) => Ok(()),
                 _ => Err(unusable(
                     "it does not go on from where the last one stopped",
                 )),
@@ -572,10 +577,12 @@ impl Reader {
                 });
                 return Ok(());
             }
-            StartedItem::Message { .. } => Item::Message {
+            // Kept from here on, so that a message whose stream is lost is sent
+            // back as what it was.
+            StartedItem::Message { phase } => Item::Message {
                 role: Role::Assistant,
                 content: Content::Text(String::new()),
-                phase: None,
+                phase,
                 status: None,
                 tokens: None,
             },
@@ -667,7 +674,7 @@ pub(crate) fn strip_header(items: &mut [Item], first: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use eidola_common::items::TokenLengths;
+    use eidola_common::items::{Phase, TokenLengths};
     use serde_json::json;
 
     use super::*;
@@ -746,6 +753,53 @@ mod tests {
         }
         let events = [created("n"), done(json!({}))];
         assert!(read(&[], &events).unwrap_err().contains("another model"));
+    }
+
+    /// **A message is what its start said it is**, its end not having come: where its
+    /// stream is lost, where it goes on with one the request sent, and where the
+    /// start says it of one sent without. An end that says it has the last word.
+    #[test]
+    fn a_message_keeps_the_phase_it_started_with() {
+        let phase = |item: &Item| match item {
+            Item::Message { phase, .. } => *phase,
+            _ => panic!("{item:?}"),
+        };
+        let aside = || json!({"type": "message", "phase": "commentary"});
+        let begun = |phase| {
+            incomplete(Item::Message {
+                role: Role::Assistant,
+                content: Content::Text("So ".into()),
+                phase,
+                status: None,
+                tokens: None,
+            })
+        };
+        let said = Some(Phase::Commentary);
+        for (sent, start, want) in [
+            (vec![], aside(), said),
+            (vec![], message(), None),
+            (vec![begun(said)], message(), said),
+            (vec![begun(None)], aside(), said),
+        ] {
+            let mut reader = Reader::new(&sent, "m", 100_000);
+            for event in [created("m"), started(0, start), delta(0, "far")] {
+                reader.read(&event);
+            }
+            let kept = reader.dropped();
+            assert_eq!(kept.items.len(), 1);
+            assert_eq!(phase(&kept.items[0]), want, "{sent:?}");
+        }
+        let mut last = closed(0);
+        last["phase"] = "final_answer".into();
+        let events = [
+            created("m"),
+            started(0, aside()),
+            delta(0, "a"),
+            last,
+            done(json!({})),
+        ];
+        let answer = read(&[], &events).unwrap();
+        assert_eq!(phase(&answer.items[0]), Some(Phase::FinalAnswer));
     }
 
     #[test]
