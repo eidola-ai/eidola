@@ -18,7 +18,7 @@ use eidola_server_engine::config::{ExecutorKind, WeightsStorage, env};
 use eidola_server_engine::model::LoadedModel;
 use serde_json::{Value, json};
 
-use super::{DevModel, TOKEN, boot_without_swap, config_from, fixture};
+use super::{DevModel, MUSE_MODEL_ID, TOKEN, boot_without_swap, config_from, fixture};
 
 pub const LONG_TEXT: &str = "The quick brown fox jumps over the lazy dog while the five boxing \
     wizards jump quickly, and a wizard's job is to vex chumps quickly in fog. Pack my box \
@@ -169,14 +169,24 @@ pub fn engine_greedy<E: Executor>(
 
 /// A copy of `model`'s directory without the file `without`.
 pub fn copy_of(model: &DevModel, without: Option<&str>) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    for entry in std::fs::read_dir(model.dir()).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        if !name.starts_with('.') && Some(name.as_str()) != without {
-            std::fs::copy(entry.path(), tmp.path().join(&name)).unwrap();
+    fn copy(from: &std::path::Path, to: &std::path::Path, without: Option<&str>) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let to = to.join(name);
+            if name.starts_with('.') || Some(name) == without {
+                continue;
+            }
+            if path.is_dir() {
+                std::fs::create_dir(&to).unwrap();
+                copy(&path, &to, None);
+            } else {
+                std::fs::copy(&path, &to).unwrap();
+            }
         }
     }
+    let tmp = tempfile::tempdir().unwrap();
+    copy(model.dir(), tmp.path(), without);
     tmp
 }
 
@@ -316,8 +326,14 @@ pub fn boot_verifies_the_weights(model: &DevModel) {
 /// What the model's executor cannot run is refused at boot, never panicking on the
 /// engine thread: a host tier, and a length past the model's positions.
 pub fn boot_refuses_a_host_tier_and_a_length_past_the_positions(model: &DevModel) {
-    let e = start_refused(model, &[(env::KV_HOST_BYTES, "1048576")]);
-    assert!(e.contains("host tier"), "{e}");
+    // Muse's has one, and refuses one too small to use.
+    let muse = model.id == MUSE_MODEL_ID;
+    let (bytes, needle) = match muse {
+        true => ("4096", "does not hold one conversation"),
+        false => ("1048576", "host tier"),
+    };
+    let e = start_refused(model, &[(env::KV_HOST_BYTES, bytes)]);
+    assert!(e.contains(needle), "{e}");
     let past = (model.loaded().max_positions() + 1).to_string();
     let e = start_refused(model, &[(env::MAX_MODEL_LEN, &past)]);
     assert!(e.contains("max_position_embeddings"), "{e}");

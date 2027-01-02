@@ -7,7 +7,8 @@
 //! The requests are generated where the formats differ: tool definitions and replayed
 //! tool calls with nested, odd or doubly encoded arguments, role orders and system
 //! placement, whitespace-only, `null` and split content, reasoning, stop sequences and
-//! continuations. Each runs through the node's own parse (`items::parse_request`), then
+//! continuations. The one refusal a renderer does not share is of a tool's name that no
+//! call could carry ([`uncallable`]). Each runs through the node's own parse (`items::parse_request`), then
 //! [`pipeline::check_format`] and the renderer and tokenizer behind it
 //! ([`pipeline::prepare_checked`]). `PROPTEST_CASES` sets the cases per format (256 by
 //! default).
@@ -110,6 +111,13 @@ fn with_unfinished(body: &str, raw: &str) -> String {
     body.to_string()
 }
 
+/// A refusal of a tool that Muse Glimmer 1.5 would be told of and could never call: by its
+/// name alone, since the renderer writes any.
+fn uncallable(refusal: &ApiError) -> bool {
+    matches!(refusal, ApiError::InvalidRequest(message)
+        if message.contains("this model calls a tool by a name of one word"))
+}
+
 /// Holds `model`'s renderer to the rules: on every [`edges`] body, then on generated
 /// requests, each as it is and ending in an unfinished item.
 fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
@@ -156,6 +164,9 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
                 continue;
             };
             unfinished[usize::from(rules.is_ok())].fetch_add(1, Ordering::Relaxed);
+            if rules.as_ref().is_err_and(uncallable) {
+                continue;
+            }
             prop_assert_eq!(
                 rules.is_ok(),
                 rendered.is_ok(),
@@ -172,6 +183,9 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
         subset.fetch_add(1, Ordering::Relaxed);
         if rules.is_ok() {
             accepted.fetch_add(1, Ordering::Relaxed);
+        }
+        if rules.as_ref().is_err_and(uncallable) {
+            return Ok(());
         }
         prop_assert_eq!(
             rules.is_ok(),
@@ -220,6 +234,11 @@ fn qwen4_renders_exactly_what_the_rules_accept() {
     holds(common::qwen4_loaded(), PromptFormat::Qwen4);
 }
 
+#[test]
+fn muse_renders_exactly_what_the_rules_accept() {
+    holds(common::MUSE.loaded(), PromptFormat::MuseGlimmer15);
+}
+
 /// A reference's own thinking keyword arguments: `enable_thinking`, and its
 /// `reasoning_effort` as its template or encoder spells it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -244,6 +263,7 @@ fn reference_tokens(model: &LoadedModel, input: &ChatInput, kwargs: Kwargs) -> O
             let prompt = qwen4::encode(input, &options).ok()?;
             return tokenizer.encode_prompt(&prompt, usize::MAX).unwrap();
         }
+        Codec::Muse(_) => panic!("rendered from items"),
     };
     let prompt = match prompt {
         TextPrompt::Qwen(template) => {

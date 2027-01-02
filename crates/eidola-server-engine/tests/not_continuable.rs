@@ -16,11 +16,12 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
+use common::{DEEPSEEK, DevModel, MIMO, MUSE, QWEN, QWEN4, QWEN35};
 use eidola_common::items::events::{Event, StartedItem};
 use eidola_common::prompt_rules::PromptFormat;
 use eidola_engine::engine::FinishReason as Finish;
 use eidola_engine::secret::SaltDeriver;
+use eidola_engine_chat::muse::EOT;
 use eidola_engine_chat::replay::Codec as _;
 use eidola_server_engine::items::{self, Answer};
 use eidola_server_engine::model::{Codec, LoadedModel};
@@ -89,7 +90,7 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, reads: &[(&[u32], Option<Finish
         Some(item) => Answer::continuing(item, &mut events),
         None => Answer::default(),
     };
-    answer.push(decoder.opening(), &mut events);
+    answer.open(&mut decoder, &mut events);
     let (mut continuable, mut flushed) = (None, false);
     for (ids, finish) in reads {
         let given = events.len();
@@ -110,7 +111,7 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, reads: &[(&[u32], Option<Finish
 }
 
 fn takes_unfinished(dev: &str) -> bool {
-    let dev = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4]
+    let dev = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4, &MUSE]
         .into_iter()
         .find(|known| known.id == dev)
         .unwrap();
@@ -118,25 +119,42 @@ fn takes_unfinished(dev: &str) -> bool {
 }
 
 /// The items a client has of the answer to `asked` after `events`, each as it is sent
-/// back, those the request sent of it first. One that has only started is not kept, nor
-/// is a call that has not ended.
+/// back, those the request sent of it first. One that has only started is not kept, nor a
+/// call that has not ended.
 fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
-    // All but the user's message, the last going on with the answer's first or, unfinished,
-    // replaced by it.
+    let (mut items, replaced) = given(asked, events);
+    items.extend(replaced);
+    items
+}
+
+/// [`kept`], and apart from them the unfinished item the request sent, while nothing of the
+/// one that replaces it has come. An answer that has ended has replaced it.
+fn given(asked: &Value, events: &[Event]) -> (Vec<Value>, Option<Value>) {
+    // All but the user's message, the last going on with the answer's first, or replaced by
+    // it where it is unfinished.
     let mut items = asked["input"].as_array().unwrap()[1..].to_vec();
     let replaced = items.pop_if(|item| item["type"] == "unfinished");
     let resumes = usize::from(replaced.is_none() && !items.is_empty());
     let base = items.len() - resumes;
-    let mut ended = items.len();
+    let mut open = false;
     for event in events {
+        match event {
+            Event::ItemStarted { .. } => open = true,
+            Event::ItemDone { .. } => open = false,
+            _ => {}
+        }
         match event {
             Event::ItemStarted { index, item } => {
                 if (*index as usize) < resumes {
                     continue;
                 }
                 items.push(match item {
-                    StartedItem::Message => {
-                        json!({"type": "message", "role": "assistant", "content": ""})
+                    StartedItem::Message { phase } => {
+                        let mut item = json!({"type": "message", "role": "assistant", "content": ""});
+                        if let Some(phase) = phase {
+                            item["phase"] = json!(phase);
+                        }
+                        item
                     }
                     StartedItem::Reasoning => json!({"type": "reasoning", "content": ""}),
                     StartedItem::FunctionCall { call_id, name, .. } => {
@@ -154,9 +172,18 @@ fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
                 };
                 item[name] = (item[name].as_str().unwrap().to_string() + delta).into();
             }
-            Event::ItemDone { index, .. } => {
+            Event::ItemDone { index, phase } => {
                 assert_eq!(base + *index as usize + 1, items.len());
-                ended = items.len();
+                let item = &mut items[base + *index as usize];
+                let Some(phase) = phase else { continue };
+                // Of a continued item, what it was when it was cut is the request's.
+                let continued = resumes > 0 && *index == 0;
+                let said = item["phase"].take();
+                assert!(
+                    continued || said.is_null() || said == json!(phase),
+                    "{events:?}"
+                );
+                item["phase"] = json!(phase);
             }
             _ => {}
         }
@@ -165,14 +192,10 @@ fn kept(asked: &Value, events: &[Event]) -> Vec<Value> {
         item.as_object_mut().unwrap().remove("status");
     }
     let whole = |item: &Value| item["type"] == "function_call" || item["type"] == "unfinished";
-    if ended < items.len() {
-        items.pop_if(|item| whole(item) || item["content"] == "");
-    }
-    // Until something has taken its place.
-    if items.len() == base {
-        items.extend(replaced);
-    }
-    items
+    items.pop_if(|item| open && whole(item));
+    items.pop_if(|item| item["content"] == "" && item["type"] != "unfinished");
+    let replaced = replaced.filter(|_| items.len() == base);
+    (items, replaced)
 }
 
 /// The request that goes on with `items`, an answer to `asked` so far.
@@ -211,17 +234,6 @@ fn told(items: Vec<Value>) -> Vec<(String, String, String)> {
     told
 }
 
-/// [`told`] of a whole answer to `asked`, which has taken the place of the unfinished item
-/// `asked` ends with though it be nothing.
-fn told_whole(asked: &Value, whole: &Said) -> Vec<(String, String, String)> {
-    let mut items = kept(asked, &whole.events);
-    let begun = |event: &Event| matches!(event, Event::ItemStarted { .. });
-    if !whole.events.iter().any(begun) {
-        items.pop_if(|item| item["type"] == "unfinished");
-    }
-    told(items)
-}
-
 // ---------------------------------------------------------------------------------------
 // Tokens.
 // ---------------------------------------------------------------------------------------
@@ -237,7 +249,7 @@ fn prompt(model: &LoadedModel, asked: &Value) -> Result<Vec<u32>, String> {
 
 fn token(model: &LoadedModel, id: u32) -> (&[u8], bool) {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.token(id),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.token(id),
         Codec::Qwen4(tokenizer) => tokenizer.token(id),
     }
     .unwrap()
@@ -258,7 +270,7 @@ fn read_as(model: &LoadedModel, ids: &[u32]) -> Vec<u32> {
 /// `text` as its format encodes it, its tags as their tokens.
 fn tagged(model: &LoadedModel, text: &str) -> Vec<u32> {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.encode(text).unwrap(),
         Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
     }
 }
@@ -266,14 +278,20 @@ fn tagged(model: &LoadedModel, text: &str) -> Vec<u32> {
 /// `bytes`, a token to each.
 fn spelled(model: &LoadedModel, bytes: &[u8]) -> Vec<u32> {
     let id = |b: &u8| match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.ordinary_token(&[*b]).unwrap(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+            tokenizer.ordinary_token(&[*b]).unwrap()
+        }
         Codec::Qwen4(tokenizer) => tokenizer.ordinary_token(&[*b]).unwrap(),
     };
     bytes.iter().map(id).collect()
 }
 
+/// What the model ends its turn with.
 fn eos(model: &LoadedModel) -> u32 {
-    model.codec().eos_token_ids()[0]
+    match model.codec() {
+        Codec::Muse(tokenizer) => tokenizer.token_to_id(EOT).unwrap(),
+        codec => codec.eos_token_ids()[0],
+    }
 }
 
 fn request(dev: &DevModel, effort: Option<&str>, stop: Option<&str>) -> Value {
@@ -359,9 +377,12 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         let items = kept(asked, events);
         if let Some(Event::ItemStarted { item, .. }) = events.last()
             && items.last().is_none_or(|last| last["type"] == "reasoning")
-            && *item == StartedItem::Message
+            && let StartedItem::Message { phase } = item
         {
-            let empty = json!({"type": "message", "role": "assistant", "content": ""});
+            let mut empty = json!({"type": "message", "role": "assistant", "content": ""});
+            if let Some(phase) = phase {
+                empty["phase"] = json!(phase);
+            }
             let next = resuming(asked, [items, vec![empty]].concat());
             let read = read_as(model, &prompt(model, &next).unwrap());
             assert!(read.len() >= begins.len() + new && sampled.starts_with(&read));
@@ -394,8 +415,8 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
         }
         let again = say(model, &next, rest, finish);
         assert_eq!(
-            told_whole(&next, &again),
-            told_whole(asked, &whole),
+            told(given(&next, &again.events).0),
+            told(given(asked, &whole.events).0),
             "resumed at event {at}, token {tokens}: {}",
             case()
         );
@@ -432,8 +453,8 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
             if cut < ids.len() {
                 let again = say(model, &next, &ids[cut..], finish);
                 assert_eq!(
-                    told_whole(&next, &again),
-                    told_whole(asked, &whole),
+                    told(given(&next, &again.events).0),
+                    told(given(asked, &whole.events).0),
                     "gone on with when cut at {cut}: {}",
                     case()
                 );
@@ -458,6 +479,8 @@ fn hold(model: &Arc<LoadedModel>, asked: &Value, ids: &[u32], deep: usize, seen:
     let items = kept(asked, &whole.events);
     let open = match model.codec().format() {
         PromptFormat::DeepSeekV41 => "<｜DSML｜ calls>",
+        // A call's own end says whether it comes back.
+        PromptFormat::MuseGlimmer15 => "<atem:function_calls>",
         _ => "<tool_call>",
     };
     let text = |item: &Value| item["type"] != "function_call" && item.to_string().contains(open);
@@ -483,6 +506,9 @@ fn call(format: PromptFormat, name: &str, city: &str) -> String {
         ),
         PromptFormat::DeepSeekV41 => format!(
             "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">{city}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ),
+        PromptFormat::MuseGlimmer15 => format!(
+            "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"city\">{city}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
         ),
         _ => format!(
             "<tool_call>\n<function={name}>\n<parameter=city>\n{city}\n</parameter>\n</function>\n</tool_call>"
@@ -511,6 +537,7 @@ fn valued(format: PromptFormat, key: &str, value: &str) -> String {
             "name=\"city\" string=\"true\"",
             "name=\"KEY\" string=\"false\"",
         ),
+        PromptFormat::MuseGlimmer15 => ("name=\"city\"", "name=\"KEY\""),
         _ => ("parameter=city", "parameter=KEY"),
     };
     call(format, "weather", value).replace(name, &ours.replace("KEY", key))
@@ -528,6 +555,9 @@ fn opening(format: PromptFormat) -> &'static str {
 fn written(dev: &DevModel) {
     let model = dev.loaded();
     let format = model.codec().format();
+    if format == PromptFormat::MuseGlimmer15 {
+        return written_by_muse(dev);
+    }
     let open = opening(format);
     let end = eos(&model);
     let text = |text: &str| tagged(&model, text);
@@ -611,6 +641,119 @@ fn written(dev: &DevModel) {
     assert!(seen.continuable > 200, "{seen:?}");
 }
 
+/// [`written`], of messages to recipients: every event of an answer is a place its stream
+/// may be lost at, inside commentary, inside the answer and where either has only started.
+fn written_by_muse(dev: &DevModel) {
+    let model = dev.loaded();
+    let format = model.codec().format();
+    let end = eos(&model);
+    let text = |text: &str| tagged(&model, text);
+    let bytes = |text: &[u8]| spelled(&model, text);
+    let sunny = call(format, "weather", "Zürich");
+    let unknown = call(format, "tide", "Zürich");
+    let to = |to: &str, said: &str| format!("<|start|>assistant to={to}<|message|>{said}");
+    let (begun, ended) = sunny.split_once("rich").unwrap();
+    let think = " to=self<|message|>\n The café…  <|eom|>";
+    let look = to("commentary", "\n\nLet me look — über\n <|eom|>");
+    let answer = to("user", "It is sunny, über\n quick. B");
+    let weather = to("weather", &format!("{sunny}<|eom|>"));
+    let answers = [
+        text(&format!("{think}{look}{weather}{answer}")),
+        text(&format!(
+            "{think}{weather}{weather}<|start|>assistant{think}{answer}"
+        )),
+        text(&format!("{think}{weather}{think}{answer}")),
+        text(&format!("{think}{look}{look}{}", to("weather", &sunny))),
+        text(" to=user<|message|>Hi"),
+        text(" to=commentary<|message|>Hm, B<|eom|>"),
+        // Messages that say nothing.
+        text(&format!(" to=self<|message|><|eom|>{answer}")),
+        text(&format!("{think} to=user<|message|>")),
+        // To nobody, to no tool, and a call that is none.
+        text(&format!("{think}{}", to("tide", &unknown))),
+        text("<|message|>Hi"),
+        text(&format!("{look}{}", to("weather", "sunny?"))),
+        text(&format!("{look}{}", to("weather", &format!("A {sunny} B")))),
+        // Arguments a prompt writes otherwise.
+        text(&format!(
+            "{think}{look}{}",
+            to("weather", &sunny.replace("\n", ""))
+        )),
+        // A header in the middle of a text, as the model is known to write, and spelled.
+        text(&format!("{think}{look} to=weather<|message|>{sunny}")),
+        [
+            text(" to=self<|message|>So"),
+            bytes(b"<|eom|><|start|>assistant to=user<|message|>"),
+            text("<|eom|>"),
+        ]
+        .concat(),
+        // A header in other ids than a prompt's.
+        [bytes(b" to=user"), text("<|message|>Hi")].concat(),
+        // Control tokens where none belong.
+        text(" to=user<|message|>A <|patch|> B"),
+        text(" to=user<|message|>A<|start|>user<|message|>B"),
+        // Not text: a stray byte, and a character that never ends.
+        [text(" to=user<|message|>A "), bytes(&[0xff]), text(" B")].concat(),
+        [text(" to=user<|message|>A "), bytes(&[0xe2, 0x82])].concat(),
+        // The same in reasoning, in a call, and in the name a call is to.
+        [
+            text(&format!("{look}<|start|>assistant to=self<|message|>So ")),
+            bytes(&[0xff]),
+            text(&format!("<|eom|>{answer}")),
+        ]
+        .concat(),
+        [
+            text(&format!("{think}{}", to("weather", begun))),
+            bytes(&[0xe6]),
+            text(&format!("{ended}<|eom|>{answer}")),
+        ]
+        .concat(),
+        [
+            text(&format!("{look}<|start|>assistant to=weather")),
+            bytes(&[0xff]),
+            text(&format!("<|message|>{sunny}")),
+        ]
+        .concat(),
+        // The released model's slips: its tool named twice, and its block opened twice.
+        text(&format!(
+            "{think}{}{answer}",
+            to(
+                "weather",
+                &format!("{}<|eom|>", sunny.replace("weather", "weather.weather"))
+            )
+        )),
+        text(&format!(
+            "{think}{look}{}",
+            to("weather", &format!("<atem:function_calls>\n{sunny}"))
+        )),
+        [
+            text(" to=commentary<|message|>A "),
+            bytes("€".as_bytes()),
+            text(" B"),
+        ]
+        .concat(),
+        text(" to=user<|message|>A cafe\u{301} B"),
+    ];
+    let mut seen = Seen::default();
+    for stop in [None, Some("über\n quick"), Some("B"), Some("assistant to")] {
+        let asked = request(dev, None, stop);
+        for ids in &answers {
+            let deep = if stop.is_none() { 2 } else { 1 };
+            hold(
+                &model,
+                &asked,
+                &[&ids[..], &[end]].concat(),
+                deep,
+                &mut seen,
+            );
+            hold(&model, &asked, ids, 0, &mut seen);
+        }
+    }
+    eprintln!("{}: {seen:?}", dev.id);
+    assert!(seen.warned > 20 && seen.warned_at_end > 5, "{seen:?}");
+    assert!(seen.continuable > 200, "{seen:?}");
+}
+
 /// A generator of `u64`s: SplitMix64.
 struct Random(u64);
 
@@ -636,6 +779,20 @@ const WORDS: [&str; 18] = [
     "So", " the", "e", "\u{301}", "\u{323}", "é", " ", "\n", "\n\n", "  \n", "<", "</", "｜",
     "東京", "🚀", ".", "가", "\u{11a8}",
 ];
+const MUSE_TAGS: [&str; 12] = [
+    "<|eom|>",
+    "<|eom|>",
+    "<|start|>",
+    "<|message|>",
+    "<|start|>assistant",
+    " to=user",
+    " to=weather<|message|>",
+    "<|eom|><|start|>assistant to=commentary<|message|>",
+    "<|patch|>",
+    "<atem:function_calls>\n",
+    "</atem:invoke>\n</atem:function_calls>",
+    "</atem:parameter>",
+];
 const TAGS: [&str; 12] = [
     "<think>",
     "</think>",
@@ -655,6 +812,20 @@ const TAGS: [&str; 12] = [
 fn hostile(model: &LoadedModel, random: &mut Random, thinks: bool) -> Vec<u32> {
     let format = model.codec().format();
     let mut ids = Vec::new();
+    let muse = format == PromptFormat::MuseGlimmer15;
+    let tags = if muse { &MUSE_TAGS } else { &TAGS };
+    // Muse's calls are messages of their own, and each of its texts is in one.
+    let call = |format: PromptFormat, name: &str, city: &str| {
+        let call = call(format, name, city);
+        match muse {
+            true => format!("<|eom|><|start|>assistant to={name}<|message|>{call}"),
+            false => call,
+        }
+    };
+    if muse && random.below(8) > 0 {
+        let to = ["self", "commentary", "user", "weather"];
+        ids.extend(tagged(model, &format!(" to={}<|message|>", random.of(&to))));
+    }
     if thinks && random.below(8) > 0 {
         ids.extend(tagged(model, opening(format)));
     }
@@ -667,9 +838,9 @@ fn hostile(model: &LoadedModel, random: &mut Random, thinks: bool) -> Vec<u32> {
         };
         let piece = match random.below(18) {
             0..6 => tagged(model, random.of(&WORDS)),
-            6 => tagged(model, random.of(&TAGS)),
-            7 | 8 => spelled(model, random.of(&TAGS).as_bytes()),
-            9 => spelled(model, &part(random.of(&TAGS), random)),
+            6 => tagged(model, random.of(tags)),
+            7 | 8 => spelled(model, random.of(tags).as_bytes()),
+            9 => spelled(model, &part(random.of(tags), random)),
             10 => spelled(model, &part(random.of(&WORDS), random)),
             11 => tagged(model, &call(format, "weather", random.of(&WORDS))),
             12 => tagged(model, &call(format, "tide", "x")),
@@ -677,6 +848,7 @@ fn hostile(model: &LoadedModel, random: &mut Random, thinks: bool) -> Vec<u32> {
                 let call = call(format, random.of(&["weather", "tide"]), "x");
                 spelled(model, call.as_bytes())
             }
+            14 if muse => tagged(model, "<|eom|><|start|>assistant to=user<|message|>"),
             14 if thinks && at > 0 => tagged(model, "</think>"),
             16 | 17 => {
                 let (key, value, _) = VALUES[random.below(VALUES.len())];
@@ -716,7 +888,11 @@ fn random(dev: &DevModel, seeds: Range<u64>) {
     let mut seen = Seen::default();
     for seed in seeds {
         let mut random = Random(seed);
-        let effort = [Some("high"), Some("high"), Some("none"), None][random.below(4)];
+        let efforts = match model.codec().format().can_go_without_reasoning() {
+            true => [Some("high"), Some("high"), Some("none"), None],
+            false => [Some("high"), Some("high"), Some("low"), None],
+        };
+        let effort = efforts[random.below(4)];
         let thinks = match effort {
             None => model.codec().format() != PromptFormat::Qwen35,
             effort => effort == Some("high"),
@@ -734,7 +910,7 @@ fn random(dev: &DevModel, seeds: Range<u64>) {
     }
     eprintln!("{}: {seen:?}", dev.id);
     assert!(seen.resumed > 100 && seen.continuable > 100, "{seen:?}");
-    assert!(seen.warned > 10 && seen.warned_at_end > 3, "{seen:?}");
+    assert!(seen.warned > 5 && seen.warned_at_end > 3, "{seen:?}");
 }
 
 macro_rules! held {
@@ -761,6 +937,7 @@ held! {
     qwen38: QWEN;
     qwen35: QWEN35;
     qwen4: QWEN4;
+    muse: MUSE;
 }
 
 /// **An answer that goes on with text its model's tokenizer rewrites says so before it

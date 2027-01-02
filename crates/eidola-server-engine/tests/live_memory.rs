@@ -61,7 +61,7 @@ static MEASUREMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 type Load = fn() -> Arc<LoadedModel>;
 
 /// Every served format's dev model and the architecture whose shape budgets it.
-fn models() -> [(&'static str, Load, Architecture); 5] {
+fn models() -> [(&'static str, Load, Architecture); 6] {
     [
         ("mimo", common::loaded, Architecture::MimoV26Flash),
         (
@@ -72,6 +72,11 @@ fn models() -> [(&'static str, Load, Architecture); 5] {
         ("qwen", common::qwen_loaded, Architecture::Qwen38Dense27B),
         ("qwen35", common::qwen35_loaded, Architecture::Qwen35Dense2B),
         ("qwen4", common::qwen4_loaded, Architecture::Qwen4Moe35BA3B),
+        (
+            "muse",
+            || common::MUSE.loaded(),
+            Architecture::MuseGlimmer15Dense30B,
+        ),
     ]
 }
 
@@ -91,7 +96,7 @@ fn ordinary_tokens(model: &LoadedModel) -> Vec<(u32, Vec<u8>)> {
             .map_while(|id| tokenizer.token_bytes(id).map(|b| (id, b.to_vec())))
             .filter(|(id, _)| !tokenizer.is_special(*id))
             .collect(),
-        Codec::Text { tokenizer: t, .. } => (0..t.vocab_size() as u32)
+        Codec::Text { tokenizer: t, .. } | Codec::Muse(t) => (0..t.vocab_size() as u32)
             .filter(|&id| !t.is_added(id))
             .filter_map(|id| t.token_bytes(id).map(|b| (id, b.to_vec())))
             .collect(),
@@ -148,9 +153,20 @@ fn call_opening(name: &str, model: &LoadedModel) -> Vec<u32> {
             "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n<｜DSML｜ parameter name=\"cmd\" string=\"true\">"
         }
         "mimo" => "</think><tool_call><function=run><parameter=cmd>",
+        "muse" => {
+            " to=run<|message|><atem:function_calls>\n<atem:invoke name=\"run\">\n<atem:parameter name=\"cmd\">"
+        }
         _ => "</think>\n\n<tool_call>\n<function=run>\n<parameter=cmd>\n",
     };
     encode(model, text)
+}
+
+/// The ids that open a message, after the reasoning.
+fn message_opening(name: &str, model: &LoadedModel) -> Vec<u32> {
+    match name {
+        "muse" => encode(model, " to=user<|message|>"),
+        _ => encode(model, "</think>"),
+    }
 }
 
 /// The ids that close that call.
@@ -158,6 +174,7 @@ fn call_closing(name: &str, model: &LoadedModel) -> Vec<u32> {
     let text = match name {
         "deepseek" => "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
         "mimo" => "</parameter></function></tool_call>",
+        "muse" => "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
         _ => "\n</parameter>\n</function>\n</tool_call>",
     };
     encode(model, text)
@@ -166,7 +183,7 @@ fn call_closing(name: &str, model: &LoadedModel) -> Vec<u32> {
 fn encode(model: &LoadedModel, text: &str) -> Vec<u32> {
     match model.codec() {
         Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
-        Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.encode(text).unwrap(),
     }
 }
 
@@ -186,7 +203,7 @@ fn output_peaks(n_text_bytes: usize) {
                 ("plain", Vec::new(), Vec::new(), EngineFinish::Length),
                 (
                     "content",
-                    encode(&model, "</think>"),
+                    message_opening(name, &model),
                     Vec::new(),
                     EngineFinish::Length,
                 ),
@@ -251,8 +268,7 @@ fn item_output(
         let last = i + 1 == ids.len();
         let mut events = Vec::new();
         checked.sampled(&[*id]);
-        let step = decoder.push(&[*id], last.then_some(finish)).unwrap();
-        answer.push(step.delta, &mut events);
+        (answer.read(&mut decoder, &[*id], last.then_some(finish), &mut events)).unwrap();
         if last {
             answer.finish(&mut events);
         }
@@ -317,7 +333,9 @@ fn dense_answer(model: &LoadedModel, asked: &str, tokens: usize, split: bool) ->
         .strip_prefix(&prompt(asked)[..])
         .expect("the turn is kept");
     let eos = match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids().to_vec(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+            tokenizer.eos_token_ids().to_vec()
+        }
         Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids().to_vec(),
     };
     let end = turn.iter().position(|id| eos.contains(id)).unwrap();

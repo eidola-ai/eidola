@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use common::as_items::{Unsayable, given, items_request, strings_for_arguments};
 use common::conversations::{self, put_right};
-use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
+use common::{DEEPSEEK, DevModel, MIMO, MUSE, QWEN, QWEN4, QWEN35};
 use eidola_common::engine_protocol::{ContinueField, SubsetError};
 use eidola_common::items::TokenLengths;
 use eidola_common::pricing::{Prompt, PromptTier, TokenPricing, TokenRates};
@@ -23,9 +23,10 @@ use eidola_common::prompt_rules::{self, PromptFormat, ReasoningEffort, Thinking,
 use eidola_common::{SAFE_COST_FACTOR_DEN, SAFE_COST_FACTOR_NUM};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::json::{self as chat_json, Json};
+use eidola_server_engine::error::ApiError;
 use eidola_server_engine::items::{self, ValidRequest};
 use eidola_server_engine::model::LoadedModel;
-use eidola_server_engine::pipeline;
+use eidola_server_engine::pipeline::{self, Prepared};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
@@ -34,18 +35,39 @@ use serde_json::{Value, json};
 fn rendered(
     model: &LoadedModel,
     salts: &SaltDeriver,
-    request: Result<ValidRequest, eidola_server_engine::error::ApiError>,
+    request: Result<ValidRequest, ApiError>,
 ) -> Result<(Vec<u32>, Vec<std::ops::Range<u32>>), String> {
-    request
-        .and_then(|request| pipeline::prepare(model, salts, 1 << 24, 1, request))
+    outcome(request.and_then(|request| pipeline::prepare(model, salts, 1 << 24, 1, request)))
+}
+
+/// What the conversation of `messages` renders to, or how it is refused.
+fn rendered_messages(
+    model: &LoadedModel,
+    salts: &SaltDeriver,
+    (request, messages): (ValidRequest, Json),
+) -> Result<(Vec<u32>, Vec<std::ops::Range<u32>>), String> {
+    outcome(pipeline::prepare_messages(
+        model,
+        salts,
+        1 << 24,
+        1,
+        request,
+        messages,
+    ))
+}
+
+fn outcome(
+    prepared: Result<Prepared, ApiError>,
+) -> Result<(Vec<u32>, Vec<std::ops::Range<u32>>), String> {
+    prepared
         .map(|prepared| (prepared.request.prompt, prepared.request.generated_spans))
         .map_err(|e| format!("{e:?}"))
 }
 
-/// The request that is the conversation `body` asks about, its messages given to the
-/// renderer as they are. `None` where no request may ask it, whatever its
+/// The request of the conversation `body` asks about, and its messages, which are given to
+/// the renderer as they are. `None` where no request may ask it, whatever its
 /// messages: its effort is no level, or a tool asks for structured outputs.
-fn as_messages(body: &str) -> Option<ValidRequest> {
+fn as_messages(body: &str) -> Option<(ValidRequest, Json)> {
     let asked = chat_json::parse(body).unwrap();
     let text = |name: &str| given(&asked, name).and_then(Json::as_str);
     let tools = given(&asked, "tools").filter(|_| text("tool_choice") != Some("none"));
@@ -59,8 +81,8 @@ fn as_messages(body: &str) -> Option<ValidRequest> {
         Some(effort) => Some(ReasoningEffort::parse(effort)?),
         None => None,
     };
-    Some(ValidRequest {
-        messages: asked.get("messages").unwrap().clone(),
+    let request = ValidRequest {
+        items: Vec::new(),
         parse_tools: tools
             .and_then(Json::as_array)
             .is_some_and(|tools| !tools.is_empty()),
@@ -84,11 +106,10 @@ fn as_messages(body: &str) -> Option<ValidRequest> {
             }
             Some(_) => Some(ContinueField::Content),
         },
-        unfinished: None,
         cached_prefix: None,
         reasoning_effort,
-        turns: Vec::new(),
-    })
+    };
+    Some((request, asked.get("messages").unwrap().clone()))
 }
 
 /// An effort that is `format`'s own level, which its template reasons at where it is
@@ -111,8 +132,36 @@ fn own_effort(format: PromptFormat) -> ReasoningEffort {
         .expect("an effort that is the format's own")
 }
 
+/// The items requests of Muse's fixtures, which are items themselves.
+fn muse_fixture_requests() -> Vec<(String, String)> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../eidola-engine-chat/tests/fixtures/muse/encoding_cases.json");
+    let corpus: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let cases = corpus["cases"].as_array().unwrap().iter();
+    let requests = cases.map(|case| {
+        let mut request = json!({"model": "m", "input": case["items"]});
+        if let Some(tools) = case["tools"].as_str() {
+            let mut tools: Vec<Value> = serde_json::from_str(tools).unwrap();
+            for tool in &mut tools {
+                let tool = tool.as_object_mut().unwrap();
+                let Some(Value::Object(function)) = tool.remove("function") else {
+                    panic!("a tool that is no function");
+                };
+                tool.extend(function);
+            }
+            request["tools"] = tools.into();
+        }
+        if let Some(effort) = case["effort"].as_str() {
+            request["reasoning_effort"] = effort.into();
+        }
+        let name = case["name"].as_str().unwrap().to_string();
+        (name, request.to_string())
+    });
+    requests.collect()
+}
+
 /// The conversations of `format`'s fixtures as their templates take them, arguments written as
-/// the strings a client sends, each once.
+/// the strings a client sends, each once; none of a format's that is written for items.
 fn fixture_bodies(format: PromptFormat) -> Vec<(String, String)> {
     let (dir, file) = match format {
         PromptFormat::MimoV26 => ("mimo", "template_cases.json"),
@@ -120,6 +169,7 @@ fn fixture_bodies(format: PromptFormat) -> Vec<(String, String)> {
         PromptFormat::Qwen38 => ("qwen", "template_cases.json"),
         PromptFormat::Qwen35 => ("qwen35", "template_cases.json"),
         PromptFormat::Qwen4 => ("qwen4", "encoding_cases.json"),
+        PromptFormat::MuseGlimmer15 => return Vec::new(),
     };
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../eidola-engine-chat/tests/fixtures")
@@ -199,7 +249,7 @@ fn compare(
         tally.refused_alike += 1;
         return None;
     };
-    let messages = rendered(model, salts, Ok(messages));
+    let messages = rendered_messages(model, salts, messages);
     let parsed = items::parse_request(request.as_bytes(), "m").map(|(request, _)| request);
     match (messages, rendered(model, salts, parsed)) {
         (Ok(messages), Ok(items)) if messages == items => {
@@ -397,7 +447,7 @@ fn empty_content_is_no_content() {
                         if let Some(effort) = effort {
                             body["reasoning_effort"] = json!(effort);
                         }
-                        rendered(&model, &salts, Ok(as_messages(&body.to_string()).unwrap()))
+                        rendered_messages(&model, &salts, as_messages(&body.to_string()).unwrap())
                     };
                     let (null, empty) = (prompt(Value::Null), prompt(json!("")));
                     rendered_alike += usize::from(null.is_ok());
@@ -423,6 +473,7 @@ fn lengths_that_are_not_the_texts_change_nothing() {
         (&QWEN, 2),
         (&QWEN35, 2),
         (&QWEN4, 0),
+        (&MUSE, 0),
     ] {
         let bytes = text.len() + around;
         let model = dev.loaded();
@@ -537,6 +588,15 @@ fn pricings() -> [TokenPricing; 3] {
 /// The most tokens a format writes of its own where a request has tools.
 const TOOLS_PREAMBLE: u64 = 400;
 
+/// The most tokens `format` writes of its own in every prompt, past what a request's
+/// allowance covers: Muse's system message names its model and its recipients.
+fn preamble(format: PromptFormat) -> u64 {
+    match format {
+        PromptFormat::MuseGlimmer15 => 128,
+        _ => 0,
+    }
+}
+
 /// Holds every price of `request` to what the node counted of it.
 fn priced(request: &eidola_common::items::Request, tokens: u64, name: &str) -> u64 {
     let chargeable = eidola_common::items::prompt_tokens(&request.input, request.tools.as_deref());
@@ -603,12 +663,17 @@ fn prices(dev: &DevModel) {
                 "namespace": null, "function": {"name": "f", "arguments": "{}"}}]},
         ])),
     ));
-    let same_every_run = bodies.len();
-    let mut runner = TestRunner::default();
-    for case in 0..1000 {
-        let body = conversations::request().new_tree(&mut runner).unwrap();
-        bodies.push((format!("generated/{case}"), put_right(&body.current())));
+    let said = |(name, body): (String, String)| Some((name, items_request(&body).ok()?));
+    let mut requests: Vec<_> = bodies.into_iter().filter_map(said).collect();
+    if format == PromptFormat::MuseGlimmer15 {
+        requests.extend(muse_fixture_requests());
     }
+    let same_every_run = requests.len();
+    let mut runner = TestRunner::default();
+    requests.extend((0..1000).filter_map(|case| {
+        let body = conversations::request().new_tree(&mut runner).unwrap();
+        said((format!("generated/{case}"), put_right(&body.current())))
+    }));
     // Going on from a half-written call: of everything a format writes there, of as many
     // tags as its text can have, and of no tag at all.
     let parameter = "<｜DSML｜ parameter name=\"a\" string=\"true\"></｜DSML｜ parameter>";
@@ -622,7 +687,6 @@ fn prices(dev: &DevModel) {
         long.clone(),
     ];
     let says = |role: &str, text: &str| json!({"type": "message", "role": role, "content": text});
-    let mut unfinished = Vec::new();
     for raw in &raws {
         for said in ["", "Let me look."] {
             let mut input = vec![says("user", "q")];
@@ -631,7 +695,8 @@ fn prices(dev: &DevModel) {
                 input.push(says("assistant", said));
             }
             input.push(json!({"type": "unfinished", "content": raw}));
-            unfinished.push(json!({"model": "m", "input": input}).to_string());
+            let request = json!({"model": "m", "input": input}).to_string();
+            requests.push((format!("unfinished/{}", requests.len()), request));
         }
     }
     let count = |request: &str| {
@@ -641,17 +706,8 @@ fn prices(dev: &DevModel) {
     let (mut counted, mut priced_every_run) = (0, 0);
     let mut found_denser = BTreeSet::new();
     let mut worst = (0i64, 0u64, String::new());
-    let requests = bodies.into_iter().map(|(case, body)| {
-        let request = items_request(&body).ok();
-        (case, body, request)
-    });
-    let unfinished = unfinished.into_iter().enumerate().map(|(n, request)| {
-        let case = format!("unfinished/{n}");
-        (case, request.clone(), Some(request))
-    });
     let mut unfinished_counted = 0;
-    for (at, (case, body, request)) in requests.chain(unfinished).enumerate() {
-        let Some(request) = request else { continue };
+    for (at, (case, request)) in requests.into_iter().enumerate() {
         let Ok(plain) = count(&request) else { continue };
         unfinished_counted += usize::from(case.starts_with("unfinished"));
         for (kind, sent) in [
@@ -676,7 +732,7 @@ fn prices(dev: &DevModel) {
             ),
         ] {
             // Generated cases differ by run, so a failure says what was sent.
-            let name = format!("{case}, {kind}: {body}");
+            let name = format!("{case}, {kind}: {request}");
             let tokens = count(&serde_json::to_string(&sent).unwrap())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let chargeable = priced(&sent, tokens, &name);
@@ -686,14 +742,13 @@ fn prices(dev: &DevModel) {
                 found_denser.insert(case.clone());
             }
             // What the contract says of a prompt's count: the clamp lets through at most
-            // half again what is charged, and a format's own words about tools.
-            let tools = if sent.tools.is_some() {
-                TOOLS_PREAMBLE
-            } else {
-                0
-            };
+            // half again what is charged, and a format's own words.
+            let own = match sent.tools {
+                Some(_) => TOOLS_PREAMBLE,
+                None => 0,
+            } + preamble(format);
             assert!(
-                tokens.saturating_sub(tools) * SAFE_COST_FACTOR_DEN
+                tokens.saturating_sub(own) * SAFE_COST_FACTOR_DEN
                     <= chargeable * SAFE_COST_FACTOR_NUM,
                 "{name}: {tokens} tokens charged as {chargeable}"
             );
@@ -728,7 +783,7 @@ fn prices(dev: &DevModel) {
 
 #[test]
 fn no_rendered_items_are_charged_past_their_hold() {
-    for dev in [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4] {
+    for dev in [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4, &MUSE] {
         prices(dev);
     }
 }

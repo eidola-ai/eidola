@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35};
+use common::{DEEPSEEK, DevModel, MIMO, MUSE, QWEN, QWEN4, QWEN35};
 use eidola_common::items::events::Replay;
 use eidola_common::items::{Item, Request, prompt_tokens};
 use eidola_common::prompt_rules::PromptFormat;
@@ -23,11 +23,11 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 
-const MODELS: [&DevModel; 5] = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4];
+const MODELS: [&DevModel; 6] = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4, &MUSE];
 
 fn bytes_of(model: &LoadedModel, id: u32) -> Option<(Vec<u8>, bool)> {
     let token = match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.token(id),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.token(id),
         Codec::Qwen4(tokenizer) => tokenizer.token(id),
     };
     token.map(|(bytes, added)| (bytes.to_vec(), added))
@@ -35,7 +35,7 @@ fn bytes_of(model: &LoadedModel, id: u32) -> Option<(Vec<u8>, bool)> {
 
 fn ordinary(model: &LoadedModel, bytes: &[u8]) -> Option<u32> {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.ordinary_token(bytes),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.ordinary_token(bytes),
         Codec::Qwen4(tokenizer) => tokenizer.ordinary_token(bytes),
     }
 }
@@ -43,14 +43,16 @@ fn ordinary(model: &LoadedModel, bytes: &[u8]) -> Option<u32> {
 /// The ids of `text`, its added tokens theirs.
 fn encode(model: &LoadedModel, text: &str) -> Vec<u32> {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.encode(text).unwrap(),
         Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
     }
 }
 
 fn eos(model: &LoadedModel) -> Vec<u32> {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids().to_vec(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+            tokenizer.eos_token_ids().to_vec()
+        }
         Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids().to_vec(),
     }
 }
@@ -78,7 +80,7 @@ fn read(model: &Arc<LoadedModel>, asked: &Value, sampled: &[u32]) -> Option<Chec
     let mut checked = Checked::new(model, answer, &prompt).unwrap();
     checked.sampled(sampled);
     let (mut answer, mut events) = (Answer::default(), Vec::new());
-    answer.push(decoder.opening(), &mut events);
+    answer.open(&mut decoder, &mut events);
     let mut sent_back = SentBack::Ended;
     for (at, id) in sampled.iter().enumerate() {
         let ends = (at + 1 == sampled.len()).then(|| {
@@ -207,6 +209,8 @@ const TEXTS: &[&str] = &[
     "</tool_call>",
     "<|im_start|>",
     "::",
+    "<|eom|>",
+    "<|start|>assistant to=user<|message|>",
 ];
 
 fn edit() -> impl Strategy<Value = Edit> {
@@ -330,6 +334,11 @@ fn a_given_replay_is_the_sampled_ids() {
                     .flat_map(|id| bytes_of(&model, *id).unwrap().0)
                     .collect()
             };
+            // What was left unfinished and does not go on is sent in no request.
+            let mut items = items;
+            if !continued {
+                items.retain(|item| !matches!(item, Item::Unfinished { .. }));
+            }
             let following = if continued { continuing } else { next };
             let (canonically, _) = prepare(&model, &following(&asked, &items, None)).unwrap();
             let (sent_back, _) =
@@ -402,15 +411,21 @@ fn a_replay_covers_an_answer_that_went_on_from_a_call() {
             bytes.collect()
         };
         let (mut ended, mut cut_again, mut with_lengths) = (0, 0, 0);
-        // Canonical, and with every other token of its text as its bytes.
+        // Canonical, and with every other token of its text as its bytes: of Muse's, not of
+        // a header, which no item has the lengths of.
         for split in [false, true] {
             let mut sampled = Vec::new();
+            let mut header = model.codec().format() == PromptFormat::MuseGlimmer15;
             for (at, id) in canonical.iter().enumerate() {
                 match bytes_of(&model, *id).unwrap() {
-                    (bytes, false) if split && at % 2 == 0 => {
+                    (bytes, false) if split && !header && at % 2 == 0 => {
                         sampled.extend(bytes.iter().map(|b| ordinary(&model, &[*b]).unwrap()));
                     }
-                    _ => sampled.push(*id),
+                    (bytes, added) => {
+                        sampled.push(*id);
+                        header = (header || (added && bytes == b"<|start|>"))
+                            && !(added && bytes == b"<|message|>");
+                    }
                 }
             }
             for cut in 1..sampled.len() {
@@ -437,7 +452,11 @@ fn a_replay_covers_an_answer_that_went_on_from_a_call() {
                 // And is priced for no fewer, beside what the format says of the tools.
                 let sent: Request = serde_json::from_value(next.clone()).unwrap();
                 let priced = prompt_tokens(&sent.input, sent.tools.as_deref());
-                assert!(priced + 400 >= held.len() as u64, "{} cut at {cut}", dev.id);
+                let own = match model.codec().format() {
+                    PromptFormat::MuseGlimmer15 => 528,
+                    _ => 400,
+                };
+                assert!(priced + own >= held.len() as u64, "{} cut at {cut}", dev.id);
 
                 // Each of the turn's items before the unfinished one, as it was sent.
                 let before = &next["input"].as_array().unwrap()[1..first.items.len()];

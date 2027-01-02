@@ -14,13 +14,14 @@ use eidola_server_engine::model::LoadedModel;
 use eidola_server_engine::pipeline;
 use serde_json::{Value, json};
 
-fn models() -> [(&'static str, Arc<LoadedModel>); 5] {
+fn models() -> [(&'static str, Arc<LoadedModel>); 6] {
     [
         ("mimo", common::loaded()),
         ("deepseek", common::deepseek_loaded()),
         ("qwen38", common::qwen_loaded()),
         ("qwen35", common::qwen35_loaded()),
         ("qwen4", common::qwen4_loaded()),
+        ("muse", common::MUSE.loaded()),
     ]
 }
 
@@ -184,6 +185,9 @@ fn a_continuation_names_the_same_prompt() {
 fn a_continuation_names_the_prompt_that_asked_for_it() {
     for (name, model) in &models() {
         for effort in [json!("none"), json!("high"), Value::Null] {
+            if effort == "none" && !model.codec().format().can_go_without_reasoning() {
+                continue;
+            }
             let asks = |more: Value| {
                 let mut all = json!({ "reasoning_effort": effort });
                 for (key, value) in more.as_object().unwrap() {
@@ -255,6 +259,9 @@ fn a_half_written_call_names_the_prompt_that_asked_for_it() {
         let message = json!({"type": "message", "role": "assistant", "content": "So"});
         let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
         for effort in ["none", "high"] {
+            if effort == "none" && !model.codec().format().can_go_without_reasoning() {
+                continue;
+            }
             let (first, _) = tokens(&[], effort);
             for before in [
                 vec![],
@@ -273,6 +280,60 @@ fn a_half_written_call_names_the_prompt_that_asked_for_it() {
                     assert_eq!(resumed, first.len(), "{name}, {effort}: {before:?} {raw:?}");
                 }
             }
+        }
+    }
+}
+
+/// An unfinished item names the prompt that asked for the answer it is part of: from before
+/// any of it, from its first header on, and after what the answer had already said.
+#[test]
+fn an_unfinished_item_names_the_prompt_that_asked_for_it() {
+    let model = common::MUSE.loaded();
+    let asks = |items: &[Value]| {
+        let body = json!({"model": "m", "input": items}).to_string();
+        let (request, _) = parse_request(body.as_bytes(), "m").unwrap();
+        let prepared = pipeline::prepare(&model, &SaltDeriver::new(), 1 << 24, 1, request);
+        let request = prepared.unwrap().request;
+        (request.prompt, request.resumed_prompt_tokens as usize)
+    };
+    let said = |role: &str, text: &str| json!({"type": "message", "role": role, "content": text});
+    let raw = |text: &str| json!({"type": "unfinished", "content": text});
+    let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
+    let result = json!({"type": "function_call_output", "call_id": "c", "output": "r"});
+    let reasoned = json!({"type": "reasoning", "content": "So"});
+    let commentary = {
+        let mut item = said("assistant", "On it.");
+        item["phase"] = "commentary".into();
+        item
+    };
+    for before in [
+        vec![said("user", "go")],
+        vec![said("user", "go"), call.clone(), result.clone()],
+    ] {
+        let (first, resumed) = asks(&before);
+        assert_eq!(resumed, 0);
+        for answer in [
+            vec![raw("")],
+            vec![raw(" to=se")],
+            vec![commentary.clone(), raw("")],
+            vec![
+                commentary.clone(),
+                raw("<|start|>assistant to=f<|message|><atem"),
+            ],
+            vec![
+                reasoned.clone(),
+                raw("<|start|>assistant to=user<|message|>"),
+            ],
+            vec![
+                reasoned.clone(),
+                commentary.clone(),
+                call.clone(),
+                raw("<|start|>"),
+            ],
+        ] {
+            let (prompt, resumed) = asks(&[&before[..], &answer].concat());
+            assert_eq!(resumed, first.len(), "{answer:?}");
+            assert_eq!(prompt[..resumed], first[..], "{answer:?}");
         }
     }
 }
@@ -309,7 +370,7 @@ fn the_cost_of_naming_it() {
         // The last answer: the whole prompt is read.
         let took = match model.codec() {
             Codec::Qwen4(t) => time(&|| asked_by(&**t, black_box(&prompt), black_box(50), None)),
-            Codec::Text { tokenizer: t, .. } => {
+            Codec::Text { tokenizer: t, .. } | Codec::Muse(t) => {
                 time(&|| asked_by(&**t, black_box(&prompt), black_box(50), None))
             }
         };

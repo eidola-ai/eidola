@@ -25,7 +25,7 @@ use eidola_common::engine_protocol::{
 use eidola_common::items::{Request, TokenLengths};
 use eidola_engine_chat::ChatInput;
 use eidola_server_engine::error::ApiError;
-use eidola_server_engine::items::parse_request;
+use eidola_server_engine::items::{conversation, parse_request};
 
 struct Counting;
 
@@ -312,6 +312,27 @@ fn shapes() -> Vec<(&'static str, String)> {
             }),
         ),
         (
+            "a long item before an unfinished one, one trailing escape",
+            long(&|t| {
+                as_input(&format!(
+                    r#"{{"type":"message","role":"user","content":"hi"}},{{"type":"reasoning","content":{}}},{{"type":"unfinished","content":""}}"#,
+                    quoted(t)
+                ))
+            }),
+        ),
+        (
+            "minimal call items before an unfinished one",
+            most(&|n| {
+                as_input(&format!(
+                    r#"{},{{"type":"unfinished","content":""}}"#,
+                    repeated(
+                        r#"{"type":"function_call","call_id":"","name":"","arguments":"{}"}"#,
+                        n
+                    )
+                ))
+            }),
+        ),
+        (
             "a long string in a tool schema, one trailing escape",
             long(&|t| in_tool_schema(&quoted(t))),
         ),
@@ -362,8 +383,9 @@ fn measure(body: &str) -> Measured {
     let kept = CURRENT.load(Ordering::SeqCst) - before;
     let peak = PEAK.load(Ordering::SeqCst) - before;
     PEAK.store(CURRENT.load(Ordering::SeqCst), Ordering::SeqCst);
+    let chat = conversation(request.items);
     let mut input = ChatInput {
-        messages: request.messages,
+        messages: chat.messages,
         tools: request.tools,
     };
     input
@@ -371,7 +393,7 @@ fn measure(body: &str) -> Measured {
         .expect("arguments decode");
     let decoded = CURRENT.load(Ordering::SeqCst) - before;
     let decode_peak = PEAK.load(Ordering::SeqCst) - before;
-    drop((input, request.turns, answer_of));
+    drop((input, chat.turns, chat.unfinished, answer_of));
     Measured {
         body: body.len(),
         values,
