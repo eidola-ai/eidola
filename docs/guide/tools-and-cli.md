@@ -43,6 +43,8 @@ Some models take a system message only at the start of a conversation. The proxy
 Claude Code works with a model from Eidola once it is told where to find it. Start it with these environment variables, with the name of a model from `GET /v1/models`:
 
 ```sh
+unset ANTHROPIC_API_KEY
+CLAUDE_CONFIG_DIR="$HOME/.claude-eidola" \
 ANTHROPIC_BASE_URL=http://127.0.0.1:11437 \
 ANTHROPIC_AUTH_TOKEN=eid-... \
 ANTHROPIC_MODEL=<model> \
@@ -50,15 +52,22 @@ ANTHROPIC_DEFAULT_OPUS_MODEL=<model> \
 ANTHROPIC_DEFAULT_SONNET_MODEL=<model> \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=<model> \
 CLAUDE_CODE_SUBAGENT_MODEL=<model> \
+CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 \
 CLAUDE_CODE_MAX_CONTEXT_TOKENS=<the model's context_length> \
 ENABLE_TOOL_SEARCH=false \
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+CLAUDE_CODE_DISABLE_AGENT_VIEW=1 \
+CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1 \
 claude
 ```
 
-- The model is named in several places because Claude Code uses smaller models for some of its work. The proxy does not translate names: one it does not know, such as `claude-…`, is refused.
+- `CLAUDE_CONFIG_DIR` keeps these conversations in a folder of their own. In the usual one, a plain `claude --resume` could pick one up later and send it to Anthropic. The cost is that your own instructions, hooks, MCP servers and login do not apply.
+- `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1` keeps a settings file, even one in a project you do not trust, from sending your key and prompts to another address.
+- Unset `ANTHROPIC_API_KEY`: Claude Code would send it along with the proxy's key.
+- The model is named in several places because Claude Code uses smaller models for some of its work, and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` holds its subagents to it. The proxy does not translate names: one it does not know, such as `claude-…`, is refused.
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS` lets it shorten a conversation in time. Otherwise it assumes a much longer limit than many models have. If a conversation does outgrow the model, the proxy says so in the words Claude Code recognizes, and it shortens the conversation by itself.
 - `ENABLE_TOOL_SEARCH=false` gives the model all its tools from the start. Tools added partway change how the prompt begins, and the cached part is lost.
+- `CLAUDE_CODE_DISABLE_AGENT_VIEW=1` turns off background sessions, which might run without these settings.
 - Only requests to the model go through Eidola. Claude Code still contacts Anthropic for some other things, such as checking a web address before it fetches it.
 
 ### Prompt caching
