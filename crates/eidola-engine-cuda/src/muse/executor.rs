@@ -51,6 +51,10 @@ use crate::{CudaError, Result, narrow};
 use drafting::{DraftDims, DraftScratch};
 use program::{AttendOf, Caps, HEAD_ROWS, HeadsOf, Scratch};
 
+/// Decoding rows whose attention is worth a launch of its own beside a prefill's: below
+/// about this many, a second launch takes as long as the blocks it saves.
+pub const DECODE_LAUNCH: u32 = 96;
+
 /// The global layers' KV group, which holds every position.
 const GLOBAL: usize = 0;
 /// The sliding layers' KV group.
@@ -93,6 +97,10 @@ pub struct MuseCudaExecutorConfig {
     /// multiple of 64; none for one reduction over the whole window. The two round
     /// differently, so it is one choice for an executor's life.
     pub window_split: Option<u32>,
+    /// Fast: in a step that also prefills, the decoding rows' attention is a launch of its
+    /// own where there are at least this many of them; none for one launch always. Only
+    /// speed depends on it ([`DECODE_LAUNCH`]).
+    pub decode_launch: Option<u32>,
     /// Whether uniform decode steps replay graphs captured at construction.
     pub graphs: CudaGraphs,
 }
@@ -144,6 +152,8 @@ pub struct MuseCudaExecutor<D: MuseDevice> {
     rungs: Vec<Rung<Vec<PassCaps>, Layout>>,
     path: DecodePath,
     stats: DecodeStats,
+    /// Steps whose decoding rows had an attention launch of their own.
+    apart: u64,
     had_rows: bool,
     idle_scrubs: u64,
     steps: u64,
@@ -361,6 +371,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
                 page_size: cfg.block_size,
                 window_split: cfg.window_split.filter(|_| i != DRAFTER),
                 partial_rows: n32(caps.partial_rows),
+                short_launch: cfg.decode_launch.filter(|_| i != DRAFTER),
             });
         }
         let pools = Pools::new(&dev, kv, StatePool::default())?;
@@ -390,6 +401,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
             rungs: Vec::new(),
             path: DecodePath::Eager,
             stats: DecodeStats::default(),
+            apart: 0,
             had_rows: false,
             idle_scrubs: 0,
             steps: 0,
@@ -505,6 +517,12 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
     /// Steps run by each path so far.
     pub fn decode_stats(&self) -> DecodeStats {
         self.stats
+    }
+
+    /// Steps so far whose decoding rows attended in a launch of their own, beside a
+    /// prefill's.
+    pub fn apart_steps(&self) -> u64 {
+        self.apart
     }
 
     /// How decode steps that fit a rung run: `Replay` needs the graphs captured.
@@ -693,6 +711,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
         self.send(&words, false)?;
         self.program(&layout)?;
         self.stats.eager += 1;
+        self.apart += u64::from(layout.groups.iter().any(|g| g.is_apart()));
         Ok(layout)
     }
 

@@ -775,6 +775,20 @@ fn attention_cuts_agree() {
             .filter(|c| (c.from as usize) < lengths[c.of])
             .collect();
             check("single rows".into(), &cuts, tile);
+            // A step's decoding rows and prefill chunks: in one launch, and each in theirs.
+            for each in [1u32, 4, 8] {
+                let cut = |of, from, rows| Cut { of, from, rows };
+                let decoding: Vec<Cut> = [60u32, 1020, 2045, 2558, 4290]
+                    .into_iter()
+                    .flat_map(|at| (0..3).map(move |of| cut(of, at, each)))
+                    .filter(|c| (c.from + c.rows) as usize <= lengths[c.of])
+                    .collect();
+                let chunks = [cut(0, 900, 300), cut(2, 1990, 97), cut(0, 4000, 129)];
+                let step = [&decoding[..], &chunks].concat();
+                check(format!("{each} rows beside chunks"), &step, tile);
+                check(format!("{each} rows apart"), &decoding, tile);
+                check(format!("chunks apart from {each} rows"), &chunks, tile);
+            }
         }
         let mut worst = 0f64;
         for at in [0usize, 1, 100, 1024, 2047, 2048, 3000, 4299] {

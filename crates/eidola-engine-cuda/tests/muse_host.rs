@@ -139,6 +139,18 @@ fn split_windows_do_not_depend_on_the_schedule() {
     invariance::widths(&|| planning_fast(&lib), DIRECT.split(), &[0, 3, 15]);
 }
 
+/// Decoding rows that attend apart from a step's prefill: the reference's values, and
+/// those of one launch for all, bit for bit.
+#[test]
+fn decoding_rows_apart_give_the_same() {
+    let Some(lib) = library() else { return };
+    for (path, k) in [(EAGER, 0), (EAGER, 3), (DIRECT, 15), (EAGER.split(), 3)] {
+        scenarios::all(&|| planning_fast(&lib), path.apart(), k);
+        invariance::apart(&|| planning_fast(&lib), path, k);
+    }
+    scenarios::stepped(&|| planning_fast(&lib), REPLAY.apart());
+}
+
 /// Every step, drafting or not, runs the target's layers once: one quantiser launch an MLP
 /// product, of which the drafter has none.
 #[test]

@@ -88,6 +88,7 @@ pub fn config(blocks: u32, window_blocks: u32, k: u32) -> MuseCudaExecutorConfig
         draft_steps: None,
         sampleable_vocab_size: SAMPLEABLE,
         window_split: None,
+        decode_launch: None,
         graphs: super::EAGER.graphs,
     }
 }
@@ -117,6 +118,7 @@ pub fn executor<D: MuseDevice>(
 ) -> MuseCudaExecutor<D> {
     cfg.graphs = path.graphs;
     cfg.window_split = path.window_split;
+    cfg.decode_launch = path.decode_launch;
     let mut ex =
         MuseCudaExecutor::new(dev, &fixture(), Some(&drafter()), cfg).expect("the executor");
     ex.set_decode_path(path.decode).expect("the decode path");

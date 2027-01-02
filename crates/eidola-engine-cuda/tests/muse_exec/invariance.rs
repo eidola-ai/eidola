@@ -276,6 +276,38 @@ pub fn across_paths<D: MuseDevice>(make: &dyn Fn() -> D, paths: &[Path], k: u32,
     }
 }
 
+/// Prompts that arrive while others decode, in chunks longer than any decoding row, after
+/// hits and fresh, past the window and the 1,024 keys a global layer's split cuts at: the
+/// same tokens and logits bits whether the decoding rows attend in the prefill's launch or
+/// in one of their own, and whatever the chunks.
+pub fn apart<D: MuseDevice>(make: &dyn Fn() -> D, path: Path, k: u32) {
+    let mut rng = TestRng(271);
+    let shared = rng.tokens(60, VOCAB);
+    let asks: Vec<Ask> = (0..14)
+        .map(|id| {
+            let n = 1 + rng.below([30, 200][id as usize % 2]);
+            let mut prompt = if id % 3 == 0 { shared.clone() } else { vec![] };
+            prompt.extend(rng.tokens(n, VOCAB));
+            if id == 9 {
+                prompt = rng.tokens(1010, VOCAB);
+            }
+            // One that ends within a step's drafts of its most tokens.
+            (id, prompt, params(id), 14 + id % 5, Some(id % 3))
+        })
+        .collect();
+    let steps = |r: &Run<D>| r.eng.executor().inner.apart_steps();
+    let beside = Run::all(make(), path, k, 64, &asks);
+    assert_eq!(steps(&beside), 0);
+    for chunk in [18, 64, 256] {
+        let r = Run::all(make(), path.apart(), k, chunk, &asks);
+        assert!(steps(&r) >= 8, "{path:?}: {} steps apart", steps(&r));
+        assert!(r.cached.values().any(|&n| n > 0), "no hit");
+        assert_eq!(r.outputs, beside.outputs, "{path:?}: chunks of {chunk}");
+        let n = agree("apart", beside.book(), r.book());
+        assert!(n >= 14 * 14, "{n} prefixes");
+    }
+}
+
 /// A prompt past the 1,024 keys a global layer's split cuts at, in chunks that end on
 /// either side of them, then decoded: the same tokens and logits bits.
 pub fn past_the_split<D: MuseDevice>(make: &dyn Fn() -> D, path: Path, k: u32) {

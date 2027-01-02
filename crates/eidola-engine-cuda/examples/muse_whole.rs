@@ -4,7 +4,7 @@
 //!     muse_whole <needle|layers|score|blocks|reproduce|pace> --kernels <dir> --model <dir>
 //!         --out <dir> [--drafter <dir>] [--sequences <json>] [--texts <json>] [--needle <json>]
 //!         [--profile fast|exact] [--max-len N] [--positions N] [--seqs N] [--step-tokens N] [--tokens N] [--lanes a,b,…]
-//!         [--window-split N] [--on gpu|host]
+//!         [--window-split N] [--decode-launch N] [--on gpu|host]
 //!
 //! Each phase writes `<out>/<phase>.json` and exits non-zero on a failure:
 //!
@@ -31,7 +31,8 @@
 //! fast profile against the CPU reference instead.
 //!
 //! `--window-split` has the sliding layers split their windows at that many keys; without
-//! it each window is one reduction.
+//! it each window is one reduction. `--decode-launch` is the fewest decoding rows whose
+//! attention is a launch of its own beside a prefill, 0 for never.
 //!
 //! `--on host` runs the kernels' bodies compiled for the host instead, for a model of a
 //! fixture's size: a run of this program with no GPU.
@@ -54,7 +55,7 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::muse::cuda::CudaDevice;
-use eidola_engine_cuda::muse::executor::{CudaGraphs, DecodePath};
+use eidola_engine_cuda::muse::executor::{CudaGraphs, DECODE_LAUNCH, DecodePath};
 use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseCudaExecutorConfig, MuseDevice};
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_model::WeightSet;
@@ -198,6 +199,10 @@ fn config(o: &Options, l: &Loaded, exact: bool) -> Res<MuseCudaExecutorConfig> {
         window_split: match o.number("window-split", 0)? {
             0 => None,
             keys => Some(keys),
+        },
+        decode_launch: match o.number("decode-launch", DECODE_LAUNCH)? {
+            0 => None,
+            rows => Some(rows),
         },
         graphs: CudaGraphs::On,
     })
