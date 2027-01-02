@@ -1,6 +1,8 @@
 //! The model spec an executor reports: everything the host engine needs to know about the
 //! model and the executor's memory, and nothing about numerics.
 
+pub use eidola_common::engine_deployment::DraftSteps;
+
 use crate::sampling::Logits;
 
 /// How a KV group's layers attend.
@@ -192,6 +194,10 @@ pub struct ModelSpec {
     /// Greedy proposals per speculative step (`k`); 0 disables drafting.
     /// Coupled acceptance preserves plain target samples at every width.
     pub max_draft_tokens: u32,
+    /// The widths drafting steps through as more sequences run, the first of them
+    /// `max_draft_tokens`, for an executor that runs every one of them well; `None` to
+    /// draft `max_draft_tokens` whatever the load.
+    pub draft_steps: Option<DraftSteps>,
     /// Per-sequence device state rows (block tables, drafter hidden states); the maximum
     /// number of concurrently running sequences.
     pub num_state_slots: u32,
@@ -399,6 +405,14 @@ impl ModelSpec {
         }
         if self.num_state_slots == 0 {
             return Err("num_state_slots must be non-zero".into());
+        }
+        if let Some(steps) = &self.draft_steps
+            && steps.widest() != self.max_draft_tokens
+        {
+            return Err(format!(
+                "the draft steps {steps} do not start at max_draft_tokens ({})",
+                self.max_draft_tokens
+            ));
         }
         if let Some(state) = &self.state {
             self.validate_state(state)?;

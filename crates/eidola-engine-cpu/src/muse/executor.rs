@@ -255,6 +255,7 @@ impl MuseCpuExecutor {
             max_model_len: cfg.max_model_len,
             kv_groups,
             max_draft_tokens: cfg.draft_tokens,
+            draft_steps: None,
             num_state_slots: cfg.num_state_slots,
             buckets: cfg.buckets.clone(),
             window_chain: None,

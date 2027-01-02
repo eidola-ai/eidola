@@ -599,6 +599,13 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             sizing.max_model_len
         )));
     }
+    if config.draft_steps.is_some() && !model.architecture().draft_follows_load() {
+        return Err(BootError(format!(
+            "{} is set, but {} drafts one width whatever the load",
+            config.env.name(config::env::DRAFT_STEPS),
+            model.architecture()
+        )));
+    }
     let sampleable_vocab_size = model.sampleable_vocab_size();
     let scheduler = scheduler_config(&sizing, &config.cache, &model);
 

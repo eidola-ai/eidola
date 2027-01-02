@@ -1665,6 +1665,18 @@ fn boot_refuses_a_wrong_expected_weights_hash() {
     assert!(err.to_string().contains("weights hash"), "{err}");
 }
 
+/// A model whose draft width is fixed does not boot with steps for it to follow.
+#[test]
+fn boot_refuses_draft_steps_for_a_fixed_width() {
+    let mut map = env_map();
+    assert!(config_from(&map).unwrap().draft_steps.is_none());
+    map.insert(env::DRAFT_STEPS, "2:4-8,0".into());
+    let config = config_from(&map).unwrap();
+    assert!(config.draft_steps.is_some());
+    let err = eidola_server_engine::start(config, loaded()).unwrap_err();
+    assert!(err.to_string().contains("drafts one width"), "{err}");
+}
+
 #[test]
 fn configuration_refuses_anything_missing_or_malformed() {
     let full = env_map();

@@ -49,7 +49,7 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
   1. Drop drafts across the whole step (`k` → `0`, never partial) when a KV pool refused; a row only the state pool refuses returns its blocks and sheds no drafts.
   2. Shrink prefill chunk to the next block boundary.
   3. `unpin` the sequence's branch and regeneration retention.
-- Draft width stays at configured `k`; `ModelSpec::validate` enforces a nondecreasing bucket ladder.
+- Draft width stays at configured `k`, or follows `ModelSpec::draft_steps`: by the number of running sequences alone, never by anything else of a request (acceptance, content, length), since it shows in everyone's timing; `ModelSpec::validate` enforces a nondecreasing bucket ladder.
 - `Engine::new` rejects non-progress configs; preemption is recompute-based with keyed RNG streams.
 
 ## Verification

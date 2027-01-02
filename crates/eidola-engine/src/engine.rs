@@ -7,9 +7,10 @@
 //!    evicted (their blocks are zeroed by this step's maintenance).
 //! 2. **Running sequences**, oldest arrival first. A decoding sequence (exactly one known
 //!    token without KV) asks for `1 + k` query tokens (`k` drafts when speculative
-//!    decoding is on). A prefilling sequence asks for as many of its uncomputed tokens as
-//!    the remaining token budget and `max_prefill_chunk` allow. KV for the request is
-//!    allocated; when the pools (after evicting unreferenced cache entries) cannot supply
+//!    decoding is on; where the spec names steps, the width they give for the number of
+//!    sequences running as the step begins, and for nothing else of them). A prefilling
+//!    sequence asks for as many of its uncomputed tokens as the remaining token budget and
+//!    `max_prefill_chunk` allow. KV for the request is allocated; when the pools (after evicting unreferenced cache entries) cannot supply
 //!    it, the **newest-arrived** running sequence is preempted — its blocks released (its
 //!    sealed prefix stays cached) and it returns to the waiting queue — until the
 //!    allocation fits or the sequence itself was the one preempted. A sequence that does
@@ -322,6 +323,8 @@ pub struct Engine<E: Executor> {
     last_sweep: Option<Millis>,
     stats: Stats,
     largest: Bucket,
+    /// Where the spec's draft steps stand.
+    draft_step: usize,
 }
 
 impl<E: Executor> std::fmt::Debug for Engine<E> {
@@ -359,6 +362,7 @@ impl<E: Executor> Engine<E> {
             last_sweep: None,
             stats: Stats::default(),
             largest,
+            draft_step: 0,
         };
         engine.check_progress()?;
         engine.check_grid()?;
@@ -377,12 +381,12 @@ impl<E: Executor> Engine<E> {
         if self.config.max_prefill_chunk == 0 {
             return err("max_prefill_chunk must be non-zero".into());
         }
-        let decode_row = 1 + self.drafts();
+        let drafts = self.widest_drafts();
+        let decode_row = 1 + drafts;
         if self.token_budget() < decode_row {
             return err(format!(
-                "a decode row costs {decode_row} query tokens (1 + {} drafts) but a step \
+                "a decode row costs {decode_row} query tokens (1 + {drafts} drafts) but a step \
                  holds {} (max_batched_tokens {}, largest bucket {} tokens)",
-                self.drafts(),
                 self.token_budget(),
                 self.config.max_batched_tokens,
                 self.largest.max_tokens
@@ -487,12 +491,32 @@ impl<E: Executor> Engine<E> {
             .min(self.spec.num_state_slots)
     }
 
-    fn drafts(&self) -> u32 {
+    fn widest_drafts(&self) -> u32 {
         if self.config.speculative {
             self.spec.max_draft_tokens
         } else {
             0
         }
+    }
+
+    /// Drafts a decode row asked for at the last step: the executor's width, or the one
+    /// its draft steps gave, before any row was short of KV or near the model length.
+    pub fn draft_width(&self) -> u32 {
+        match &self.spec.draft_steps {
+            Some(steps) if self.config.speculative => steps.width(self.draft_step),
+            _ => self.widest_drafts(),
+        }
+    }
+
+    /// The draft width of the step beginning now. It follows the number of running
+    /// sequences alone: a width shows in every request's timing, and nothing of another
+    /// request but that it runs may ([`DraftSteps`](crate::spec::DraftSteps)).
+    fn next_draft_width(&mut self) -> u32 {
+        if let Some(steps) = &self.spec.draft_steps {
+            let running = u32::try_from(self.running.len()).unwrap_or(u32::MAX);
+            self.draft_step = steps.after(self.draft_step, running);
+        }
+        self.draft_width()
     }
 
     /// Queues a request.
@@ -658,7 +682,7 @@ impl<E: Executor> Engine<E> {
         let mut preempted_any = false;
         // Drafts per decode row: drops to 0 for the rest of the step once KV runs short
         // (see `allocate_row`).
-        let mut k = self.drafts();
+        let mut k = self.next_draft_width();
 
         // Running sequences, oldest first.
         let order: Vec<(u64, RequestId)> = self.running.iter().map(|(a, i)| (*a, *i)).collect();

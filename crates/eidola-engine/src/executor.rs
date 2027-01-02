@@ -122,14 +122,14 @@
 //! and acceptance run inside the step, so a speculative decode step needs no host round
 //! trip. Steps with `num_drafts` uniform across rows and one host token per row (pure
 //! decode) are the ones expected to replay a captured graph; mixed prefill steps may
-//! run piecewise. The host gives every drafting row of a step the same width: the full
-//! `k`, or none for every row of a step that ran short of KV (and none at position 0),
-//! trimming only near the model length, so non-uniform decode steps are rare and need no
-//! graph of their own. `maintenance` and `table_updates` are applied by small kernels or
-//! copies before the graph replays. With a window chain, a step replays a decode graph
-//! only if every row's `chain_start` equals its `context_len` (every layer computes
-//! every position), which the host's data says before the step and which holds for
-//! every row that samples from one host token.
+//! run piecewise. The host gives every drafting row of a step the same width: `k`, or the
+//! narrower width the spec's `draft_steps` give for the load, or none for every row of a
+//! step that ran short of KV (and none at position 0), trimming only near the model length,
+//! so non-uniform decode steps are rare and need no graph of their own. `maintenance` and
+//! `table_updates` are applied by small kernels or copies before the graph replays. With a
+//! window chain, a step replays a decode graph only if every row's `chain_start` equals its
+//! `context_len` (every layer computes every position), which the host's data says before
+//! the step and which holds for every row that samples from one host token.
 //!
 //! # Determinism contract
 //!

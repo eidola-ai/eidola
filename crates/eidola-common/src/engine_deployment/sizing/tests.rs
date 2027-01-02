@@ -17,6 +17,7 @@ fn measured(
         executor: executor.clone(),
         bind_addr: "0.0.0.0:8080".parse().unwrap(),
         sizing: *sizing,
+        draft_steps: None,
         cache: *cache,
         kv_host_bytes,
     }
