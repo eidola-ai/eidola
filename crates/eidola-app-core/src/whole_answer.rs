@@ -248,6 +248,11 @@ pub(crate) struct EventsRead {
     /// What stopped the read before the upstream's own end, if anything did:
     /// never beside [`Self::finished`].
     pub(crate) read_error: Option<AppError>,
+    /// Whether the stream was lost rather than refused: its connection
+    /// failed, it went silent, or its body ended before `[DONE]`.
+    pub(crate) dropped: bool,
+    /// When the last of it came, by the wall clock in milliseconds.
+    pub(crate) last_heard: i64,
     /// Whether `[DONE]` arrived.
     pub(crate) finished: bool,
     /// The last `refunds` the stream carried: the gateway's `response.refund`
@@ -304,6 +309,8 @@ pub(crate) async fn read_events(
     // JSON is whole, short only of its blank line, is still read for its
     // refund below.
     let mut went_silent = false;
+    let mut connection_failed = false;
+    let mut last_heard = crate::now_ms();
 
     loop {
         // A node writes a frame on every tick whatever its engine is doing,
@@ -332,6 +339,7 @@ pub(crate) async fn read_events(
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(e) => {
+                connection_failed = true;
                 read_error = Some(match strict {
                     // A node's request ran out its whole-exchange bound.
                     true if e.is_timeout() => crate::direct_engine::refused(
@@ -345,6 +353,7 @@ pub(crate) async fn read_events(
                 break;
             }
         };
+        last_heard = crate::now_ms();
         buf.extend_from_slice(&bytes);
 
         let mut oversized = false;
@@ -454,6 +463,7 @@ pub(crate) async fn read_events(
         })
         .await;
     }
+    let dropped = connection_failed || went_silent || (read_error.is_none() && !finished);
     // A node's stream is whole only once it said `[DONE]`: a finish reason
     // on a chunk is the engine's, and the stream may still fail after it.
     if strict && read_error.is_none() && !finished {
@@ -476,6 +486,8 @@ pub(crate) async fn read_events(
 
     EventsRead {
         read_error,
+        dropped,
+        last_heard,
         finished,
         refund,
     }

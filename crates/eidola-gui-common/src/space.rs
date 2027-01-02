@@ -63,6 +63,13 @@ pub struct StreamingResponse {
     pub error: Option<String>,
 }
 
+impl StreamingResponse {
+    /// Take in the turn's next event.
+    fn take(&mut self, event: &ChatStreamEvent) {
+        event.apply(&mut self.content, &mut self.reasoning);
+    }
+}
+
 /// One in-flight **turn** — a streaming response from one participant to one
 /// post. Several can run concurrently (a submit's notification fan-out); each
 /// renders as its own synthetic streaming leaf attached at its target, in
@@ -2432,10 +2439,7 @@ impl Space {
             while let Some(event) = stream.events.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(s) = this.streams.iter_mut().find(|s| s.seq == seq) {
-                        match event {
-                            ChatStreamEvent::ReasoningDelta(d) => s.response.reasoning.push_str(&d),
-                            ChatStreamEvent::ContentDelta(d) => s.response.content.push_str(&d),
-                        }
+                        s.response.take(&event);
                         cx.emit(SpaceEvent::StreamDelta);
                         cx.notify();
                     }
@@ -2748,10 +2752,7 @@ impl Space {
             while let Some(event) = stream.events.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(s) = this.streams.iter_mut().find(|s| s.seq == seq) {
-                        match event {
-                            ChatStreamEvent::ReasoningDelta(d) => s.response.reasoning.push_str(&d),
-                            ChatStreamEvent::ContentDelta(d) => s.response.content.push_str(&d),
-                        }
+                        s.response.take(&event);
                         cx.emit(SpaceEvent::StreamDelta);
                         cx.notify();
                     }

@@ -767,10 +767,7 @@ fn a_turn_streams_its_chunks_and_then_its_result() {
         for chunk in &chunks {
             let event: eidola_app_core::ChatStreamEvent =
                 serde_json::from_value(chunk.clone()).expect("a chunk is a stream event");
-            match event {
-                eidola_app_core::ChatStreamEvent::ContentDelta(t) => content.push_str(&t),
-                eidola_app_core::ChatStreamEvent::ReasoningDelta(t) => reasoning.push_str(&t),
-            }
+            event.apply(&mut content, &mut reasoning);
         }
         assert_eq!(content, "Hello from the stream.");
         assert_eq!(reasoning, "thinking…");

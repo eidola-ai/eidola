@@ -3249,7 +3249,26 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
                 let _ = self.err.write_all(shown.as_bytes());
                 let _ = self.err.flush();
             }
+            // What is printed cannot be taken back, so it is said of it.
+            ChatStreamEvent::Rewind { content, .. } => {
+                if content > 0 {
+                    self.say(
+                        "note: the connection was lost; the end of the text above is not part \
+                         of the answer, which goes on from before it",
+                    );
+                }
+            }
         }
+    }
+
+    /// Say something of the run on its own line of `err`, ending any reasoning
+    /// shown there.
+    fn say(&mut self, line: &str) {
+        if std::mem::take(&mut self.in_reasoning) && self.err_tty {
+            let _ = write!(self.err, "\x1b[0m");
+        }
+        let _ = writeln!(self.err, "\n{line}");
+        let _ = self.err.flush();
     }
 
     fn finish(&mut self) {

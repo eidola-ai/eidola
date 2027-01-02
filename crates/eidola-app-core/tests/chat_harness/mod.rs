@@ -1630,6 +1630,13 @@ impl MockServer {
     pub fn chat_hits(&self) -> u64 {
         self.chat_hits.load(Ordering::SeqCst)
     }
+    /// The spends and the recovery asks as they came, in order: a completion's
+    /// `"spend"`, and what each ask was answered, `"failed"`, `"provisional"`
+    /// or `"refund"`.
+    pub fn settlements(&self) -> Vec<&'static str> {
+        self.issuer.settlements.lock().unwrap().clone()
+    }
+
     pub fn refund_hits(&self) -> u64 {
         self.refund_hits.load(Ordering::SeqCst)
     }
@@ -2276,6 +2283,8 @@ struct Issuer {
     /// The bodies of the requests for items, as they came but for their
     /// credentials.
     items_bodies: std::sync::Mutex<Vec<serde_json::Value>>,
+    /// See [`MockServer::settlements`].
+    settlements: std::sync::Mutex<Vec<&'static str>>,
     /// The answers given with a `replay`.
     replayed: std::sync::Mutex<Vec<items::Replayed>>,
     /// Each spend's part of its request's refused charge, by nullifier: the
@@ -2358,6 +2367,7 @@ impl Issuer {
             contract_refusals: std::sync::Mutex::new(Vec::new()),
             engine_cache: std::sync::Mutex::new(Vec::new()),
             items_bodies: std::sync::Mutex::new(Vec::new()),
+            settlements: std::sync::Mutex::new(Vec::new()),
             replayed: std::sync::Mutex::new(Vec::new()),
             refused_charges: std::sync::Mutex::new(std::collections::HashMap::new()),
             declared_refusals: AtomicU64::new(0),
@@ -3202,6 +3212,9 @@ async fn handle_conn(
                 return write_json(&mut stream, 400, &error_body("one credential twice")).await;
             }
             issuer.note_refused_charges(&inputs);
+            if !inputs.is_empty() {
+                issuer.settlements.lock().unwrap().push("spend");
+            }
             let parsed: serde_json::Value =
                 serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
             // **The hold is exactly the worst case**, as the gateway requires:
@@ -3535,10 +3548,16 @@ async fn handle_refund(
         }
     };
     if failing {
+        issuer.settlements.lock().unwrap().push("failed");
         return write_json(stream, 500, &error_body("refund unavailable")).await;
     }
     let stored_provisional = matches!(config.refund, RefundMode::ProvisionalFirst(_));
     let provisional = matches!(config.refund, RefundMode::ProvisionalFirst(n) if attempt <= n);
+    issuer
+        .settlements
+        .lock()
+        .unwrap()
+        .push(if provisional { "provisional" } else { "refund" });
     // The stored provisional refund returns nothing; a stream cut short is
     // charged what it generated; any other — a request refused, failed before
     // an answer, or that never arrived — is charged the request fee and

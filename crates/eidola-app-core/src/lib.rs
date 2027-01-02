@@ -2708,6 +2708,40 @@ pub enum ChatStreamEvent {
     ReasoningDelta(String),
     /// A piece of the assistant's answer text. Append to a running buffer.
     ContentDelta(String),
+    /// Remove this many bytes from the end of each running buffer: text whose
+    /// stream was lost and that the answer does not keep.
+    Rewind { content: usize, reasoning: usize },
+}
+
+impl ChatStreamEvent {
+    /// Apply this event to the running buffers of a caller that keeps the
+    /// answer as it arrives.
+    pub fn apply(&self, content: &mut String, reasoning: &mut String) {
+        let cut = |buffer: &mut String, bytes: usize| {
+            let keep = buffer.floor_char_boundary(buffer.len().saturating_sub(bytes));
+            buffer.truncate(keep);
+        };
+        match self {
+            Self::ReasoningDelta(text) => reasoning.push_str(text),
+            Self::ContentDelta(text) => content.push_str(text),
+            Self::Rewind {
+                content: c,
+                reasoning: r,
+            } => {
+                cut(content, *c);
+                cut(reasoning, *r);
+            }
+        }
+    }
+}
+
+impl From<items_answer::Shown> for ChatStreamEvent {
+    fn from(shown: items_answer::Shown) -> Self {
+        match shown {
+            items_answer::Shown::Content(text) => Self::ContentDelta(text),
+            items_answer::Shown::Reasoning(text) => Self::ReasoningDelta(text),
+        }
+    }
 }
 
 /// What a `tools` field is actually offered to: one model on one backend.
@@ -9886,6 +9920,8 @@ impl Inner {
             reasoning_effort,
             output_limit,
             answer: AnswerSoFar::default(),
+            resumes: 0,
+            stood: None,
             continues: context.continuation.is_some(),
             mechanical: directive.mechanical,
             reporting_on: directive.reporting_on.clone(),
@@ -10890,6 +10926,10 @@ impl Inner {
         };
         let max_completion_tokens =
             whole_limit_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated);
+        let max_completion_tokens = match prep.answer.window_left {
+            Some(left) => u64::from(max_completion_tokens).min(left).max(1) as u32,
+            None => max_completion_tokens,
+        };
         // Validate the final projected request (messages, effective tools,
         // flags and continuation) before asking for a local spend hold when
         // the Eidola route's catalog row names a known prompt format.
@@ -11129,23 +11169,21 @@ impl Inner {
             // before any stream opened, so the caller saw nothing of it.
             if matches!(outcome, Ok(RoundOutcome::PrefixRefused(_))) {
                 if let Err(e) = self.resend_undeclared(&mut prep).await {
-                    if prep.carries_answer() {
-                        return self.write_carried_answer(&mut prep, e).await;
-                    }
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    return Err(e);
+                    return self.end_with_what_stands(&mut prep, e).await;
                 }
                 outcome = Box::pin(self.run_turn_round(&mut prep, round, &sender)).await;
             }
             // **A continuation that fails loses nothing**: the answer it was
-            // continuing is written as it stood, at its ceiling, and the turn
-            // ends as a ceiling ending does. The caller holds every delta of
-            // the answer as written, and perhaps some of the failed request's:
-            // the result's content is the answer as written.
-            if prep.carries_answer()
-                && let Err(e) = outcome
-            {
-                return self.write_carried_answer(&mut prep, e).await;
+            // continuing is written as it stood, and the turn ends as a
+            // ceiling ending does. The caller holds every delta of the answer
+            // as written, and perhaps some of the failed request's: the
+            // result's content is the answer as written. A request that goes
+            // on from a lost stream is asked once and no more.
+            if let Err(e) = outcome {
+                if prep.carries_answer() || prep.answer.lost.is_some() {
+                    return self.end_with_what_stands(&mut prep, e).await;
+                }
+                outcome = Err(e);
             }
             // Degrade-on-rejection: a backend that refuses the `tools` field
             // gets one toolless retry of this round rather than turning "the
@@ -11179,17 +11217,21 @@ impl Inner {
                 RoundOutcome::ToolRound => round += 1,
                 RoundOutcome::Continued => {
                     if let Err(e) = self.begin_next_round(&mut prep).await {
-                        return self.write_carried_answer(&mut prep, e).await;
+                        return self.end_with_what_stands(&mut prep, e).await;
+                    }
+                }
+                // **A lost stream costs the person nothing they had**: the
+                // turn goes on from what arrived where it may, and otherwise
+                // ends with it.
+                RoundOutcome::Dropped(lost) => {
+                    if let Err(e) = Box::pin(self.resume(&mut prep, lost)).await {
+                        return self.end_with_what_stands(&mut prep, e).await;
                     }
                 }
                 // Only a resend that declared again can be refused here,
                 // and no resend declares.
                 RoundOutcome::PrefixRefused(refused) => {
-                    if prep.carries_answer() {
-                        return self.write_carried_answer(&mut prep, refused).await;
-                    }
-                    self.bus.emit(Change::Space(prep.space_id.clone()));
-                    return Err(refused);
+                    return self.end_with_what_stands(&mut prep, refused).await;
                 }
             }
         }
@@ -11203,25 +11245,108 @@ impl Inner {
         self.settle_continuable(result).await
     }
 
+    /// Pay for the request that goes on with an answer whose stream was lost
+    /// ([`TurnPrep::carry_dropped`]), or say why the turn does not.
+    ///
+    /// **Nothing is spent until the lost request has settled.** Its hold may
+    /// still be charged while the gateway serves it, and no other is taken
+    /// beside it ([`Self::settle_before_next`]); so a network that is away
+    /// costs nothing, since asking for the refund fails first. Asking is free:
+    /// the answer had begun, so the spend is recorded.
+    ///
+    /// **Nothing is converted** ([`Funding::HeldOnly`]): whoever can cut a
+    /// connection must not choose the moment this client converts.
+    async fn resume(&self, prep: &mut TurnPrep, lost: LostStream) -> Result<(), AppError> {
+        if !lost.resume {
+            return Err(lost.cause);
+        }
+        for ask in RESUME_SETTLE_ASKS {
+            if prep.hold.is_settled() {
+                break;
+            }
+            let left = RESUME_SETTLE_WAIT.saturating_sub(self.wall_since(lost.noticed));
+            if left.is_zero() {
+                break;
+            }
+            rt::sleep(self.resume_ask_wait(ask).min(left)).await;
+            prep.settle(None).await;
+        }
+        if !prep.hold.is_settled() || self.wall_since(lost.last_heard) > RESUME_WITHIN {
+            return Err(lost.cause);
+        }
+        self.fund_round(prep, Funding::HeldOnly, true).await
+    }
+
+    /// How long ago `at` was by the wall clock, which goes on while the
+    /// computer sleeps; no time at all where the clock was set back.
+    fn wall_since(&self, at: i64) -> std::time::Duration {
+        let now = now_ms();
+        #[cfg(feature = "test-support")]
+        let now = now
+            + self
+                .test
+                .resume_clock_ahead_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+        std::time::Duration::from_millis(u64::try_from(now.saturating_sub(at)).unwrap_or(0))
+    }
+
+    /// The wait before one ask of [`RESUME_SETTLE_ASKS`], unless a test
+    /// shortened it.
+    fn resume_ask_wait(&self, seconds: u64) -> std::time::Duration {
+        #[cfg(feature = "test-support")]
+        {
+            let ms = self
+                .test
+                .resume_ask_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+        std::time::Duration::from_secs(seconds)
+    }
+
+    /// End a turn whose next request could not be paid, was refused or failed
+    /// (`cause`): with the answer it carries, where there is one to write
+    /// ([`TurnPrep::take_standing`]), and otherwise with the failure, which is
+    /// the lost stream's where the request went on from one.
+    async fn end_with_what_stands(
+        &self,
+        prep: &mut TurnPrep,
+        cause: AppError,
+    ) -> Result<ChatResult, AppError> {
+        let lost = prep.answer.lost.take();
+        if let Some((answer, resumable)) = prep.take_standing() {
+            return self
+                .write_carried_answer(prep, cause, answer, resumable)
+                .await;
+        }
+        self.bus.emit(Change::Space(prep.space_id.clone()));
+        Err(lost.unwrap_or(cause))
+    }
+
     /// Write the answer a turn was continuing **as it stood** when the
     /// request continuing it could not be paid, was refused, or failed
     /// (`cause`, which the turn does not return): the generation every
-    /// earlier request of the answer produced, at its ceiling and continuable
-    /// exactly, carrying their request rows. The failed request's own row, if
-    /// it got one, stays attached to nothing. Then the turn ends as a ceiling
-    /// ending does.
+    /// earlier request of the answer produced, cut off where it stopped or its
+    /// stream was lost, carrying their request rows. The failed request's own
+    /// row, if it got one, stays attached to nothing. Then the turn ends as a
+    /// ceiling ending does.
     async fn write_carried_answer(
         &self,
         prep: &mut TurnPrep,
         cause: AppError,
+        answer: Vec<Item>,
+        resumable: bool,
     ) -> Result<ChatResult, AppError> {
         eprintln!(
             "warning: an answer's continuation did not complete; the answer is written as it \
              stood: {cause}"
         );
-        let answer = prep.context.take_answer();
         let tokens = prep.answer.tokens;
-        let response_action_id = prep.persist_turn(true, true, tokens, &answer, None).await?;
+        let response_action_id = prep
+            .persist_turn(true, resumable, tokens, &answer, None)
+            .await?;
         let written = response_action_id.is_some();
         self.announce_answer(prep, written);
         let content = turn_items::message_text(&answer);
@@ -11242,7 +11367,11 @@ impl Inner {
         sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>,
     ) -> Result<RoundOutcome, AppError> {
         match self.read_round(prep, sender).await? {
-            RoundRead::Answered(answer) => self.finish_round(prep, round, *answer).await,
+            RoundRead::Answered(answer) => {
+                prep.answer.lost = None;
+                self.finish_round(prep, round, *answer).await
+            }
+            RoundRead::Dropped(lost) => Ok(RoundOutcome::Dropped(lost)),
             RoundRead::PrefixRefused(refused) => Ok(RoundOutcome::PrefixRefused(refused)),
         }
     }
@@ -11451,8 +11580,11 @@ impl Inner {
             Some(idle) => whole_answer::Strictness::Padded(idle),
             None => prep.route.upstream.whole_answer().strictness(),
         };
+        let mut live = items_answer::Live::default();
         let whole_answer::EventsRead {
             read_error,
+            dropped,
+            last_heard,
             finished,
             refund: inline_refund,
         } = whole_answer::read_events(
@@ -11463,14 +11595,8 @@ impl Inner {
             |json| {
                 if let Some(reader) = &mut items_reader {
                     if let Some(shown) = reader.read(json) {
-                        let _ = sender.send(match shown {
-                            items_answer::Shown::Content(text) => {
-                                ChatStreamEvent::ContentDelta(text)
-                            }
-                            items_answer::Shown::Reasoning(text) => {
-                                ChatStreamEvent::ReasoningDelta(text)
-                            }
-                        });
+                        live.show(&shown);
+                        let _ = sender.send(shown.into());
                     }
                     return;
                 }
@@ -11564,6 +11690,49 @@ impl Inner {
             },
         )
         .await;
+
+        // **The gateway's stream was lost with its answer under way**: what
+        // arrived is kept to go on from, and the caller's text made the same.
+        // Only the gateway's: it says when an answer can no longer be resumed
+        // from, and its spend is known to be recorded once the answer began.
+        if dropped
+            && gateway
+            && let Some(reader) = items_reader.take_if(|reader| reader.can_drop())
+        {
+            let noticed = now_ms();
+            let cause = read_error.unwrap_or_else(whole_answer::stream_ended_unfinished);
+            let kept = reader.dropped();
+            let ((content, reasoning), held_back) = live.correct(&kept);
+            if content + reasoning > 0 {
+                let _ = sender.send(ChatStreamEvent::Rewind { content, reasoning });
+            }
+            for shown in held_back.into_iter().flatten() {
+                let _ = sender.send(shown.into());
+            }
+            // The prompt is in the engine's cache once it was computed, which
+            // the answer's first item shows; its output was never counted.
+            if kept.started {
+                let tokens = RoundTokens {
+                    input: Some(i64::from(kept.input_tokens)),
+                    ..RoundTokens::default()
+                };
+                prep.note_answered(&request_body, tokens, None).await;
+            }
+            let again = prep.answer.lost.is_some();
+            let gained = kept.gained() > 0;
+            prep.carry_dropped(record_id.clone(), kept, cause.clone());
+            let resume = prep.take_resume(again, gained);
+            prep.settle(inline_refund.as_ref()).await;
+            prep.note_exchange(record_id.as_deref(), Some(cause.to_string()))
+                .await;
+            self.bus.emit(Change::Record);
+            return Ok(RoundRead::Dropped(LostStream {
+                resume,
+                last_heard,
+                noticed,
+                cause,
+            }));
+        }
 
         // **The in-band token first, recovery only for its absence** — see
         // [`TurnPrep::settle`]. A tool round settles its hold here, before the
@@ -13212,6 +13381,28 @@ impl AppCore {
     pub fn set_turn_stream_idle_for_test(&self, idle: std::time::Duration) {
         self.inner.test.turn_stream_idle_ms.store(
             u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// **Test-only seam:** read the wall clock this far ahead wherever a turn
+    /// whose stream was lost asks how long ago that was.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn test_sleep_through(&self, slept: std::time::Duration) {
+        self.inner.test.resume_clock_ahead_ms.store(
+            i64::try_from(slept.as_millis()).unwrap_or(i64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// **Test-only seam:** shorten the waits between a turn's asks for the
+    /// settlement of a request whose stream was lost.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn set_resume_ask_wait_for_test(&self, wait: std::time::Duration) {
+        self.inner.test.resume_ask_ms.store(
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -17884,9 +18075,10 @@ impl Continuation {
 
 /// The requests an answer took before the one now in flight, when the turn
 /// is continuing it automatically: each stopped at its ceiling with the
-/// engine saying it could be continued exactly, and each is in the Record,
-/// attached to nothing until the answer is written.
-#[derive(Debug, Default)]
+/// engine saying it could be continued exactly, or lost its stream
+/// ([`TurnPrep::carry_dropped`]), and each is in the Record, attached to
+/// nothing until the answer is written.
+#[derive(Clone, Debug, Default)]
 struct AnswerSoFar {
     /// Their request rows, attached to the action the answer is written as.
     request_ids: Vec<String>,
@@ -17896,8 +18088,20 @@ struct AnswerSoFar {
     credits: u128,
     /// The output counted against the model's declared limit: for each
     /// request, the ceiling it stopped at or the completion it reported,
-    /// whichever is larger.
+    /// whichever is larger, and for one whose stream was lost what its text
+    /// comes to ([`DROPPED_BYTES_PER_TOKEN`]).
     generated: u64,
+    /// The tokens the model's window is sure to have left, once a stream was
+    /// lost: no request asks for more.
+    window_left: Option<u64>,
+    /// Whether these requests gave any of the answer.
+    grew: bool,
+    /// Whether what arrived is another text than was generated, so that it can
+    /// be written but not gone on from.
+    inexact: bool,
+    /// Why the last of these requests lost its stream, until the request that
+    /// goes on from it is answered.
+    lost: Option<AppError>,
 }
 
 /// The prompt, completion and reasoning tokens reported (`usage`) by one
@@ -17925,6 +18129,8 @@ enum RoundRead {
     Answered(Box<RoundAnswer>),
     /// See [`RoundOutcome::PrefixRefused`].
     PrefixRefused(AppError),
+    /// See [`RoundOutcome::Dropped`].
+    Dropped(LostStream),
 }
 
 /// One request's answer, read to its end and settled, with nothing of it
@@ -18327,6 +18533,14 @@ struct TurnPrep {
     output_limit: u32,
     /// The requests the answer under way took before the current one.
     answer: AnswerSoFar,
+    /// How often this turn went on with an answer whose stream was lost
+    /// ([`MAX_RESUMES`]). Raised in one place ([`Self::take_resume`]) and never
+    /// lowered.
+    resumes: u32,
+    /// Of a regeneration, its answer as it last stopped at a ceiling: all
+    /// that may take the place of the answer being replaced when the turn
+    /// cannot go on, since the rest was cut off by a lost stream.
+    stood: Option<(AnswerSoFar, Vec<Item>)>,
     attach: AttachPlan,
     /// What its next request sends.
     context: TurnContext,
@@ -19618,13 +19832,102 @@ impl TurnPrep {
         self.answer.tokens = self.answer.tokens.plus(tokens);
         self.answer.credits += self.hold.credits;
         self.answer.generated = self.answer.generated.saturating_add(generated);
+        if let Some(left) = &mut self.answer.window_left {
+            *left = left.saturating_sub(generated);
+        }
+        self.answer.grew = true;
+        if self.revises() {
+            self.stood = Some((self.answer.clone(), answer.clone()));
+        }
         self.context.continuation = Some(Continuation::push(&mut self.context.items, answer));
+    }
+
+    /// Carry what arrived of an answer whose stream was lost, as
+    /// [`Self::carry_answer`] does one that stopped at its ceiling. Its output
+    /// was never reported, and is estimated from the text. An answer that gave
+    /// no text is asked for again as it first was.
+    fn carry_dropped(
+        &mut self,
+        record_id: Option<String>,
+        dropped: items_answer::Dropped,
+        cause: AppError,
+    ) {
+        let begun = self.context.take_answer();
+        let gained = dropped.gained();
+        let input = i64::from(dropped.input_tokens);
+        self.answer.request_ids.extend(record_id);
+        self.answer.tokens = self.answer.tokens.plus(RoundTokens {
+            input: Some(input),
+            ..RoundTokens::default()
+        });
+        self.answer.credits += self.hold.credits;
+        self.answer.generated = self
+            .answer
+            .generated
+            .saturating_add((gained as u64).div_ceil(DROPPED_BYTES_PER_TOKEN));
+        // What arrived counts here as the pricing contract counts it, which is
+        // never too few: a request must not ask past the window.
+        let window = self.route.context_length();
+        let arrived = items::prompt_tokens(&dropped.items, None)
+            .saturating_sub(items::prompt_tokens(&begun, None));
+        self.answer.window_left = (window > 0).then(|| {
+            window
+                .saturating_sub(u64::from(dropped.input_tokens))
+                .saturating_sub(arrived)
+        });
+        self.answer.grew |= gained > 0;
+        self.answer.inexact = !dropped.exact;
+        self.answer.lost = Some(cause);
+        self.context.continuation = (!dropped.items.is_empty())
+            .then(|| Continuation::push(&mut self.context.items, dropped.items));
+    }
+
+    /// Take one of the turn's [`MAX_RESUMES`] to go on with the answer
+    /// [`Self::carry_dropped`] now carries, and say whether there was one. The
+    /// only place the count is raised, before anything is paid. `again` is
+    /// whether the request that lost its stream was itself one of them, and
+    /// one of those that added nothing is the last.
+    fn take_resume(&mut self, again: bool, gained: bool) -> bool {
+        let may = self.resumes < MAX_RESUMES
+            && (gained || !again)
+            && !self.answer.inexact
+            && self.answer.generated < u64::from(self.output_limit)
+            && self.answer.window_left != Some(0);
+        self.resumes += u32::from(may);
+        may
+    }
+
+    /// Whether the answer replaces another rather than finishing it.
+    fn revises(&self) -> bool {
+        self.attach.supersedes.is_some() && !self.continues
     }
 
     /// Whether an answer is being carried into a continuation that has not
     /// been answered yet: what a failure of that request must not lose.
     fn carries_answer(&self) -> bool {
         self.context.continuation.is_some() && !self.answer.request_ids.is_empty()
+    }
+
+    /// Take the answer a turn that cannot go on is to write, and whether it can
+    /// be continued: what it carries, unless that would leave the person with
+    /// less than they have. A regeneration writes only what stopped at a
+    /// ceiling, and a continued answer that gained nothing is not written
+    /// again. The answer's requests are then [`Self::answer`]'s.
+    fn take_standing(&mut self) -> Option<(Vec<Item>, bool)> {
+        let (mut items, resumable) = if self.revises() {
+            let (answer, items) = self.stood.take()?;
+            self.answer = answer;
+            (items, true)
+        } else if self.carries_answer() && self.answer.grew {
+            (self.context.take_answer(), !self.answer.inexact)
+        } else {
+            return None;
+        };
+        // A call among them was never run, and no later turn could be sent it.
+        let all = items.len();
+        items.retain(|item| !matches!(item, Item::FunctionCall { .. }));
+        let resumable = resumable && items.len() == all;
+        Some((items, resumable))
     }
 
     /// Attach `body` to `request`: as JSON for every turn without a prefix
@@ -19941,6 +20244,7 @@ impl TurnPrep {
         // A round whose answer was continued before it called a tool is
         // written as one action, carrying every request it took.
         let answer = std::mem::take(&mut self.answer);
+        self.stood = None;
         let action_id = Uuid::now_v7().to_string();
         db::insert_action(
             &self.db_conn,
@@ -20564,6 +20868,45 @@ pub(crate) fn inline_refund(body: &serde_json::Value) -> Option<&serde_json::Val
 /// checked against `budget` like any request.
 pub const MAX_TURN_ROUNDS: usize = 8;
 
+/// The most times one turn goes on with an answer whose stream was lost,
+/// whatever its rounds and however far each got: each is a request paid for
+/// without the person being asked.
+const MAX_RESUMES: u32 = 3;
+
+/// How long after the last of a lost stream the turn may still go on with its
+/// answer by itself. Past it the computer slept, or the network was away, and
+/// the person is offered the answer so far to continue instead.
+///
+/// By the wall clock, which goes on while the computer sleeps.
+const RESUME_WITHIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How long after a stream was lost its turn waits for that request's hold to
+/// settle. The gateway may take a minute to find that its client is gone
+/// (`eidola-server-gateway`'s `CLIENT_STALL_LIMIT`), and calls the refund
+/// provisional until it has.
+///
+/// By the wall clock, which goes on while the computer sleeps.
+const RESUME_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// The seconds between the times the turn asks for that settlement.
+const RESUME_SETTLE_ASKS: [u64; 7] = [1, 2, 4, 8, 15, 30, 30];
+
+/// The bytes of text taken as one token where a lost stream never said how
+/// many it generated: an ordinary figure, where the pricing contract's is a
+/// bound and would end a long answer early.
+const DROPPED_BYTES_PER_TOKEN: u64 = 4;
+
+/// An answer whose stream was lost ([`RoundOutcome::Dropped`]).
+struct LostStream {
+    /// Whether the turn may go on with it ([`TurnPrep::take_resume`]).
+    resume: bool,
+    /// When the last of the stream came, and when it was found lost, by the
+    /// wall clock in milliseconds.
+    last_heard: i64,
+    noticed: i64,
+    cause: AppError,
+}
+
 /// What one round of a turn's bounded loop produced.
 enum RoundOutcome {
     /// The model answered: the `inference` action is persisted and the turn is
@@ -20585,6 +20928,11 @@ enum RoundOutcome {
     /// the answer so far is the final partial message of the next request,
     /// and the loop funds that request and sends it as part of the same round.
     Continued,
+    /// The answer's stream was lost before it said how it ended: the request
+    /// is in the Record, what arrived is carried as a continued answer is
+    /// ([`TurnPrep::carry_dropped`]), and the loop goes on with it or ends the
+    /// turn with it.
+    Dropped(LostStream),
 }
 
 /// One tool call as the model requested it.
@@ -23232,6 +23580,12 @@ impl LeadingHeaderFilter {
         self.state = HeaderFilterState::Passing;
         std::mem::take(&mut self.held)
     }
+}
+
+/// Whether `text`, the start of a message, ends before its first line can be
+/// judged ([`LeadingHeaderFilter`]).
+fn undecided_first_line(text: &str) -> bool {
+    !text.contains('\n') && header_prefix_viable(text)
 }
 
 /// Whether an incomplete first line could still become a header line — `#`,
