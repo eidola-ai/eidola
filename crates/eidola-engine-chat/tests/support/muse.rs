@@ -284,6 +284,7 @@ pub fn read(
     let calls = PrefixedCallIds(format!("call-{}-", self::ids(prompt).len()));
     let mut parser = OutputParser::new(t, begun, schemas, calls).unwrap();
     let mut answer = Answer::continuing(last);
+    answer.take(parser.opening());
     for (at, &id) in ids.iter().enumerate() {
         answer.take(parser.push_token(t, id).unwrap());
         assert!(!parser.resumes_exactly(), "only an ending resumes");
