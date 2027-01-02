@@ -130,6 +130,7 @@ impl Geometry {
             max_model_len: 4096,
             kv_groups: Vec::new(),
             max_draft_tokens: self.drafts,
+            draft_steps: None,
             num_state_slots: self.slots,
             buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
             window_chain: None,

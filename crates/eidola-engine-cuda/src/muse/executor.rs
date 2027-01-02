@@ -28,7 +28,7 @@ mod program;
 use eidola_engine::executor::{Executor, ExecutorError, SeqEntry, Slot, StepInput, StepOutput};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{
-    AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK,
+    AttentionKind, Bucket, Coverage, DraftSteps, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK,
 };
 use eidola_engine_model::muse::{LayerKind, MuseDrafter, MuseModel, WeightFormat};
 
@@ -85,6 +85,9 @@ pub struct MuseCudaExecutorConfig {
     /// Drafted tokens a speculative step, fewer than the rows of the drafter's block; 0
     /// for no drafting and no drafter group.
     pub draft_tokens: u32,
+    /// The widths drafting steps through with the load, `draft_tokens` the first; none for
+    /// that one always. Decode steps of each have rungs for as many rows as run at it.
+    pub draft_steps: Option<DraftSteps>,
     pub sampleable_vocab_size: u32,
     /// Fast: keys the target's sliding layers split their windows at, whole blocks and a
     /// multiple of 64; none for one reduction over the whole window. The two round
@@ -320,6 +323,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
             max_model_len: cfg.max_model_len,
             kv_groups,
             max_draft_tokens: k,
+            draft_steps: cfg.draft_steps.clone(),
             num_state_slots: cfg.num_state_slots,
             buckets: cfg.buckets.clone(),
             window_chain: None,
@@ -435,7 +439,10 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
     fn prepare_rungs(&mut self, capture: bool) -> Result<()> {
         let fast = self.dev.profile() == QwenProfile::Fast;
         let mut tables = Vec::new();
-        let ladders = crate::rungs::draft_ladders(&self.cfg.buckets, self.cfg.draft_tokens);
+        let ladders = match &self.cfg.draft_steps {
+            None => crate::rungs::draft_ladders(&self.cfg.buckets, self.cfg.draft_tokens),
+            Some(steps) => crate::rungs::stepped_ladders(&self.cfg.buckets, steps),
+        };
         let rungs = (ladders.iter()).flat_map(|(w, rows)| rows.iter().map(|&r| (*w, r)));
         for (width, rows) in rungs {
             let max_len = self.cfg.max_model_len;

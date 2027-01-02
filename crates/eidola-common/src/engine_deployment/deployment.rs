@@ -421,6 +421,13 @@ pub fn check_deployment(
         measured.sizing.draft_tokens,
     )
     .map_err(|e| format!("{at}: {e}"))?;
+    if measured.draft_steps.is_some() && !side.architecture.draft_follows_load() {
+        return Err(format!(
+            "{at}: {} is set, but {} drafts one width whatever the load",
+            n(env::DRAFT_STEPS),
+            side.architecture
+        ));
+    }
     let packs: Vec<ModelPack<'_>> = c
         .packs
         .iter()
@@ -1388,6 +1395,33 @@ shim:
                     "{err}"
                 );
             }
+        }
+    }
+
+    /// A deployment may set draft steps only where its architecture's width
+    /// follows the load, which none served yet does.
+    #[test]
+    fn draft_steps_are_refused_where_the_width_is_fixed() {
+        for architecture in Architecture::ALL {
+            if !architecture.is_implemented() {
+                continue;
+            }
+            assert!(!architecture.draft_follows_load(), "{architecture}");
+            let mut fixture = DeploymentFixture::cuda(architecture);
+            fixture.env.insert(env::DRAFT_TOKENS, "3".into());
+            let check = |fixture: &DeploymentFixture| {
+                check_deployment(
+                    "config",
+                    fixture.config_yaml().as_bytes(),
+                    "sidecar",
+                    fixture.sidecar_json().as_bytes(),
+                )
+            };
+            assert_eq!(check(&fixture).unwrap().measured.draft_steps, None);
+            fixture.env.insert(env::DRAFT_STEPS, "3:48-64,0".into());
+            let err = check(&fixture).unwrap_err();
+            let why = format!("ENGINE_DRAFT_STEPS is set, but {architecture} drafts one width");
+            assert!(err.contains(&why), "{err}");
         }
     }
 

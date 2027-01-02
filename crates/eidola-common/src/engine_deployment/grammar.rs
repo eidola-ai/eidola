@@ -70,6 +70,12 @@ pub mod env {
     pub const MAX_PREFILL_CHUNK: &str = "MAX_PREFILL_CHUNK";
     /// Speculative draft width `k` (MTP depths); 0 disables speculation.
     pub const DRAFT_TOKENS: &str = "DRAFT_TOKENS";
+    /// The widths drafting steps down through as more sequences run
+    /// ([`super::DraftSteps`]'s spelling), the widest of them `DRAFT_TOKENS`.
+    /// Optional: unset, every step drafts `DRAFT_TOKENS`. Refused for an
+    /// architecture whose width does not follow the load
+    /// (`crate::architecture::Architecture::draft_follows_load`).
+    pub const DRAFT_STEPS: &str = "DRAFT_STEPS";
     /// Requests admitted to the engine at once (running plus queued).
     pub const MAX_REQUESTS: &str = "MAX_REQUESTS";
     /// Whether finished keyed requests' KV is kept for reuse (`true` / `false`).
@@ -104,6 +110,7 @@ pub mod env {
         MAX_BATCHED_TOKENS,
         MAX_PREFILL_CHUNK,
         DRAFT_TOKENS,
+        DRAFT_STEPS,
         MAX_REQUESTS,
         PREFIX_CACHE,
         CACHE_IDLE_TTL_SECS,
@@ -400,6 +407,8 @@ pub struct MeasuredConfig {
     pub executor: ExecutorSettings,
     pub bind_addr: core::net::SocketAddr,
     pub sizing: Sizing,
+    /// The widths drafting steps through with the load; none for `draft_tokens` always.
+    pub draft_steps: Option<DraftSteps>,
     pub cache: CacheConfig,
     /// Host memory for the prefix cache's host tier, in bytes (0: none).
     pub kv_host_bytes: u64,
@@ -646,6 +655,21 @@ pub fn parse_measured(
         )));
     }
 
+    let draft_steps = (lookup(&n(env::DRAFT_STEPS)).filter(|v| !v.is_empty()))
+        .map(|v| DraftSteps::parse(&v))
+        .transpose()
+        .map_err(|e| ConfigError(format!("{}: {e}", n(env::DRAFT_STEPS))))?;
+    // The KV, the step and the scratch are sized from the one width.
+    if let Some(steps) = &draft_steps
+        && steps.widest() != sizing.draft_tokens
+    {
+        return Err(ConfigError(format!(
+            "{} must start at the width {} names",
+            n(env::DRAFT_STEPS),
+            n(env::DRAFT_TOKENS)
+        )));
+    }
+
     let enabled = parse_prefix_cache(&get(env::PREFIX_CACHE)?).ok_or_else(|| {
         ConfigError(format!(
             "{} must be `true` or `false`",
@@ -706,6 +730,7 @@ pub fn parse_measured(
         executor,
         bind_addr,
         sizing,
+        draft_steps,
         cache,
         kv_host_bytes,
     })
@@ -1004,6 +1029,41 @@ pub(super) mod tests {
         map: &std::collections::BTreeMap<&'static str, String>,
     ) -> Result<MeasuredConfig, String> {
         parse_measured(&Env::default(), &|name| map.get(name).cloned()).map_err(|e| e.0)
+    }
+
+    /// Steps are optional, start at `DRAFT_TOKENS`, and change nothing else
+    /// of a configuration.
+    #[test]
+    fn draft_steps_start_at_the_draft_width() {
+        let mut map = cuda_env();
+        let fixed = parse_map(&map).unwrap();
+        assert_eq!(fixed.draft_steps, None);
+        map.insert(env::DRAFT_STEPS, String::new());
+        assert_eq!(parse_map(&map).unwrap(), fixed);
+        map.insert(env::DRAFT_STEPS, "3:48-64,0".into());
+        let stepped = parse_map(&map).unwrap();
+        let steps = Some(DraftSteps::parse("3:48-64,0").unwrap());
+        assert_eq!(stepped.draft_steps, steps);
+        assert_eq!(
+            MeasuredConfig {
+                draft_steps: None,
+                ..stepped
+            },
+            fixed
+        );
+        for (text, why) in [
+            ("2:48-64,0", "must start at the width DRAFT_TOKENS names"),
+            (
+                "7:6-8,3:48-64,0",
+                "must start at the width DRAFT_TOKENS names",
+            ),
+            ("3:64-48,0", "DRAFT_STEPS: a width must return at fewer"),
+            ("3:48-64", "DRAFT_STEPS: the last width"),
+        ] {
+            map.insert(env::DRAFT_STEPS, text.into());
+            let err = parse_map(&map).unwrap_err();
+            assert!(err.contains(why), "{text}: {err}");
+        }
     }
 
     /// Under a prefix every variable is read by its prefixed name, never the

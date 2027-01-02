@@ -152,6 +152,21 @@ impl Architecture {
             Executor::Cuda => self.mtp_layers(),
         }
     }
+
+    /// Whether a deployment of this architecture may have its draft width
+    /// follow the load (`engine_deployment::env::DRAFT_STEPS`): only where its
+    /// executor runs every width of the steps and is tested across them.
+    pub const fn draft_follows_load(self) -> bool {
+        match self {
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Architecture {

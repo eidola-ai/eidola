@@ -263,6 +263,7 @@ impl DsCpuExecutor {
             max_model_len: cfg.max_model_len,
             kv_groups,
             max_draft_tokens: cfg.draft_width,
+            draft_steps: None,
             num_state_slots: cfg.num_state_slots,
             buckets: cfg.buckets.clone(),
             window_chain: Some(WindowChain {

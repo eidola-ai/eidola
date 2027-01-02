@@ -21,6 +21,7 @@
 
 #[cfg(feature = "deployment")]
 pub mod deployment;
+mod draft_steps;
 mod grammar;
 mod host_memory;
 mod sizing;
@@ -31,6 +32,7 @@ pub(crate) mod yaml_events;
 pub use crate::architecture::{
     Architecture, HybridDims, MemoryModel, PooledDims, Shape, SparseMoeDims, WindowedDims,
 };
+pub use draft_steps::*;
 pub use grammar::*;
 pub use host_memory::*;
 pub use sizing::*;

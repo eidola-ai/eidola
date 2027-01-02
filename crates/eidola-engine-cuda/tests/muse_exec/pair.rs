@@ -85,6 +85,7 @@ pub fn config(blocks: u32, window_blocks: u32, k: u32) -> MuseCudaExecutorConfig
         max_model_len: 1024,
         buckets: vec![bucket(1, 16), bucket(8, 64), bucket(32, 256)],
         draft_tokens: k,
+        draft_steps: None,
         sampleable_vocab_size: SAMPLEABLE,
         window_split: None,
         graphs: super::EAGER.graphs,
@@ -101,6 +102,7 @@ pub fn cpu_config(c: &MuseCudaExecutorConfig) -> MuseCpuExecutorConfig {
         max_model_len: c.max_model_len,
         buckets: c.buckets.clone(),
         draft_tokens: c.draft_tokens,
+        draft_steps: c.draft_steps.clone(),
         sampleable_vocab_size: c.sampleable_vocab_size,
         // The drafts it made, to compare.
         record: c.draft_tokens > 0,

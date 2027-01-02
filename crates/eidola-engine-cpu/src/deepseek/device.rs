@@ -810,6 +810,7 @@ mod tests {
                 group(AttentionKind::Sliding { window }, 4, 1),
             ],
             max_draft_tokens: 0,
+            draft_steps: None,
             num_state_slots: 1,
             buckets: Vec::new(),
             window_chain: None,

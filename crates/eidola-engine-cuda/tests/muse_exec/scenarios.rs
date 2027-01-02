@@ -5,6 +5,7 @@
 
 use eidola_engine::engine::CacheScope;
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine::spec::DraftSteps;
 use eidola_engine_cuda::muse::MuseDevice;
 
 use super::Path;
@@ -162,6 +163,38 @@ pub fn placeholder_anchors<D: MuseDevice + 'static>(
         .filter(|&&t| t == IMAGE || t == IMAGE + 1)
         .count();
     assert!(anchors > 0, "no placeholder was sampled");
+    rung_steps(&h)
+}
+
+/// A load that crosses the draft steps both ways, over pools small enough to preempt, with
+/// a host tier: both executors agree at every width and across every change.
+pub fn stepped<D: MuseDevice + 'static>(make: &dyn Fn() -> D, path: Path) -> u64 {
+    let _guard = super::memlock_guard();
+    let steps = DraftSteps::parse("7:2-4,3:6-9,0").expect("steps");
+    let mut cfg = config(40, 40, steps.widest());
+    (cfg.host_blocks, cfg.draft_steps) = (128, Some(steps));
+    let mut h = Harness::new(make(), cfg, path, 7);
+    let mut rng = TestRng(44);
+    let (mut id, mut changes, mut last) = (0, 0, 7);
+    for turn in 0..90 {
+        while h.eng.unfinished() < [2, 7, 13, 5, 1][turn / 9 % 5] {
+            let n = 3 + rng.below(28);
+            h.submit(request(
+                id,
+                rng.tokens(n, VOCAB),
+                params(id),
+                14,
+                keyed(id % 200),
+            ));
+            id += 1;
+        }
+        h.step();
+        changes += u32::from(h.eng.draft_width() != last);
+        last = h.eng.draft_width();
+    }
+    h.run();
+    assert!(changes >= 6, "{changes} changes of width");
+    assert!(h.eng.stats().preemptions > 0, "nothing was preempted");
     rung_steps(&h)
 }
 
