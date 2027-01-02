@@ -205,8 +205,61 @@ impl Script {
     }
 }
 
+/// See [`super::MockConfig::items_script`].
+pub type Scripts = Arc<std::sync::Mutex<std::collections::VecDeque<Script>>>;
+
+/// Answer the first requests with `scripts`, one each.
+pub fn scripts(scripts: impl IntoIterator<Item = Script>) -> Scripts {
+    Arc::new(std::sync::Mutex::new(scripts.into_iter().collect()))
+}
+
+/// Where in an answer's events something happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Once this many events were passed on, `response.created` the first.
+    Event(usize),
+    /// Once `response.done` was passed on.
+    Done,
+}
+
+/// How a stream ends before its `[DONE]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// The connection closes under it, halfway through an event.
+    Abort,
+    /// The body ends.
+    End,
+    /// The gateway's own early ending: the refunds, if any, and the body ends.
+    Refund,
+    /// Nothing more comes, until [`super::MockConfig::stream_hold`] is
+    /// released or the client leaves.
+    Silence,
+}
+
+/// What becomes of one answer's events on their way to the client.
+#[derive(Clone, Debug, Default)]
+pub struct Tamper {
+    /// `response.not_continuable` is put in once this many were passed on.
+    pub warn: Option<usize>,
+    pub cut: Option<(At, Cut)>,
+}
+
+/// See [`super::MockConfig::tampers`].
+pub type Tampers = Arc<std::sync::Mutex<std::collections::VecDeque<Tamper>>>;
+
+/// Cut the `n`th answer as `cuts[n]` says.
+pub fn cuts(cuts: &[(At, Cut)]) -> Tampers {
+    let cuts = cuts.iter().map(|cut| Tamper {
+        warn: None,
+        cut: Some(*cut),
+    });
+    Arc::new(std::sync::Mutex::new(cuts.collect()))
+}
+
 /// What the relay needs to know of the mock.
 pub struct Relay {
+    pub tamper: Tamper,
+    pub hold: super::StreamHold,
     pub model: String,
     /// What to answer with, if not with what the chat arm says.
     pub script: Option<Script>,
@@ -297,6 +350,18 @@ pub async fn relay(
             out.extend(answer.rewrite(&event));
         }
         write_chunk(to, &out).await?;
+        if let Some(cut) = answer.cut.filter(|cut| *cut != Cut::Refund) {
+            match cut {
+                Cut::Abort => to.write_all(b"40\r\ndata: {\"ty").await?,
+                Cut::End => to.write_all(b"0\r\n\r\n").await?,
+                _ => answer.relay.hold.hold_unless_closed(to).await,
+            }
+            to.flush().await?;
+            to.shutdown().await?;
+            // The mock's engine goes on to what it would have said.
+            while from.read(&mut read).await? > 0 {}
+            return Ok(None);
+        }
         // Refunds held short of their event's blank line are passed on so too.
         if String::from_utf8_lossy(&events)
             .strip_prefix("data: ")
@@ -382,6 +447,9 @@ struct Answer {
     finish: Option<String>,
     continuable: Option<bool>,
     done: bool,
+    /// The events passed on, and how the stream was cut after them.
+    passed: usize,
+    cut: Option<Cut>,
 }
 
 impl Answer {
@@ -400,7 +468,37 @@ impl Answer {
             finish: None,
             continuable: None,
             done: false,
+            passed: 0,
+            cut: None,
         }
+    }
+
+    /// `events` as [`Tamper`] lets them pass.
+    fn tamper(&mut self, events: Vec<Value>) -> Vec<Value> {
+        let mut out = Vec::new();
+        for event in events {
+            if self.cut.is_some() {
+                let refund = self.cut == Some(Cut::Refund) && event["type"] == "response.refund";
+                out.extend(refund.then_some(event));
+                continue;
+            }
+            let ended = event["type"] == "response.done";
+            out.push(event);
+            self.passed += 1;
+            if self.relay.tamper.warn == Some(self.passed) {
+                out.push(not_continuable());
+                self.passed += 1;
+            }
+            if let Some((at, cut)) = self.relay.tamper.cut
+                && match at {
+                    At::Event(n) => self.passed >= n,
+                    At::Done => ended,
+                }
+            {
+                self.cut = Some(cut);
+            }
+        }
+        out
     }
 
     fn rewrite(&mut self, event: &[u8]) -> Vec<u8> {
@@ -417,8 +515,11 @@ impl Answer {
         match data.as_deref().map(str::trim) {
             Some("[DONE]") => {
                 self.finish(&mut out);
+                let out = self.tamper(out);
                 let mut bytes = encode(&out, boundary);
-                bytes.extend_from_slice(event);
+                if self.cut.is_none() {
+                    bytes.extend_from_slice(event);
+                }
                 return bytes;
             }
             Some(data) => match serde_json::from_str::<Value>(data) {
@@ -427,6 +528,7 @@ impl Answer {
             },
             None => return event.to_vec(),
         }
+        let out = self.tamper(out);
         encode(&out, boundary)
     }
 
@@ -654,7 +756,7 @@ impl Answer {
         let count = |k: &str| self.usage[k].as_u64();
         let tokens = count("prompt_tokens")? + count("completion_tokens")?;
         debug_assert!(self.base <= self.items.len());
-        (self.done && self.relay.replays).then_some((self.items, tokens))
+        (self.done && self.cut.is_none() && self.relay.replays).then_some((self.items, tokens))
     }
 }
 

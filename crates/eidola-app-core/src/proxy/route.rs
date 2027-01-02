@@ -55,7 +55,7 @@ use crate::keyed::{CACHE_KEY_PLACEHOLDER, KeyedBody};
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
 use crate::proxy_cache::{Anchor, Generated, ProxyCacheStore, ProxyLineage};
-use crate::route::{Catalog, Opening, Requester, Route, Target, Upstream};
+use crate::route::{Catalog, GATEWAY_STREAM_IDLE, Opening, Requester, Route, Target, Upstream};
 use crate::turn_items::Wire;
 use crate::whole_answer::{NodeEvent, WholeAnswer};
 use crate::{
@@ -125,18 +125,6 @@ pub const KEPT_CATALOG_FOR: std::time::Duration = std::time::Duration::from_secs
 /// (`eidola-server-gateway`'s `CLIENT_STALL_LIMIT`), so a turn stalled this
 /// long behind its caller has already lost the rest of a billed answer.
 const CALLER_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The longest the Eidola gateway's stream may say nothing at all before the
-/// read gives up on it, whether or not anyone is still waiting for the answer.
-///
-/// The gateway writes a frame on every tick from the moment it answers
-/// (`eidola-server-gateway`'s `padding::TICK`, fifty milliseconds), whatever
-/// its engine is doing, so silence is a gateway or a path that has stopped,
-/// never a slow model. The bound a direct engine's padded stream is held to
-/// ([`crate::direct_engine::STREAM_IDLE_LIMIT`]), for the same reason. A read
-/// it ends is a read that failed: the hold settles from whatever refunds
-/// arrived, and through recovery for their absence, as for any cut stream.
-const GATEWAY_STREAM_IDLE: std::time::Duration = crate::direct_engine::STREAM_IDLE_LIMIT;
 
 /// The deadline on a request to the Eidola gateway, connection to last byte.
 ///

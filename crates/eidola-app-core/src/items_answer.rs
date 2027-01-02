@@ -171,6 +171,11 @@ impl Reader {
         self.hold.past_ceiling()
     }
 
+    /// Whether the answer said how it ended.
+    pub(crate) fn ended(&self) -> bool {
+        self.ending.is_some()
+    }
+
     /// Read one event; what of it the caller is shown. Nothing is read past
     /// the ceiling or a failure, and the stream goes on to its refunds.
     pub(crate) fn read(&mut self, json: &Value) -> Option<Shown> {

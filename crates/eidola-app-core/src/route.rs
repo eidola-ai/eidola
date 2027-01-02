@@ -182,6 +182,20 @@ impl Upstream {
     }
 }
 
+/// The longest the Eidola gateway's stream may say nothing at all before the
+/// read gives up on it, whether or not anyone is still waiting for the answer.
+///
+/// The gateway writes a frame on every tick from the moment it answers
+/// (`eidola-server-gateway`'s `padding::TICK`, fifty milliseconds), whatever
+/// its engine is doing, so silence is a gateway or a path that has stopped,
+/// never a slow model or a long prompt. A request still queued has no answer
+/// yet: that wait is for the response's head, which this does not bound. The
+/// bound a direct engine's padded stream is held to
+/// ([`crate::direct_engine::STREAM_IDLE_LIMIT`]), for the same reason. A read
+/// it ends is a read that failed: the hold settles from whatever refunds
+/// arrived, and through recovery for their absence, as for any cut stream.
+pub(crate) const GATEWAY_STREAM_IDLE: std::time::Duration = crate::direct_engine::STREAM_IDLE_LIMIT;
+
 /// The longest answer an on-device model is asked for. A small model can go on
 /// for as long as it is let, and nothing else ends such an answer while nobody
 /// is watching it.
