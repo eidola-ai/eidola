@@ -618,26 +618,94 @@ fn an_answer_from_other_weights_is_refused() {
     }
 }
 
+/// **An answer cut inside a call goes on in the formats that take its raw text
+/// back, and declares all of it**: the request is one such a model's node serves,
+/// it declares the finished items and the raw text as what the engine holds, and
+/// what comes after declares the whole answer. The raw text and its lengths go
+/// with that one request: the lengths kept are the finished call's own.
+#[test]
+fn an_answer_cut_inside_a_call_declares_all_of_it() {
+    const RAW: &str = "<tool_call>\n<function=lookup>";
+    for format in ["Qwen4Moe35BA3B", "DeepSeekV41Flash"] {
+        run(move || {
+            let told = with(text("Looking it up."), "tokens", "BBH");
+            let first = with(call("c1", "{\"q\":\"tide\"}"), "tokens", "CD");
+            let raw = json!({"type": "unfinished", "content": RAW, "tokens": "L"});
+            let second = with(call("c2", "{\"q\":\"tide\"}"), "tokens", "CE");
+            let script = |items: &[&Value], output_tokens, cut| Script {
+                items: items.iter().map(|i| (*i).clone()).collect(),
+                output_tokens,
+                cut,
+            };
+            let scripts = [
+                script(&[&told, &first, &raw], 1_300, true),
+                script(&[&second], 1_100, false),
+                script(&[&text("Done.")], 3, false),
+            ];
+            let mut config = declaring(Some(format), true, &scripts);
+            config.declared_max_output = Some(131_072);
+            config.context_length = Some(262_144);
+            config.token_rates = chat_harness::ONE_RUNG_RATES;
+            let (mock, core, _dir) = setup(config);
+            let answer = turn(&core, &question(), None).unwrap();
+            assert_eq!(answer.content, "Done.");
+
+            let bodies = mock.items_bodies();
+            assert_eq!(bodies.len(), 3);
+            let ends = |body: &Value, with: &[Value]| {
+                let input = body["input"].as_array().unwrap();
+                assert_eq!(input[input.len() - with.len()..], *with);
+            };
+            ends(&bodies[1], &[sent(&told), sent(&first), sent(&raw)]);
+            let outputs = ["c1", "c2"].map(|id| output(id, "found \"tide\""));
+            let round = [sent(&told), sent(&first), sent(&second)];
+            ends(&bodies[2], &[&round[..], &outputs].concat());
+            let declared = declared(&mock);
+            assert!(declared[1].unwrap() > 1_300, "{declared:?}: past the cut");
+            // The mock reports a prompt by its text, which for the first answer's
+            // is far under the 1,300 tokens it says they were.
+            let question = declared[1].unwrap() - 1_300;
+            assert!(
+                declared[2].unwrap() > question + 1_000,
+                "{declared:?}: past the whole answer"
+            );
+            assert_eq!(mock.declaration_mismatches(), 0);
+            assert_eq!(mock.declared_refusals(), 0);
+            assert_eq!(mock.hold_mismatches(), 0);
+            assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+            let blocks = stored(&core, &answer.space_id, ActionType::ToolCall);
+            let lengths: Vec<_> = blocks.iter().map(|b| b.token_lengths.clone()).collect();
+            assert_eq!(lengths, ["BBH", "CD", "CE"].map(|l| Some(l.to_string())));
+        });
+    }
+}
+
 /// **What a length left of a call is no part of an answer**: a turn whose answer
-/// ends in an unfinished item shows, stores and sends on only what was finished,
+/// ends in an unfinished item, and can no longer be continued, shows, stores and sends on only what was finished,
 /// runs a call that was, and is cut off without offering to be continued.
 #[test]
 fn an_unfinished_item_is_neither_stored_nor_sent() {
     const RAW: &str = "<tool_call>\n<function=lookup>";
-    let unfinished = || json!({"type": "unfinished", "content": RAW});
+    let unfinished = || json!({"type": "unfinished", "content": RAW, "tokens": "L"});
+    let notice = chat_harness::items::not_continuable;
     run(move || {
         let scripts = [
             Script {
                 items: vec![
-                    text("Looking it up."),
-                    call("c1", "{\"q\":\"tide\"}"),
+                    with(text("Looking it up."), "tokens", "BBH"),
+                    with(call("c1", "{\"q\":\"tide\"}"), "tokens", "CD"),
+                    notice(),
                     unfinished(),
                 ],
                 output_tokens: 30,
                 cut: true,
             },
             Script {
-                items: vec![text("High at noon."), unfinished()],
+                items: vec![
+                    with(text("High at noon."), "tokens", "BBH"),
+                    notice(),
+                    unfinished(),
+                ],
                 output_tokens: 20,
                 cut: true,
             },
@@ -647,7 +715,7 @@ fn an_unfinished_item_is_neither_stored_nor_sent() {
                 cut: false,
             },
         ];
-        let (mock, core, _dir) = setup(declaring(MIMO, false, &scripts));
+        let (mock, core, _dir) = setup(declaring(MIMO, true, &scripts));
         let answer = turn(&core, "When is high tide?", None).unwrap();
         assert_eq!(answer.content, "High at noon.");
         assert!(answer.truncated && !answer.continuable);
@@ -661,8 +729,15 @@ fn an_unfinished_item_is_neither_stored_nor_sent() {
         }
         let input = bodies[1]["input"].as_array().unwrap();
         assert_eq!(input.last(), Some(&output("c1", "found \"tide\"")));
-        for kind in [ActionType::ToolCall, ActionType::Inference] {
-            for block in stored(&core, &answer.space_id, kind) {
+        // The lengths of the item before it can reach into its text.
+        for (kind, lengths) in [
+            (ActionType::ToolCall, &[Some("BBH"), None][..]),
+            (ActionType::Inference, &[None]),
+        ] {
+            let blocks = stored(&core, &answer.space_id, kind);
+            let held = blocks.iter().map(|b| b.token_lengths.as_deref());
+            assert_eq!(held.take(lengths.len()).collect::<Vec<_>>(), lengths);
+            for block in blocks {
                 let held = [block.text_content, block.data, block.tool_name];
                 assert!(!held.iter().flatten().any(|text| text.contains("<")));
             }

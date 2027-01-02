@@ -10920,6 +10920,241 @@ fn scripted(items: &[(Vec<serde_json::Value>, bool)]) -> (MockServer, AppCore, t
     (mock, core, dir)
 }
 
+/// **An answer written up to its calls is continued by hand from its text before
+/// them**, which is exactly what the model first generated: the raw text is gone
+/// by then, and the model writes the call again. So too where the last request
+/// of the answer went on from a raw text itself, which is no part of the prompt
+/// it is continued on.
+#[test]
+fn an_answer_written_up_to_a_cut_call_is_continued_by_hand() {
+    // How many requests are cut before the turn ends.
+    for cuts in [1, 2] {
+        run(move || {
+            // Its lengths reach into the raw text, and go with that.
+            let mut told = said("One moment.");
+            told["tokens"] = "BHL".into();
+            let mut scripts = vec![
+                cut(vec![told, unfinished(CUT_CALL)]),
+                cut(vec![echo_call(1), unfinished(CUT_CALL)]),
+            ];
+            scripts.truncate(cuts);
+            scripts.extend([
+                whole("refused"),
+                items_answer(vec![said(" Now."), echo_call(2)]),
+                whole("High at noon."),
+            ]);
+            let chat = ChatBehavior::LongAnswer {
+                requests: 9,
+                fail_at: Some(cuts as u64 + 1),
+            };
+            let (mock, core, _dir) = losing(
+                scripts,
+                &[],
+                MockConfig {
+                    replays: true,
+                    ..ladder_config(chat, 131_072)
+                },
+            );
+            with_echo_tool(&core);
+            let (result, _, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.expect("the text so far");
+            assert_eq!(result.content, "One moment.");
+            assert!(result.truncated && result.continuable);
+            let old = result.response_action_id.unwrap();
+
+            let (result, streamed, _) = continue_streaming(&core, &old);
+            let result = result.expect("continued");
+            assert_eq!(result.content, "High at noon.");
+            assert_eq!(streamed, "One moment. Now.High at noon.");
+            let sent = sent_after_question(&mock);
+            assert_eq!(sent[1][0]["tokens"], "BHL");
+            assert_eq!(sent[cuts + 1], [begun_message("One moment.")]);
+            let round = [whole_message("One moment. Now."), echo_call(2), echoed(2)];
+            assert_eq!(sent[cuts + 2], round);
+            assert_no_raw_text(&core, &result.space_id, &streamed);
+            assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **An answer cut inside a call at the model's whole limit** is written up to
+/// it, and offered to be continued from there. One that had said nothing is not.
+#[test]
+fn an_answer_cut_inside_a_call_at_its_whole_limit_is_continued_by_hand() {
+    for text in [true, false] {
+        run(move || {
+            let mut items = vec![unfinished(CUT_CALL)];
+            if text {
+                items.insert(0, said("One moment."));
+            }
+            let (mock, core, _dir) = losing(
+                vec![cut(items), whole(" It is at noon.")],
+                &[],
+                ladder_config(ChatBehavior::OkBlocking, 8_192),
+            );
+            let (result, streamed, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.expect("the text so far");
+            assert_eq!(result.content, if text { "One moment." } else { "" });
+            assert!(result.truncated);
+            assert_eq!(result.continuable, text);
+            assert_eq!(spends(&mock), 1);
+            assert_no_raw_text(&core, &result.space_id, &streamed);
+            if text {
+                let old = result.response_action_id.unwrap();
+                let (result, _, _) = continue_streaming(&core, &old);
+                let content = result.expect("continued").content;
+                assert_eq!(content, "One moment. It is at noon.");
+                let sent = sent_after_question(&mock);
+                assert_eq!(sent[1], [begun_message("One moment.")]);
+            }
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **A regeneration cut inside a call before it said anything replaces
+/// nothing** where it cannot go on; one that had text is written up to there.
+#[test]
+fn a_regeneration_cut_inside_a_call_never_replaces_an_answer_with_nothing() {
+    for text in [true, false] {
+        run(move || {
+            let mut items = vec![unfinished(CUT_CALL)];
+            if text {
+                items.insert(0, said("One moment."));
+            }
+            let chat = ChatBehavior::LongAnswer {
+                requests: 9,
+                fail_at: Some(3),
+            };
+            let scripts = vec![whole("The old answer."), cut(items)];
+            let (_mock, core, _dir) = losing(scripts, &[], ladder_config(chat, 131_072));
+            let (first, _, _) = ladder_turn(&core, "When is high tide?");
+            let first = first.expect("the old answer");
+            let old = first.response_action_id.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let (result, _) = core.runtime().block_on(async {
+                let regen = core.regenerate_stream(old.clone(), MODEL.into(), tx);
+                tokio::join!(regen, collect_deltas(rx))
+            });
+            let tip = inferences(&core, &first.space_id).pop().unwrap();
+            if text {
+                let result = result.expect("its text is written");
+                assert_eq!(result.content, "One moment.");
+                assert!(result.truncated && result.continuable);
+                assert_eq!(tip.generation_count, 2);
+            } else {
+                result.expect_err("nothing is written");
+                assert_eq!((tip.action_id, tip.generation_count), (old, 1));
+            }
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **A stream lost while a cut call is gone on with goes back to what can be
+/// relied on.** Where text came in place of the raw text, the answer goes on from
+/// that text and the raw text is never sent again. Where none did, and a call
+/// that was coming when the stream was lost is none, the answer stands where it
+/// did, and the same request is made again. Its finished calls stay, and run
+/// once. Where that goes nowhere either, the text before the calls is written.
+#[test]
+fn a_stream_lost_while_going_on_with_a_cut_call_goes_back_to_what_is_sure() {
+    use chat_harness::items::{At, Cut, Tamper};
+    let begun = || cut(vec![said("One."), echo_call(1), unfinished(CUT_CALL)]);
+    let again = || vec![whole_message("One."), echo_call(1), unfinished(CUT_CALL)];
+    let from_text = vec![whole_message("One."), echo_call(1), begun_message("And so")];
+    let second = || items_answer(vec![echo_call(2)]);
+    let cases = [
+        ("nothing came", second(), CREATED, again()),
+        ("a call was coming", second(), ALL_TEXT, again()),
+        ("a call had come", second(), TEXT_DONE, again()),
+        (
+            "text had come",
+            whole("And so"),
+            ALL_TEXT,
+            from_text.clone(),
+        ),
+        (
+            "a call came after text",
+            items_answer(vec![said("And so"), echo_call(3)]),
+            At::Event(9),
+            from_text,
+        ),
+    ];
+    for (case, lost, at, next) in cases {
+        run(move || {
+            let lose = Tamper {
+                warn: None,
+                cut: Some((at, Cut::Abort)),
+            };
+            let tampers = [Tamper::default(), lose];
+            let last = if next.len() == 3 && next[2]["type"] == "message" {
+                whole(" it is.")
+            } else {
+                second()
+            };
+            let (mock, core, _dir) = losing(
+                vec![begun(), lost, last, whole("High at noon.")],
+                &[],
+                MockConfig {
+                    tampers: std::sync::Arc::new(std::sync::Mutex::new(tampers.into())),
+                    ..ladder_config(ChatBehavior::OkBlocking, 131_072)
+                },
+            );
+            with_echo_tool(&core);
+            let (result, streamed, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(result.content, "High at noon.", "{case}");
+            let sent = sent_after_question(&mock);
+            assert_eq!(sent[1], again(), "{case}");
+            assert_eq!(sent[2], next, "{case}");
+            let outputs = |id: u64| {
+                let output = echoed(id);
+                sent[3].iter().filter(|item| **item == output).count()
+            };
+            let text = next[2]["type"] == "message";
+            assert_eq!(
+                [outputs(1), outputs(2), outputs(3)],
+                [1, usize::from(!text), 0],
+                "{case}: what ran"
+            );
+            let shown = if text { "One.And so it is." } else { "One." };
+            assert_eq!(streamed, format!("{shown}High at noon."), "{case}");
+            assert_eq!(spends(&mock), 4, "{case}");
+            assert_no_raw_text(&core, &result.space_id, &streamed);
+            assert_settled(&core);
+        });
+    }
+    run(move || {
+        let lose = || Tamper {
+            warn: None,
+            cut: Some((CREATED, Cut::Abort)),
+        };
+        let tampers = [Tamper::default(), lose(), lose()];
+        let (mock, core, _dir) = losing(
+            vec![begun(), second(), second()],
+            &[],
+            MockConfig {
+                tampers: std::sync::Arc::new(std::sync::Mutex::new(tampers.into())),
+                ..ladder_config(ChatBehavior::OkBlocking, 131_072)
+            },
+        );
+        with_echo_tool(&core);
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        let result = result.expect("the text before the calls");
+        assert_eq!(result.content, "One.");
+        assert!(result.truncated && result.continuable);
+        assert_eq!(spends(&mock), 3);
+        assert_eq!(
+            action_kinds(&core, &result.space_id),
+            ["user_input", "inference"],
+            "nothing ran"
+        );
+        assert_settled(&core);
+    });
+}
+
 /// What a turn emitted, whatever its space's id.
 fn emitted(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>, space: &str) -> Vec<String> {
     drain(rx)
@@ -10928,12 +11163,13 @@ fn emitted(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>, space: &str) 
         .collect()
 }
 
-/// **An answer that a length cut inside a call keeps what it had finished, and
-/// nothing of the call.** Cut after text, after a finished call (which runs, and
+/// **An answer that a length cut inside a call for good keeps what it had
+/// finished, and nothing of the call.** It said that it can no longer be
+/// continued. Cut after text, after a finished call (which runs, and
 /// the turn goes on), in the round after that, or with nothing before it: the
 /// Record's rows, the posts, what the caller watches and what the next turn
 /// sends hold none of the raw text. The answer is marked as cut off, is not
-/// gone on with though there is room and the engine says it could be, and is
+/// gone on with though there is room and its ending says it could be, and is
 /// not offered to be. Its holds settle, and it emits, as the same answer does
 /// when it ends by itself.
 #[test]
@@ -10991,7 +11227,10 @@ fn an_answer_cut_inside_a_call_keeps_only_what_it_finished() {
                 .iter()
                 .map(|(items, cut)| {
                     let mut items = items.clone();
-                    items.extend(cut.then(|| unfinished(raw)));
+                    if *cut {
+                        items.push(chat_harness::items::not_continuable());
+                        items.push(unfinished(raw));
+                    }
                     (items, *cut)
                 })
                 .collect();
@@ -11098,14 +11337,289 @@ fn an_answer_cut_inside_a_call_keeps_only_what_it_finished() {
     });
 }
 
-/// **An answer already being continued that is then cut inside a call** is
-/// written once, whole up to the call, and is gone on with no further.
+/// `items` as the answer to one request, stopped at its ceiling.
+fn cut(items: Vec<serde_json::Value>) -> chat_harness::items::Script {
+    chat_harness::items::Script {
+        items,
+        output_tokens: 8_192,
+        cut: true,
+    }
+}
+
+/// The items each request sent after the question, one list a request.
+fn sent_after_question(mock: &MockServer) -> Vec<Vec<serde_json::Value>> {
+    let after = |body: &serde_json::Value| {
+        let input = body["input"].as_array().unwrap().clone();
+        let of_user = |i: &serde_json::Value| i["role"] == "user";
+        let asked = input.iter().rposition(of_user).unwrap();
+        input[asked + 1..].to_vec()
+    };
+    mock.items_bodies().iter().map(after).collect()
+}
+
+fn whole_message(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "message", "role": "assistant", "content": text})
+}
+
+fn echoed(round: u64) -> serde_json::Value {
+    serde_json::json!({"type": "function_call_output", "call_id": tool_call_id(round),
+        "output": tool_result_text(1)})
+}
+
+/// Nothing stored in `space` or shown to the caller holds any of the raw text
+/// of a call.
+fn assert_no_raw_text(core: &AppCore, space: &str, shown: &str) {
+    assert!(!shown.contains('<'), "{shown:?}");
+    let actions = core.test_space_actions(space.to_string());
+    let actions = core.runtime().block_on(actions).expect("raw actions");
+    for block in actions.iter().flat_map(|a| &a.blocks) {
+        let held = format!("{block:?}");
+        assert!(!held.contains("tool_call>"), "{held}");
+    }
+}
+
+/// **An answer that a length cut inside a call goes on by itself**: the items it
+/// had finished go back whole, the raw text last and as it came, and the first
+/// item of what comes takes that text's place. **No tool runs until the whole
+/// answer is over**: then each of its calls runs, once, and the turn goes on as
+/// after any. One action holds the answer, with every request it took. The raw
+/// text is in no block, in nothing the caller is shown, and in no request after
+/// the one that goes on from it.
+#[test]
+fn an_answer_cut_inside_a_call_is_gone_on_with() {
+    run(|| {
+        type Requests = Vec<(Vec<serde_json::Value>, bool)>;
+        let more = "<tool_call>\n<function=echo>\n<parameter=text>\nhalf of it";
+        // What each request is answered, what each after the first sent after the
+        // question, and what the caller was shown.
+        let cases: [(&str, Requests, Vec<Vec<serde_json::Value>>, &str); 5] = [
+            (
+                "after text",
+                vec![
+                    (vec![said("One moment."), unfinished(CUT_CALL)], true),
+                    (vec![echo_call(1)], false),
+                    (vec![said("High at noon.")], false),
+                ],
+                vec![
+                    vec![whole_message("One moment."), unfinished(CUT_CALL)],
+                    vec![whole_message("One moment."), echo_call(1), echoed(1)],
+                ],
+                "One moment.High at noon.",
+            ),
+            (
+                "after a finished call",
+                vec![
+                    (vec![said("One."), echo_call(1), unfinished(CUT_CALL)], true),
+                    (vec![echo_call(2)], false),
+                    (vec![said("High at noon.")], false),
+                ],
+                vec![
+                    vec![whole_message("One."), echo_call(1), unfinished(CUT_CALL)],
+                    vec![
+                        whole_message("One."),
+                        echo_call(1),
+                        echo_call(2),
+                        echoed(1),
+                        echoed(2),
+                    ],
+                ],
+                "One.High at noon.",
+            ),
+            (
+                "with nothing before it, and again",
+                vec![
+                    (vec![unfinished(CUT_CALL)], true),
+                    (vec![unfinished(more)], true),
+                    (vec![echo_call(1)], false),
+                    (vec![said("High at noon.")], false),
+                ],
+                vec![
+                    vec![unfinished(CUT_CALL)],
+                    vec![unfinished(more)],
+                    vec![echo_call(1), echoed(1)],
+                ],
+                "High at noon.",
+            ),
+            (
+                "between two calls",
+                vec![
+                    (vec![echo_call(1), unfinished("")], true),
+                    (vec![echo_call(2), unfinished("")], true),
+                    (vec![said("And so.")], false),
+                    (vec![said("High at noon.")], false),
+                ],
+                vec![
+                    vec![echo_call(1), unfinished("")],
+                    vec![echo_call(1), echo_call(2), unfinished("")],
+                    vec![
+                        echo_call(1),
+                        echo_call(2),
+                        whole_message("And so."),
+                        echoed(1),
+                        echoed(2),
+                    ],
+                ],
+                "And so.High at noon.",
+            ),
+            (
+                "before text that is cut off in turn",
+                vec![
+                    (vec![echo_call(1), unfinished("")], true),
+                    (vec![said("And ")], true),
+                    (vec![said("so.")], false),
+                    (vec![said("High at noon.")], false),
+                ],
+                vec![
+                    vec![echo_call(1), unfinished("")],
+                    vec![echo_call(1), begun_message("And ")],
+                    vec![echo_call(1), whole_message("And so."), echoed(1)],
+                ],
+                "And so.High at noon.",
+            ),
+        ];
+        for (case, requests, sent, shown) in cases {
+            let (mock, core, _dir) = scripted(&requests);
+            let (result, streamed, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(sent_after_question(&mock)[1..], sent, "{case}");
+            assert_eq!(streamed, shown, "{case}");
+            assert_eq!(result.content, "High at noon.", "{case}");
+            assert!(!result.truncated, "{case}");
+            assert_no_raw_text(&core, &result.space_id, &streamed);
+            assert_eq!(
+                action_kinds(&core, &result.space_id),
+                ["user_input", "tool_call", "tool_result", "inference"],
+                "{case}"
+            );
+
+            // All but the last request are the round's.
+            let rows = completion_rows(&core);
+            let of = |id: &str| request_detail(&core, id).action_id.expect("attached");
+            let actions: Vec<String> = rows.iter().rev().map(|row| of(&row.id)).collect();
+            let round = actions.len() - 1;
+            assert!(actions[..round].iter().all(|a| *a == actions[0]), "{case}");
+            assert_ne!(actions[round], actions[0], "{case}");
+            assert_eq!(spends(&mock), requests.len(), "{case}");
+            assert_eq!(mock.contract_refusals(), Vec::<String>::new(), "{case}");
+            assert_settled(&core);
+        }
+    });
+}
+
+/// **Going on with a call that never ends stops at the model's output limit**,
+/// counted by the spends the gateway saw. The calls that were finished then run,
+/// once: their answer is over.
+#[test]
+fn an_answer_cut_inside_calls_stays_within_the_output_limit() {
+    run(|| {
+        let mut requests = vec![(vec![echo_call(1), unfinished(CUT_CALL)], true)];
+        requests.extend((1..16).map(|_| (vec![unfinished(CUT_CALL)], true)));
+        requests.push((vec![said("High at noon.")], false));
+        let (mock, core, _dir) = scripted(&requests);
+        let (result, _, _) = ladder_turn(&core, "When is high tide?");
+        let result = result.expect("the round after");
+        assert_eq!(result.content, "High at noon.");
+        // 16 requests of 8,192 are the limit of 131,072.
+        assert_eq!(spends(&mock), 17);
+        let sent = sent_after_question(&mock);
+        assert_eq!(sent[15], [echo_call(1), unfinished(CUT_CALL)]);
+        assert_eq!(sent[16], [echo_call(1), echoed(1)]);
+        assert_settled(&core);
+    });
+}
+
+/// **Where the request that goes on fails, no text is lost and nothing has
+/// run**: refused, never sent, or over the turn's budget, the answer is written
+/// up to its calls, without them, and is offered to be continued. An answer that
+/// had no text has nothing to write, and the turn fails as that request did.
+#[test]
+fn a_cut_call_that_cannot_be_gone_on_with_keeps_the_text_before_it() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fails {
+        Refused,
+        Unsent,
+        Unpaid,
+    }
+    for fails in [Fails::Refused, Fails::Unsent, Fails::Unpaid] {
+        for text in [true, false] {
+            run(move || {
+                let mut items = vec![echo_call(1), unfinished(CUT_CALL)];
+                if text {
+                    items.insert(0, said("One moment."));
+                }
+                let first = cut(items);
+                let chat = ChatBehavior::LongAnswer {
+                    requests: 3,
+                    fail_at: (fails == Fails::Refused).then_some(2),
+                };
+                let config = || ladder_config(chat, 131_072);
+                let scripts = || vec![first.clone(), first.clone()];
+                let question = "When is high tide?";
+                // The hold of the first request, which the next one passes.
+                let budget = (fails == Fails::Unpaid).then(|| {
+                    let (probe, core, _dir) = losing(scripts(), &[], config());
+                    with_echo_tool(&core);
+                    let _ = ladder_turn(&core, question);
+                    i64::try_from(probe.chat_charges()[0].unwrap()).unwrap()
+                });
+                let (mock, core, _dir) = losing(scripts(), &[], config());
+                with_echo_tool(&core);
+                if fails == Fails::Unsent {
+                    core.test_fail_send_unsent_after(1);
+                }
+                let (result, streamed) = match budget {
+                    Some(budget) => {
+                        let (question, model) = (question.to_string(), MODEL.into());
+                        let turn = core.test_chat_with_budget(question, model, None, budget);
+                        let result = core.runtime().block_on(turn);
+                        let content = result
+                            .as_ref()
+                            .map(|r| r.content.clone())
+                            .unwrap_or_default();
+                        (result, content)
+                    }
+                    None => {
+                        let (result, streamed, _) = ladder_turn(&core, question);
+                        (result, streamed)
+                    }
+                };
+                assert_settled(&core);
+                let space = only_space(&core);
+                assert!(
+                    !action_kinds(&core, &space).contains(&"tool_result".to_string()),
+                    "{fails:?}: nothing ran"
+                );
+                if !text {
+                    result.expect_err("nothing to write");
+                    assert!(inferences(&core, &space).is_empty());
+                    return;
+                }
+                let result = result.unwrap_or_else(|e| panic!("{fails:?}: {e}"));
+                assert_eq!(result.content, "One moment.");
+                assert_eq!(streamed, "One moment.");
+                assert!(result.truncated && result.continuable, "{fails:?}");
+                assert_no_raw_text(&core, &space, &streamed);
+                assert_eq!(spends(&mock), 1 + usize::from(fails == Fails::Refused));
+            });
+        }
+    }
+}
+
+/// **An answer already being continued that is then cut inside a call for
+/// good** is written once, whole up to the call, and is gone on with no further.
 #[test]
 fn a_continued_answer_cut_inside_a_call_is_written_up_to_it() {
     run(|| {
         let (mock, core, _dir) = scripted(&[
             (vec![said("The moon ")], true),
-            (vec![said("pulls."), unfinished(CUT_CALL)], true),
+            (
+                vec![
+                    said("pulls."),
+                    chat_harness::items::not_continuable(),
+                    unfinished(CUT_CALL),
+                ],
+                true,
+            ),
         ]);
         let (result, streamed, _) = ladder_turn(&core, "Why are there tides?");
         let result = result.expect("the answer so far");
@@ -12053,6 +12567,41 @@ fn a_lost_answer_asks_for_what_its_text_leaves() {
             assert_eq!(spends(&mock), 2);
         });
     }
+}
+
+/// **What took the place of a raw text counts in full** against the window: the
+/// raw text was in the lost request's prompt, and is not taken off for having
+/// gone.
+#[test]
+fn text_lost_in_place_of_a_raw_text_leaves_the_window_what_it_does() {
+    use chat_harness::items::{Cut, Tamper};
+    run(|| {
+        let window = 24_576;
+        let raw = format!("{CUT_CALL}{}", "half ".repeat(3_000));
+        let text = "tide ".repeat(6_000);
+        let lose = Tamper {
+            warn: None,
+            cut: Some((ALL_TEXT, Cut::Abort)),
+        };
+        let (mock, core, _dir) = losing(
+            vec![cut(vec![unfinished(&raw)]), whole(&text), whole("at noon.")],
+            &[],
+            MockConfig {
+                context_length: Some(window),
+                tampers: std::sync::Arc::new(std::sync::Mutex::new(
+                    [Tamper::default(), lose].into(),
+                )),
+                ..ladder_config(ChatBehavior::OkBlocking, window)
+            },
+        );
+        ladder_turn(&core, "When is high tide?")
+            .0
+            .expect("an answer");
+        let asked = ceilings(&mock.chat_bodies());
+        let most = window - 11 - text.len() as u64 * 2 / 3;
+        assert!(asked[2] <= most && asked[2] > most - 100, "{asked:?}");
+        assert_eq!(spends(&mock), 3);
+    });
 }
 
 /// **The prompt of a lost answer is declared cached when it goes on**, once the
