@@ -110,6 +110,8 @@ pub struct Path {
     pub decode: DecodePath,
     /// Keys the sliding layers' windows are split at.
     pub window_split: Option<u32>,
+    /// The fewest decoding rows with an attention launch of their own beside a prefill.
+    pub decode_launch: Option<u32>,
 }
 
 impl Path {
@@ -120,20 +122,31 @@ impl Path {
             ..self
         }
     }
+
+    /// This path with the decoding rows' attention always apart from a prefill's.
+    pub fn apart(self) -> Path {
+        Path {
+            decode_launch: Some(1),
+            ..self
+        }
+    }
 }
 
 pub const EAGER: Path = Path {
     graphs: CudaGraphs::Off,
     decode: DecodePath::Eager,
     window_split: None,
+    decode_launch: None,
 };
 pub const DIRECT: Path = Path {
     graphs: CudaGraphs::Off,
     decode: DecodePath::Direct,
     window_split: None,
+    decode_launch: None,
 };
 pub const REPLAY: Path = Path {
     graphs: CudaGraphs::On,
     decode: DecodePath::Replay,
     window_split: None,
+    decode_launch: None,
 };

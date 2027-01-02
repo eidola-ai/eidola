@@ -65,6 +65,20 @@ fn muse_tiny_fast_is_reproducible() {
     invariance::stepped(&make, REPLAY);
 }
 
+/// Decoding rows attend apart from a step's prefill with the bits they have beside it.
+#[test]
+fn muse_tiny_fast_apart_is_the_same() {
+    let Some(make) = open(QwenProfile::Fast) else {
+        return;
+    };
+    for k in [0, 3, 15] {
+        for path in [EAGER, REPLAY, EAGER.split()] {
+            invariance::apart(&make, path, k);
+        }
+    }
+    invariance::stepped(&make, REPLAY.apart());
+}
+
 #[test]
 fn muse_tiny_exact_is_reproducible() {
     let Some(make) = open(QwenProfile::Exact) else {

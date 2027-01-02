@@ -8,6 +8,8 @@
 //! - `quant`, `norm`, `join`, `heads`, `gate`, `cap`, `top`, `conv`, `scores`, `path`: the small kernels.
 //! - `attention`: FA2 at head dimension 128: a prefill chunk past the sliding window, and
 //!   one row of each of many sequences.
+//! - `mix`: FA2 over a step's decoding rows and its prefill chunks, in one launch and in
+//!   two, by how many rows decode: where two take less time.
 //! - `step`: the above put together for a prefill step of 2,048 rows.
 //!
 //! Operands are small random values: no time here depends on them.
@@ -567,6 +569,115 @@ fn attention(b: &mut Bench) -> (f64, f64) {
                     _ => {}
                 }
             }
+        }
+    }
+    // A step of `PREFILL` rows: `decode` requests of `each` rows, and prefill chunks of at
+    // most 512, all with about 6,000 keys before them.
+    for (decode, each) in [
+        (16u32, 1u32),
+        (32, 1),
+        (64, 1),
+        (96, 1),
+        (128, 1),
+        (192, 1),
+        (256, 1),
+        (32, 4),
+        (64, 4),
+        (128, 4),
+    ] {
+        for window in [Some(2048u32), None] {
+            let reduction = match window {
+                Some(_) => Reduction::Anchored { origin: 0 },
+                None => Reduction::Split,
+            };
+            let mut requests = Vec::new();
+            let mut row = 0;
+            while row < PREFILL {
+                let i = requests.len() as u32;
+                let rows = if i < decode {
+                    each
+                } else {
+                    512.min(PREFILL - row)
+                };
+                let from = 5_900 + 7 * i % 200;
+                let first = window.map_or(0, |w| (from + 1).saturating_sub(w));
+                let (start, end) = (reduction.kv_start(first, PAGE), from + rows);
+                requests.push(AttnRequest {
+                    q_start: row,
+                    qo_len: rows,
+                    pages: (start / PAGE..end.div_ceil(PAGE))
+                        .map(|p| (i * 400 + p) % pages)
+                        .collect(),
+                    kv_start: start,
+                    kv_len: end - start,
+                });
+                row += rows;
+            }
+            let layer = AttnLayer {
+                k_base: pool,
+                v_base: pool + 2 * u64::from(plane),
+                k_page_stride: 2 * plane,
+                v_page_stride: 2 * plane,
+                num_kv_heads: KV_HEADS,
+                page_size: PAGE,
+                window_left: window.map_or(-1, |w| w as i32 - 1),
+                sink,
+            };
+            let mut took = Vec::new();
+            for cut in [0, decode as usize] {
+                let mut passes = Vec::new();
+                let (lead, rest) = requests.split_at(cut);
+                for launch in [lead, rest].into_iter().filter(|l| !l.is_empty()) {
+                    // A plan counts rows from its own first one.
+                    let first = launch[0].q_start;
+                    let own: Vec<AttnRequest> = (launch.iter().cloned())
+                        .map(|r| AttnRequest {
+                            q_start: r.q_start - first,
+                            ..r
+                        })
+                        .collect();
+                    let plan = HostPlan::new(
+                        &own,
+                        HEADS / KV_HEADS,
+                        PAGE,
+                        reduction,
+                        partial_rows,
+                        MAX_TILE,
+                        SPLIT_KEYS,
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                    let own = own_passes(&plan).unwrap_or_else(|e| fail(e));
+                    for (i, pass) in own.iter().enumerate() {
+                        let words = |base| {
+                            pass_words(&plan, i, &pass.caps, base).unwrap_or_else(|e| fail(e))
+                        };
+                        let at = b.put(&words(0).0);
+                        let offset = u64::from(first) * width as u64 * 2;
+                        passes.push(Fa2Args {
+                            view: words(at).1,
+                            layer,
+                            num_qo_heads: HEADS,
+                            q: q + offset,
+                            o: o + offset,
+                            partials,
+                            scale: (HEAD_DIM as f32).powf(-0.5),
+                        });
+                    }
+                }
+                took.push(us(b.time(|b| {
+                    for a in &passes {
+                        // SAFETY: the plan's pages lie in the pool, its rows in `q` and `o`.
+                        unsafe { fa2.run(b.dev.gpu(), a) }.unwrap_or_else(|e| fail(e));
+                    }
+                })));
+            }
+            println!(
+                "{{\"bench\":\"mix\",\"decode\":{decode},\"each\":{each},\"rows\":{PREFILL},\"window\":{},\
+                 \"one_us\":{:.1},\"two_us\":{:.1}}}",
+                window.unwrap_or(0),
+                took[0],
+                took[1]
+            );
         }
     }
     b.clear();

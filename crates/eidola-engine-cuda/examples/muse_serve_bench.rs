@@ -5,6 +5,7 @@
 //!     muse_serve_bench --kernels <dir> --model <dir> --levels <json> --out <jsonl>
 //!         [--drafter <dir> (--draft K | --draft-steps S)] [--seats N] [--step-tokens N]
 //!         [--prefill-chunk N] [--max-len N] [--blocks N] [--window-blocks N] [--window-split N]
+//!         [--decode-launch N]
 //!         [--only name,…] [--on gpu|host]
 //!
 //! `--levels` is a list of runs, served in turn by one executor and engine:
@@ -50,7 +51,7 @@ use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
 use eidola_engine::spec::{Bucket, DraftSteps};
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::muse::cuda::CudaDevice;
-use eidola_engine_cuda::muse::executor::CudaGraphs;
+use eidola_engine_cuda::muse::executor::{CudaGraphs, DECODE_LAUNCH};
 use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseCudaExecutorConfig, MuseDevice};
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_model::WeightSet;
@@ -68,7 +69,7 @@ fn text(e: impl std::fmt::Display) -> String {
 
 struct Options(BTreeMap<String, String>);
 
-const KNOWN: [&str; 16] = [
+const KNOWN: [&str; 17] = [
     "kernels",
     "model",
     "levels",
@@ -83,6 +84,7 @@ const KNOWN: [&str; 16] = [
     "blocks",
     "window-blocks",
     "window-split",
+    "decode-launch",
     "only",
     "on",
 ];
@@ -248,6 +250,7 @@ fn run<D: MuseDevice>(
         .map(|i| turn(i, 0, of(i).first.clone()))
         .collect();
     let (core0, path0) = (eng.stats(), eng.executor().decode_stats());
+    let apart0 = eng.executor().apart_steps();
     let (mut live, mut done) = (HashMap::<u64, Turn>::new(), Vec::<Turn>::new());
     let (mut steps, mut gaps) = (Vec::new(), Vec::new());
     let turns: usize = l.items.iter().map(|i| 1 + i.later.len()).sum();
@@ -359,6 +362,7 @@ fn run<D: MuseDevice>(
             / (core.forward_steps - core0.forward_steps).max(1) as f64,
         "eager": path.eager - path0.eager, "direct": path.direct - path0.direct,
         "replay": path.replay - path0.replay,
+        "apart": eng.executor().apart_steps() - apart0,
         "preemptions": core.preemptions - core0.preemptions,
         "prefill_tokens": core.prefill_tokens - core0.prefill_tokens,
         "prefix_hit_tokens": core.prefix_hit_tokens - core0.prefix_hit_tokens,
@@ -427,6 +431,10 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
         0 => None,
         keys => Some(keys),
     };
+    let decode_launch = match o.number("decode-launch", DECODE_LAUNCH)? {
+        0 => None,
+        rows => Some(rows),
+    };
     let blocks = o.number("blocks", seats * max_len.div_ceil(BLOCK) + 64)?;
     let cfg = MuseCudaExecutorConfig {
         block_size: BLOCK,
@@ -440,6 +448,7 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
         draft_steps: draft_steps.clone(),
         sampleable_vocab_size: u32::try_from(model.config().vocab_size).map_err(text)?,
         window_split,
+        decode_launch,
         graphs: CudaGraphs::On,
     };
     let settings = json!({
@@ -447,7 +456,7 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
         "seats": seats, "step_tokens": step_tokens,
         "prefill_chunk": o.number("prefill-chunk", 512)?, "max_len": max_len,
         "blocks": cfg.num_blocks, "window_blocks": cfg.window_blocks,
-        "window_split": window_split,
+        "window_split": window_split, "decode_launch": decode_launch,
     });
     let ex = MuseCudaExecutor::new(dev, &model, drafter.as_ref(), cfg).map_err(text)?;
     eprintln!("the executor is up in {:.0} s", t.elapsed().as_secs_f64());
