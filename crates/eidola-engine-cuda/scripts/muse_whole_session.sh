@@ -87,7 +87,8 @@ pace() {
 }
 
 # serve_one <step> <drafts> [option ...]: the levels this step is given, as lines of
-# $OUT/serve/<step>.jsonl. Levels already there are not run again.
+# $OUT/serve/<step>.jsonl. A level that was cut short fails the step and runs again with it;
+# complete ones already there do not.
 serve_one() {
     local step="$1" drafts="$2" only; shift 2
     only="ONLY_$step"; only="${!only:-}"
@@ -126,6 +127,8 @@ serve_trace() {
             "$bin" --kernels "$KERNELS" --model "$EIDOLA_MUSE_DIR" --levels "$TRACE_LEVELS" --only "$level" \
             --out "$OUT/trace/$level.jsonl" --draft "$drafts" --drafter "$EIDOLA_MUSE_DRAFTER_DIR" --step-tokens 4096 \
             --blocks 20000 || die "the trace of $level"
+        # Nsight's own exit code need not be the bench's.
+        [ -n "$DRY_RUN" ] || grep -q '"complete":true' "$OUT/trace/$level.jsonl" || die "$level was cut short"
         x "$nsys" export --type sqlite --force-overwrite true -o "$OUT/trace/$level.sqlite.partial" "$OUT/trace/$level.partial.nsys-rep" ||
             die "the export of $level"
         [ -n "$DRY_RUN" ] || { mv "$OUT/trace/$level.sqlite.partial" "$OUT/trace/$level.sqlite"; rm -f "$OUT/trace/$level.partial.nsys-rep"; }

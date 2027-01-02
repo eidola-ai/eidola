@@ -79,6 +79,12 @@ name = "qwen4_serve_bench"
 path = "examples/qwen4_serve_bench.rs"
 test = true
 
+# What the Muse bench runs again when it is resumed is tested on the fixture.
+[[example]]
+name = "muse_serve_bench"
+path = "examples/muse_serve_bench.rs"
+test = true
+
 # The tensor-core equality probe's host side (lane layouts, comparisons, scale orders)
 # is unit-tested with the crate.
 [[example]]

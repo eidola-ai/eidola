@@ -82,6 +82,20 @@ check "it resumes and completes" [ "$rc" -eq 0 ]
 check "it does not repeat a finished step" [ "$(grep -c muse_tiny "$T/calls")" -eq 0 ]
 check "every step's result is collected" [ "$(grep -c '"status": 0' "$T/w/out/results.json")" -eq 9 ]
 
+# A trace of a level that was cut short is no trace, whatever Nsight exits with.
+cat > "$T/bin/nsys" <<M
+#!/bin/bash
+if [ "\$1" = export ]; then touch "$T/w/out/trace/decode64.sqlite.partial"; exit 0; fi
+while [ "\$#" -gt 0 ]; do [ "\$1" != --out ] || echo "{\"complete\":\$(cat "$T/say/complete")}" > "\$2"; shift; done
+M
+chmod +x "$T/bin/nsys"
+echo false > "$T/say/complete"
+check "a trace of a level cut short fails" fails_with "decode64 was cut short" "$T/log-cut" env TRACES=decode64:0 bash -c "$(declare -f session); T='$T' S='$S'; session '$T/w' serve_trace"
+check "and leaves none" [ ! -e "$T/w/out/trace/decode64.sqlite" ]
+echo true > "$T/say/complete"
+TRACES=decode64:0 session "$T/w" serve_trace > "$T/log-trace" 2>&1 || true
+check "run again whole, it is kept" [ -e "$T/w/out/trace/decode64.sqlite" ]
+
 # The verdict, and what may be timed.
 check "a missing proof fails the verdict" fails_with "not passed: kernels" "$T/log-verdict" session "$T/w" verdict
 touch "$T/w/out/done/kernels"

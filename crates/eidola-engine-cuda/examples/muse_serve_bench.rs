@@ -19,13 +19,14 @@
 //! the tokens generated and the turn's own, one turn of an item in flight at a time and at
 //! most `concurrency` items. Turn `t` samples with `seed + t`. Every request generates
 //! `output` tokens, whatever they are. Each pass over the items has cache keys of its own,
-//! so none finds another's prefixes. A name in `--out` already is not run again, and
-//! `--only` runs the levels named.
+//! so none finds another's prefixes. A level complete in `--out` already is not run again,
+//! one that was cut short is, and its new line takes the old one's place. `--only` runs the
+//! levels named.
 //!
 //! Each run is a line of `--out`. `outputs` digests every generated token by item and turn:
 //! a run's tokens do not depend on the draft width, the seats or the step's size, so lines
 //! of one level under other settings have the same one. A run that did not generate every
-//! token it should is a failure.
+//! token it should is a failure: its line says `"complete": false`.
 
 #[path = "../tests/muse_exec/mod.rs"]
 mod muse_exec;
@@ -339,15 +340,13 @@ fn run<D: MuseDevice>(
 
 fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> {
     let out = o.path("out")?;
-    let mut lines = match std::fs::read_to_string(&out) {
-        Ok(s) => s.lines().map(str::to_owned).collect(),
+    let mut lines: Vec<Value> = match std::fs::read_to_string(&out) {
+        Ok(s) => (s.lines().map(|l| serde_json::from_str(l).map_err(text))).collect::<Res<_>>()?,
         Err(_) => Vec::new(),
     };
-    let have: Vec<Value> = (lines.iter())
-        .map(|l| serde_json::from_str(l).map_err(text))
-        .collect::<Res<_>>()?;
     let longest = levels.iter().map(Level::longest).max().unwrap_or(0);
-    levels.retain(|l| !have.iter().any(|h| h["name"] == l.name.as_str()));
+    let ran = |l: &Level, h: &Value| h["name"] == l.name.as_str() && h["complete"] == json!(true);
+    levels.retain(|l| !lines.iter().any(|h| ran(l, h)));
     if levels.is_empty() {
         return Ok(());
     }
@@ -418,9 +417,11 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
         if line["complete"] != json!(true) {
             cut.push(l.name.clone());
         }
-        lines.push(line.to_string());
+        lines.retain(|h| h["name"] != line["name"]);
+        lines.push(line);
         let partial = out.with_extension("partial");
-        std::fs::write(&partial, lines.join("\n") + "\n").map_err(text)?;
+        let all: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&partial, all).map_err(text)?;
         std::fs::rename(&partial, &out).map_err(text)?;
     }
     eng.flush().map_err(|e| e.0.to_string())?;
@@ -462,5 +463,87 @@ fn main() {
     if let Err(e) = main_() {
         eprintln!("FAILED: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A level that was cut short fails its run, and every later one until it is complete:
+    /// it runs again, and its new line takes the old one's place. A complete one stays as it
+    /// is.
+    #[test]
+    fn a_level_cut_short_runs_again() {
+        let Some(lib) = muse_exec::library() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("muse-serve-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, out) = (dir.join("levels.json"), dir.join("out.jsonl"));
+        // 40 tokens of prompt, and 8 or 40 to generate: a model of 64 positions ends the
+        // second early.
+        let prompt: Vec<u32> = (10..50).collect();
+        let level = |name: &str, output: u32| {
+            json!({
+                "name": name, "concurrency": 1, "output": output, "passes": 1,
+                "temperature": 0.0, "top_p": 1.0, "top_k": 0,
+                "items": [{"seed": 1, "first": prompt, "later": []}],
+            })
+        };
+        std::fs::write(
+            &path,
+            json!([level("short", 8), level("long", 40)]).to_string(),
+        )
+        .unwrap();
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../eidola-engine-model/tests/fixtures/muse_tiny_d128"
+        );
+        let serve_at = |max_len: &str| {
+            let given = [
+                ("--model", model),
+                ("--out", out.to_str().unwrap()),
+                ("--max-len", max_len),
+                ("--step-tokens", "64"),
+            ];
+            let o = Options::parse(
+                given
+                    .iter()
+                    .flat_map(|(k, v)| [k.to_string(), v.to_string()]),
+            );
+            let dev = muse_exec::planning_fast(&lib);
+            serve(&o.unwrap(), dev, levels(&path, None).unwrap())
+        };
+        let lines = || -> Vec<Value> {
+            (std::fs::read_to_string(&out).unwrap().lines())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let complete = |v: &[Value]| -> Vec<(String, bool)> {
+            (v.iter())
+                .map(|l| {
+                    let name = l["name"].as_str().unwrap().to_owned();
+                    (name, l["complete"].as_bool().unwrap())
+                })
+                .collect()
+        };
+        let cut = [("short".to_owned(), true), ("long".to_owned(), false)];
+
+        assert!(serve_at("64").unwrap_err().contains("long"));
+        let first = lines();
+        assert_eq!(complete(&first), cut);
+        // The same again is the same failure, not a pass.
+        assert!(serve_at("64").unwrap_err().contains("long"));
+        assert_eq!(complete(&lines()), cut);
+        // With room for it, its line is replaced, and the complete one's is the first run's.
+        serve_at("128").unwrap();
+        let last = lines();
+        assert_eq!(complete(&last), cut.map(|(n, _)| (n, true)));
+        assert_eq!(last[0], first[0]);
+        // And now nothing is left to run.
+        serve_at("128").unwrap();
+        assert_eq!(lines(), last);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
