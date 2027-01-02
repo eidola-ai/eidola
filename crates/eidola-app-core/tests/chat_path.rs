@@ -23071,6 +23071,20 @@ fn local_cpu_stack_completes_a_paid_turn() {
     run(local_stack::paid_turn);
 }
 
+/// An answer lost between the gateway and the client, on the real stack.
+#[test]
+#[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
+fn local_cpu_stack_goes_on_with_lost_streams() {
+    run(local_stack::lost_streams);
+}
+
+/// The last of a stream lost there: its refund, or what follows a tool call.
+#[test]
+#[ignore = "requires just dev, Docker and the released Qwen3.5-2B checkpoint"]
+fn local_cpu_stack_settles_lost_stream_ends() {
+    run(local_stack::lost_ends);
+}
+
 /// A summary response in flight can settle after archival even when reading
 /// fails, without writing a checkpoint or stranding the paid request's hold.
 #[test]

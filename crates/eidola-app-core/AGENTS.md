@@ -87,7 +87,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 ## Testing
 
 - Gate test seams (setters + storage) behind `#[cfg(feature = "test-support")]` + `#[doc(hidden)]`; never in `[dependencies]`.
-- `just dev-test` runs the ignored real CPU stack test in `chat_harness/local_stack.rs` after `just dev`, or `just services` + `just dev-gateway`. Use its temporary profile and test-only TLS root; never mutate the normal profile or OS trust. It covers issuance, charging, settlement, a tool round, a follow-up turn and Wallet/Record/Space invalidations.
+- `just dev-test` runs the ignored real CPU stack test in `chat_harness/local_stack.rs` after `just dev`, or `just services` + `just dev-gateway`. Use its temporary profile and test-only TLS root; never mutate the normal profile or OS trust. It covers issuance, charging, settlement, a tool round, a follow-up turn and Wallet/Record/Space invalidations. Two more ignored tests, `local_cpu_stack_goes_on_with_lost_streams` and `local_cpu_stack_settles_lost_stream_ends`, lose streams on the same stack; run them by name, one at a time.
 
 ```bash
 cargo test -p eidola-app-core --test chat_path
