@@ -1677,6 +1677,72 @@ fn boot_refuses_draft_steps_for_a_fixed_width() {
     assert!(err.to_string().contains("drafts one width"), "{err}");
 }
 
+/// A drafter's weights are refused for a model that carries its own: as the node boots,
+/// before they are opened, and when a model already loaded is started.
+#[test]
+fn boot_refuses_a_drafter_its_model_does_not_use() {
+    let mut map = env_map();
+    map.insert(env::DRAFT_TOKENS, "1".into());
+    config_from(&map).unwrap();
+    map.insert(env::DRAFTER_DIR, "/no/such/drafter".into());
+    map.insert(env::DRAFTER_SHA256, "ab".repeat(32));
+    let config = || config_from(&map).unwrap();
+    assert_eq!(config().drafter.unwrap().dir, "/no/such/drafter");
+    for err in [
+        eidola_server_engine::boot(config()).unwrap_err(),
+        eidola_server_engine::start(config(), loaded()).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains(env::DRAFTER_DIR), "{err}");
+    }
+}
+
+/// A drafter's directory is verified as a model's is: its storage, then its hash.
+#[test]
+fn a_drafters_weights_are_verified() {
+    use eidola_server_engine::config::{DrafterWeights, WeightsStorage};
+    use eidola_server_engine::model::DrafterPack;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eidola-engine-model/tests/fixtures/muse_tiny_d128/drafter");
+    // The hash as `model::weights_hash` defines it, over the directory's two files.
+    let files: std::collections::BTreeMap<String, String> = ["config.json", "model.safetensors"]
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            let digest: [u8; 32] = sha2::Digest::finalize(sha2::Digest::chain_update(
+                <sha2::Sha256 as sha2::Digest>::new(),
+                &bytes,
+            ))
+            .into();
+            (name.into(), hex::encode(digest))
+        })
+        .collect();
+    let hash = eidola_server_engine::model::weights_hash(&files).unwrap();
+    let open = |sha256: &str, storage| {
+        let weights = DrafterWeights {
+            dir: dir.display().to_string(),
+            sha256: sha256.into(),
+        };
+        DrafterPack::open(&weights, storage)
+    };
+    let pack = open(&hash, WeightsStorage::DevWritable).unwrap();
+    assert_eq!(pack.weights_hash(), hash);
+    assert!(pack.store().semantic_file("config.json").is_some());
+
+    let err = open(&"ab".repeat(32), WeightsStorage::DevWritable)
+        .err()
+        .unwrap();
+    assert!(
+        err.0.starts_with("the drafter: the weights hash is"),
+        "{err}"
+    );
+    // A checkout is no read-only mount, and that is found before the hash is.
+    let err = open(&"ab".repeat(32), WeightsStorage::VerifiedReadonly)
+        .err()
+        .unwrap();
+    assert!(err.0.starts_with("the drafter: "), "{err}");
+    assert!(!err.0.contains("weights hash"), "{err}");
+}
+
 #[test]
 fn configuration_refuses_anything_missing_or_malformed() {
     let full = env_map();

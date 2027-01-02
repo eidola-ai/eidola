@@ -9,9 +9,13 @@
 
 pub mod boot;
 
-use eidola_common::architecture::{HybridDims, SparseMoeDims};
+use eidola_common::architecture::{
+    HybridDims, MemoryModel, Shape, SharedWindowDims, SparseMoeDims,
+};
 use eidola_common::engine_deployment::{
-    hybrid_host_pools, recurrent_kv_block_bytes, recurrent_state_buffers, sparse_moe_device_pools,
+    DraftSteps, POSITIONS_PER_WINDOW_SET, SharedWindowBlockBytes, cuda_device_reserve_bytes,
+    device_weights_bytes, hybrid_host_pools, recurrent_kv_block_bytes, recurrent_state_buffers,
+    shared_windows_device_pools, shared_windows_host_pools, sparse_moe_device_pools,
     sparse_moe_kv_block_bytes, sparse_moe_state_buffers,
 };
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
@@ -20,12 +24,15 @@ use eidola_engine_cuda::deepseek::weights::Half;
 use eidola_engine_cuda::deepseek::{DsCudaExecutor, DsCudaExecutorConfig};
 use eidola_engine_cuda::mimo::kv::{GroupGeometry, KvLayout};
 use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvBlocks, MtpHidden};
+use eidola_engine_cuda::muse::MuseCudaExecutorConfig;
+use eidola_engine_cuda::muse::executor::DECODE_LAUNCH;
 use eidola_engine_cuda::qwen::{QwenCudaExecutorConfig, QwenProfile, StateStrategy};
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
     Qwen4CudaExecutorConfig, ScratchBound, chunked_widths, scratch_bound,
 };
 use eidola_engine_model::deepseek::DsConfig;
+use eidola_engine_model::muse::{DrafterConfig, MuseConfig};
 use eidola_engine_model::qwen::QwenConfig;
 use eidola_engine_model::qwen4::Qwen4Config;
 
@@ -912,6 +919,179 @@ pub fn open_qwen4(
     profile: QwenProfile,
 ) -> Result<eidola_engine_cuda::qwen4::cuda::CudaDevice, String> {
     eidola_engine_cuda::qwen4::cuda::open_profile(ordinal, dir, profile).map_err(|e| e.to_string())
+}
+
+/// The profile the node runs Muse's executor in: the fast one, the serving mode, whose
+/// contract is reproducibility between calls whatever shares the batch.
+pub const MUSE_PROFILE: QwenProfile = QwenProfile::Fast;
+
+pub use crate::model::muse_dims;
+
+/// The Muse executor's pools, on the device or in the host tier: the global group's blocks,
+/// and the sliding group's and, drafting, the drafter's, each with its null block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MusePools {
+    pub global: u32,
+    pub window: u32,
+}
+
+impl MusePools {
+    /// Counts the shared rules keep within the tables' `i32` range for the global pool,
+    /// which the windowed ones may pass only where a budget could not hold them.
+    fn of((global, window): (u64, u64), name: &str) -> Result<Self, BootError> {
+        let n = |x: u64| {
+            (i32::try_from(x).ok())
+                .map(i32::cast_unsigned)
+                .ok_or_else(|| BootError(format!("{name} overflows the KV sizing")))
+        };
+        Ok(MusePools {
+            global: n(global)?,
+            window: n(window)?,
+        })
+    }
+}
+
+/// The Muse executor's device pools from `kv_device_bytes`
+/// (`eidola_common::engine_deployment::shared_windows_device_pools`): each windowed pool
+/// holds what every running sequence may need at once and, with the prefix cache, a set of
+/// blocks for each 16,384 positions of the global pool, which gets the rest. The global
+/// pool must hold one `MAX_MODEL_LEN` sequence. The least accepted budget is
+/// `eidola_common::engine_deployment::cuda_kv_min_bytes`.
+pub fn derive_muse_pools(
+    dims: &SharedWindowDims,
+    kv_device_bytes: u64,
+    sizing: &Sizing,
+    cache: &CacheConfig,
+) -> Result<MusePools, BootError> {
+    let pools =
+        shared_windows_device_pools(dims, sizing, cache, kv_device_bytes).ok_or_else(|| {
+            BootError(format!(
+                "{} ({kv_device_bytes}) cannot hold one {} sequence beside the windows of {} \
+                 running ones",
+                env::KV_DEVICE_BYTES,
+                env::MAX_MODEL_LEN,
+                sizing.max_seqs
+            ))
+        })?;
+    MusePools::of(pools, env::KV_DEVICE_BYTES)
+}
+
+/// The Muse executor's host tier from `kv_host_bytes`, split by conversation as the device
+/// pools' share is (`eidola_common::engine_deployment::shared_windows_host_pools`). 0 gives
+/// no tier, and a budget that cannot hold one conversation of 16,384 positions is refused.
+/// The least accepted budget is
+/// `eidola_common::engine_deployment::cuda_kv_host_min_bytes`.
+pub fn derive_muse_host_pools(
+    dims: &SharedWindowDims,
+    kv_host_bytes: u64,
+    sizing: &Sizing,
+) -> Result<MusePools, BootError> {
+    if kv_host_bytes == 0 {
+        return Ok(MusePools {
+            global: 0,
+            window: 0,
+        });
+    }
+    let block = SharedWindowBlockBytes::of(dims, sizing);
+    let pools = shared_windows_host_pools(dims, sizing, block, kv_host_bytes).ok_or_else(|| {
+        BootError(format!(
+            "{} ({kv_host_bytes}) cannot hold a conversation of {POSITIONS_PER_WINDOW_SET} \
+             positions; 0 is no host tier",
+            env::KV_HOST_BYTES
+        ))
+    })?;
+    MusePools::of(pools, env::KV_HOST_BYTES)
+}
+
+/// The Muse CUDA executor's configuration from the node's measured one, with no device: one
+/// step shape (`MAX_SEQS` x `MAX_BATCHED_TOKENS`); the pools from the device budget
+/// ([`derive_muse_pools`]) and the host tier's ([`derive_muse_host_pools`]); `DRAFT_TOKENS`
+/// drafts from `drafter`, whose width follows the load by `draft_steps`; graphs as
+/// configured. Refuses drafting without a drafter, and more drafts than its block holds.
+/// Logs a global pool that leaves a seat fewer positions than a cached conversation is
+/// sized for, which serves, but preempts when every seat holds a long one.
+#[allow(clippy::too_many_arguments)]
+pub fn muse_config(
+    muse: &MuseConfig,
+    drafter: Option<&DrafterConfig>,
+    sizing: &Sizing,
+    draft_steps: Option<&DraftSteps>,
+    cache: &CacheConfig,
+    kv_device_bytes: u64,
+    kv_host_bytes: u64,
+    graphs: CudaGraphs,
+    sampleable_vocab_size: u32,
+) -> Result<MuseCudaExecutorConfig, BootError> {
+    let widest = drafter.map_or(0, |d| d.block_size.saturating_sub(1));
+    if sizing.draft_tokens as usize > widest {
+        return Err(BootError(format!(
+            "{} ({}) is more than the {widest} tokens the loaded drafter drafts",
+            env::DRAFT_TOKENS,
+            sizing.draft_tokens
+        )));
+    }
+    let dims = muse_dims(muse, drafter);
+    let pools = derive_muse_pools(&dims, kv_device_bytes, sizing, cache)?;
+    let host = derive_muse_host_pools(&dims, kv_host_bytes, sizing)?;
+    let a_seat = u64::from(pools.global - 1) * u64::from(sizing.kv_block_size)
+        / u64::from(sizing.max_seqs.max(1));
+    if a_seat < POSITIONS_PER_WINDOW_SET {
+        tracing::warn!(
+            a_seat,
+            "the global KV pool holds few positions a seat: a full node will preempt long \
+             sequences"
+        );
+    }
+    Ok(MuseCudaExecutorConfig {
+        block_size: sizing.kv_block_size,
+        num_blocks: pools.global,
+        window_blocks: pools.window,
+        host_blocks: host.global,
+        window_host_blocks: host.window,
+        num_state_slots: sizing.max_seqs,
+        max_model_len: sizing.max_model_len,
+        buckets: vec![Bucket {
+            max_seqs: sizing.max_seqs,
+            max_tokens: sizing.max_batched_tokens,
+        }],
+        draft_tokens: sizing.draft_tokens,
+        draft_steps: draft_steps.cloned(),
+        sampleable_vocab_size,
+        window_split: None,
+        decode_launch: Some(DECODE_LAUNCH),
+        graphs,
+    })
+}
+
+/// Refuses a KV budget that does not fit a device of `total` bytes beside the weights and
+/// what the executor takes for its steps, at the widest draft
+/// (`eidola_common::engine_deployment::cuda_device_reserve_bytes`): the executor would fail
+/// while it loads or serves. The same sum as the sizing aid's
+/// (`engine_deployment::check_fits`).
+pub fn check_muse_device(
+    dims: &SharedWindowDims,
+    sizing: &Sizing,
+    kv_device_bytes: u64,
+    total: u64,
+) -> Result<(), BootError> {
+    let shape = Shape {
+        mtp_layers: sizing.draft_tokens,
+        output_bytes_per_token: 0,
+        memory: MemoryModel::SharedWindows(*dims),
+    };
+    let weights = device_weights_bytes(&shape, sizing).unwrap_or(0);
+    let reserve = cuda_device_reserve_bytes(&shape, sizing);
+    let needed = kv_device_bytes
+        .saturating_add(weights)
+        .saturating_add(reserve);
+    if needed > total {
+        return Err(BootError(format!(
+            "{} ({kv_device_bytes}), the weights ({weights}) and the executor's working memory \
+             ({reserve}) need {needed} bytes, more than the GPU's {total}",
+            env::KV_DEVICE_BYTES
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2525,5 +2705,231 @@ mod tests {
         }
         let reason = qwen4_serial_reason(&qwen4_tiny(), &base).expect("a reason");
         assert!(reason.contains("widths"), "{reason}");
+    }
+
+    fn muse_configs(rel: &str, drafter: &str) -> (MuseConfig, DrafterConfig) {
+        let read = |rel: &str| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../eidola-engine-model/tests");
+            std::fs::read(dir.join(rel)).expect("a config")
+        };
+        (
+            MuseConfig::from_json_bytes(&read(rel), rel).unwrap(),
+            DrafterConfig::from_json_bytes(&read(drafter), drafter).unwrap(),
+        )
+    }
+
+    fn muse_released() -> (MuseConfig, DrafterConfig) {
+        muse_configs(
+            "data/muse-glimmer-1.5-30b-nvfp4.config.json",
+            "data/muse-glimmer-1.5-30b-nvfp4-dflash2.config.json",
+        )
+    }
+
+    /// 128 seats at the whole context, steps of 2,048 tokens.
+    fn muse_sizing(draft_tokens: u32) -> Sizing {
+        Sizing {
+            kv_block_size: 128,
+            max_model_len: 1 << 20,
+            max_seqs: 128,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 2048,
+            draft_tokens,
+            max_requests: 128,
+        }
+    }
+
+    /// The released configurations' dimensions are the shared ones.
+    #[test]
+    fn the_released_muse_dimensions_are_the_shared_ones() {
+        use eidola_common::architecture::{BlockDrafterDims, MUSE_GLIMMER_DIMS};
+        let (muse, drafter) = muse_released();
+        assert_eq!(muse_dims(&muse, Some(&drafter)), MUSE_GLIMMER_DIMS);
+        let alone = SharedWindowDims {
+            drafter: BlockDrafterDims::NONE,
+            ..MUSE_GLIMMER_DIMS
+        };
+        assert_eq!(muse_dims(&muse, None), alone);
+    }
+
+    /// The node's configuration at 128 seats is the shared rules' pools, with the steps
+    /// of the draft width, and every budget one byte short is refused.
+    #[test]
+    fn muse_boots_at_the_shared_minimums_and_no_lower() {
+        use eidola_common::engine_deployment::{cuda_kv_host_min_bytes, cuda_kv_min_bytes};
+        let (muse, drafter) = muse_released();
+        let sizing = muse_sizing(7);
+        let steps = DraftSteps::parse("7:6-8,3:48-64,0").unwrap();
+        let at = |sizing: &Sizing, cached: bool, kv: u64, host: u64| {
+            let steps = (sizing.draft_tokens > 0).then_some(&steps);
+            let drafter = (sizing.draft_tokens > 0).then_some(&drafter);
+            let on = CudaGraphs::On;
+            let cache = cache(cached);
+            muse_config(&muse, drafter, sizing, steps, &cache, kv, host, on, 200_100)
+        };
+        let c = at(&sizing, true, 110 << 30, 128 << 30).unwrap();
+        assert_eq!((c.num_blocks, c.window_blocks), (34_254, 7_681));
+        assert_eq!((c.host_blocks, c.window_host_blocks), (47_161, 7_381));
+        assert_eq!((c.draft_tokens, c.draft_steps), (7, Some(steps.clone())));
+        assert_eq!(c.decode_launch, Some(DECODE_LAUNCH));
+        assert_eq!((c.num_state_slots, c.max_model_len), (128, 1 << 20));
+        let none = at(&sizing, true, 110 << 30, 0).unwrap();
+        assert_eq!((none.host_blocks, none.window_host_blocks), (0, 0));
+
+        for (k, cached) in [(0, true), (0, false), (7, true), (7, false)] {
+            let sizing = muse_sizing(k);
+            let shape = Shape {
+                mtp_layers: 7,
+                output_bytes_per_token: 0,
+                memory: MemoryModel::SharedWindows(muse_dims(&muse, Some(&drafter))),
+            };
+            let least = cuda_kv_min_bytes(&shape, &sizing, &cache(cached));
+            let host = cuda_kv_host_min_bytes(&shape, &sizing, &cache(cached), least);
+            let c = at(&sizing, cached, least, host).unwrap();
+            assert_eq!((c.num_blocks, c.host_blocks), (8_193, 129));
+            let e = at(&sizing, cached, least - 1, host).unwrap_err();
+            assert!(e.0.contains(env::KV_DEVICE_BYTES), "{e}");
+            let e = at(&sizing, cached, least, host - 1).unwrap_err();
+            assert!(e.0.contains(env::KV_HOST_BYTES), "{e}");
+        }
+    }
+
+    /// No more drafts than the drafter's block holds, and none without a drafter.
+    #[test]
+    fn muse_drafts_only_with_a_drafter() {
+        let (muse, drafter) = muse_released();
+        let at = |drafter, k| {
+            let (kv, off, on) = (110 << 30, CudaGraphs::Off, cache(true));
+            muse_config(
+                &muse,
+                drafter,
+                &muse_sizing(k),
+                None,
+                &on,
+                kv,
+                0,
+                off,
+                200_100,
+            )
+        };
+        at(Some(&drafter), 15).unwrap();
+        let e = at(Some(&drafter), 16).unwrap_err();
+        assert!(e.0.contains("more than the 15 tokens"), "{e}");
+        at(None, 0).unwrap();
+        let e = at(None, 1).unwrap_err();
+        assert!(e.0.contains("more than the 0 tokens"), "{e}");
+    }
+
+    /// The node refuses what the sizing aid does on a B200 at 128 seats.
+    #[test]
+    fn muse_is_refused_a_budget_its_gpu_cannot_hold() {
+        use eidola_common::architecture::MUSE_GLIMMER_DIMS;
+        use eidola_common::engine_deployment::SupportedGpu;
+        let total = SupportedGpu::B200.memory_bytes;
+        let check = |kv: u64| check_muse_device(&MUSE_GLIMMER_DIMS, &muse_sizing(7), kv, total);
+        check(135 << 30).unwrap();
+        let e = check(137 << 30).unwrap_err();
+        assert!(e.0.contains("more than the GPU's"), "{e}");
+    }
+
+    /// The shared counts of the executor's working memory, its weights and its pools are
+    /// its own allocations: the working memory at the released dimensions too, the rest
+    /// built over the synthetic fixture.
+    #[test]
+    fn muse_memory_is_the_executors_own() {
+        use eidola_common::engine_deployment::{
+            shared_windows_pools_bytes, shared_windows_scratch_bytes,
+        };
+        use eidola_engine_cuda::muse::MuseCudaExecutor;
+        use eidola_engine_cuda::muse::executor::scratch_bytes;
+        use eidola_engine_cuda::qwen::host::HostDevice;
+        use eidola_engine_model::muse::{load_drafter, load_reference};
+        let config = |muse: &MuseConfig, drafter: &DrafterConfig, sizing: &Sizing, cached| {
+            muse_config(
+                muse,
+                (sizing.draft_tokens > 0).then_some(drafter),
+                sizing,
+                None,
+                &cache(cached),
+                400 << 30,
+                0,
+                CudaGraphs::Off,
+                muse.vocab_size as u32,
+            )
+            .unwrap()
+        };
+        let tiny = muse_configs(
+            "fixtures/muse_tiny_d128/config.json",
+            "fixtures/muse_tiny_d128/drafter/config.json",
+        );
+        for (muse, drafter) in [&muse_released(), &tiny] {
+            let dims = muse_dims(muse, Some(drafter));
+            for k in [0, 1, 3, 7, 15] {
+                for (seats, tokens, max_model_len) in [
+                    (1, 16, 1024),
+                    (8, 512, 4096),
+                    (128, 2048, 4096),
+                    (128, 8192, 1 << 20),
+                    (512, 8192, 262_144),
+                ] {
+                    let sizing = Sizing {
+                        max_seqs: seats,
+                        max_batched_tokens: tokens,
+                        max_model_len,
+                        ..muse_sizing(k)
+                    };
+                    let cfg = config(muse, drafter, &sizing, true);
+                    assert_eq!(
+                        shared_windows_scratch_bytes(&dims, &sizing),
+                        scratch_bytes(muse, Some(drafter), &cfg, MUSE_PROFILE).unwrap(),
+                        "{k} drafts, {seats} seats, {tokens} tokens, {max_model_len} positions"
+                    );
+                }
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../eidola-engine-model/tests/fixtures/muse_tiny_d128");
+        let model = load_reference(&dir).unwrap();
+        let drafter = load_drafter(&dir.join("drafter"), &model).unwrap();
+        let dims = muse_dims(model.config(), Some(drafter.config()));
+        for (k, cached) in [(0, false), (3, true)] {
+            let sizing = Sizing {
+                kv_block_size: 4,
+                max_model_len: 1024,
+                max_seqs: 4,
+                max_batched_tokens: 64,
+                ..muse_sizing(k)
+            };
+            let budget = 4 << 20;
+            let cfg = muse_config(
+                model.config(),
+                (k > 0).then_some(drafter.config()),
+                &sizing,
+                None,
+                &cache(cached),
+                budget,
+                0,
+                CudaGraphs::Off,
+                512,
+            )
+            .unwrap();
+            let bytes = shared_windows_pools_bytes(
+                &dims,
+                &sizing,
+                &cache(cached),
+                u64::from(cfg.num_blocks),
+            );
+            // Construction launches nothing.
+            let dev = HostDevice::planning_fast(Box::new(|family, _, _, _| panic!("{family}")));
+            let ex = MuseCudaExecutor::new(dev, &model, Some(&drafter), cfg).unwrap();
+            assert_eq!(ex.pool_bytes(), bytes, "{k} drafts");
+            assert!(bytes <= budget);
+            let positions = u64::from(sizing.max_model_len) + 16;
+            assert_eq!(
+                ex.weight_bytes(),
+                dims.weights_bytes(k > 0) + positions * dims.rope_bytes_per_position(),
+                "{k} drafts"
+            );
+        }
     }
 }

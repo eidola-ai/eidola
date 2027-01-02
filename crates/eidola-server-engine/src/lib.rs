@@ -54,7 +54,7 @@ use tokio::sync::oneshot;
 use crate::config::{Config, ExecutorConfig};
 use crate::drain::Drain;
 use crate::http::AppState;
-use crate::model::{LoadedModel, Served};
+use crate::model::{DrafterPack, LoadedModel, Served};
 use crate::worker::{Admission, EngineHandle};
 
 /// How often an idle engine sweeps the prefix cache for expired entries.
@@ -262,7 +262,8 @@ pub async fn os_shutdown_signal() {
 
 /// Verifies and loads the configured weights, then starts the node. In order: no active
 /// swap ([`swap::check_guest`]), the weights storage, the weights hash, the model's files
-/// (and, for the CPU executor, the reference model), then the executor ([`start`]); a
+/// (and, for the CPU executor, the reference model), the same of a drafter's own weights
+/// where it has some, then the executor ([`start`]); a
 /// refusal at any step ends the boot with nothing served.
 pub fn boot(config: Config) -> Result<Node, BootError> {
     boot_with_swap_list(config, std::path::Path::new(swap::PROC_SWAPS))
@@ -280,7 +281,24 @@ pub fn boot_with_swap_list(config: Config, swaps: &std::path::Path) -> Result<No
         config.executor.kind(),
     )
     .map_err(|e| BootError(e.to_string()))?;
-    start(config, Arc::new(model))
+    check_drafter(&config, &model)?;
+    let drafter = (config.drafter.as_ref())
+        .map(|weights| DrafterPack::open(weights, config.weights_storage))
+        .transpose()
+        .map_err(|e| BootError(e.to_string()))?;
+    start(config, Arc::new(model.with_drafter(drafter)))
+}
+
+/// Refuses a drafter's weights the model's architecture does not draft with, or drafting
+/// without those it does (`eidola_common::engine_deployment::check_drafter`).
+fn check_drafter(config: &Config, model: &LoadedModel) -> Result<(), BootError> {
+    eidola_common::engine_deployment::check_drafter(
+        &config.env.name(config::env::DRAFTER_DIR),
+        model.architecture(),
+        config.sizing.draft_tokens,
+        config.drafter.as_ref(),
+    )
+    .map_err(BootError)
 }
 
 /// The CPU executor's host-tier block count from `kv_host_bytes`: as many blocks of every
@@ -588,6 +606,14 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
     if model.storage() != config.weights_storage {
         return Err(BootError(
             "the loaded model's weights storage is not the configured one".into(),
+        ));
+    }
+    check_drafter(&config, &model)?;
+    if model.drafter().map(DrafterPack::weights_hash)
+        != config.drafter.as_ref().map(|d| d.sha256.as_str())
+    {
+        return Err(BootError(
+            "the loaded drafter's weights hash is not the configured one".into(),
         ));
     }
     let sizing = config.sizing;
