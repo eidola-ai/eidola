@@ -1322,6 +1322,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     continuation: None,
+                    unfinished: false,
                 },
             )
         };

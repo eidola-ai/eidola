@@ -5,7 +5,9 @@
 //! calls and their outputs, in the order they came. An answer is a run of the
 //! same items ([`events`]), which a client appends to its list as it got them,
 //! so nothing about an answer's order or its boundaries is lost by sending it
-//! back. A last item marked [`Incomplete`] is continued rather than answered.
+//! back. A last item marked [`Incomplete`] is continued rather than answered,
+//! and so is one of raw text ([`Item::Unfinished`]), which is what a length left
+//! of a segment that is no item yet.
 //!
 //! Every object denies a member it does not name, at every depth, so a request
 //! is answered as sent or not at all. [`check`] is the rest of what a node
@@ -67,8 +69,8 @@ pub struct Request {
     /// The model: `tag`, `tag@sha256:<hex>` or `sha256:<hex>`.
     pub model: String,
 
-    /// The conversation. If its last item is `incomplete`, the answer
-    /// continues it.
+    /// The conversation. If its last item is `incomplete` or `unfinished`, the
+    /// answer continues it.
     pub input: Vec<Item>,
 
     /// Function tools the model may call.
@@ -203,6 +205,18 @@ pub enum Item {
     },
     /// What a call gave.
     FunctionCallOutput { call_id: String, output: Content },
+    /// What the model had generated after the last item it finished, where a
+    /// length stopped it: a call half written, or a header that names no
+    /// recipient yet. Only ever the last item.
+    Unfinished {
+        /// The raw text in the model's own format, control tokens spelled by
+        /// name. Empty where every item before it is finished and nothing has
+        /// begun.
+        content: String,
+        /// Of every token of `content`, its control tokens included.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tokens: Option<TokenLengths>,
+    },
 }
 
 /// Who wrote a message.
@@ -449,6 +463,7 @@ enum ItemType {
     Reasoning,
     FunctionCall,
     FunctionCallOutput,
+    Unfinished,
 }
 
 impl ItemType {
@@ -460,6 +475,7 @@ impl ItemType {
             ItemType::Reasoning => &[M::Content, M::Status, M::Tokens],
             ItemType::FunctionCall => &[M::CallId, M::Name, M::Arguments, M::Namespace, M::Tokens],
             ItemType::FunctionCallOutput => &[M::CallId, M::Output],
+            ItemType::Unfinished => &[M::Content, M::Tokens],
         }
     }
 }
@@ -473,6 +489,12 @@ impl Members {
     fn into_item<E: de::Error>(self) -> Result<Item, E> {
         fn need<T, E: de::Error>(value: Option<T>, member: Member) -> Result<T, E> {
             value.ok_or_else(|| E::missing_field(member.name()))
+        }
+        fn string<E: de::Error>(content: Content, refusal: &'static str) -> Result<String, E> {
+            match content {
+                Content::Text(text) => Ok(text),
+                Content::Parts(_) => Err(E::custom(refusal)),
+            }
         }
         let kind = need(self.r#type, Member::Type)?;
         if let Some(member) = Member::ALL.iter().find(|member| {
@@ -492,12 +514,10 @@ impl Members {
                 tokens: self.tokens,
             },
             ItemType::Reasoning => Item::Reasoning {
-                content: match need(self.content, Member::Content)? {
-                    Content::Text(text) => text,
-                    Content::Parts(_) => {
-                        return Err(E::custom("a reasoning item's content must be a string"));
-                    }
-                },
+                content: string(
+                    need(self.content, Member::Content)?,
+                    "a reasoning item's content must be a string",
+                )?,
                 status: self.status,
                 tokens: self.tokens,
             },
@@ -511,6 +531,13 @@ impl Members {
             ItemType::FunctionCallOutput => Item::FunctionCallOutput {
                 call_id: need(self.call_id, Member::CallId)?,
                 output: need(self.output, Member::Output)?,
+            },
+            ItemType::Unfinished => Item::Unfinished {
+                content: string(
+                    need(self.content, Member::Content)?,
+                    "an unfinished item's content must be a string",
+                )?,
+                tokens: self.tokens,
             },
         })
     }
@@ -540,7 +567,9 @@ impl Item {
     fn status(&self) -> Option<Incomplete> {
         match self {
             Item::Message { status, .. } | Item::Reasoning { status, .. } => *status,
-            Item::FunctionCall { .. } | Item::FunctionCallOutput { .. } => None,
+            Item::FunctionCall { .. }
+            | Item::FunctionCallOutput { .. }
+            | Item::Unfinished { .. } => None,
         }
     }
 
@@ -549,7 +578,8 @@ impl Item {
         match self {
             Item::Message { tokens, .. }
             | Item::Reasoning { tokens, .. }
-            | Item::FunctionCall { tokens, .. } => tokens.as_ref(),
+            | Item::FunctionCall { tokens, .. }
+            | Item::Unfinished { tokens, .. } => tokens.as_ref(),
             Item::FunctionCallOutput { .. } => None,
         }
     }
@@ -560,7 +590,9 @@ impl Item {
         match self {
             Item::Message { content, .. } => content.texts().map(|t| t.len() as u64).sum(),
             Item::FunctionCallOutput { output, .. } => output.texts().map(|t| t.len() as u64).sum(),
-            Item::Reasoning { content, .. } => content.len() as u64,
+            Item::Reasoning { content, .. } | Item::Unfinished { content, .. } => {
+                content.len() as u64
+            }
             Item::FunctionCall {
                 call_id,
                 name,
@@ -698,6 +730,8 @@ pub enum ItemsError {
     AssistantOnly,
     /// `status` on an item other than the last.
     IncompleteNotLast,
+    /// An unfinished item that is not the last.
+    UnfinishedNotLast,
     /// `status` or `tokens` on a message whose content is a list of parts.
     PartsNotText,
     /// A rule that is not about items.
@@ -713,6 +747,7 @@ impl fmt::Display for ItemsError {
                 "only an assistant message has a phase, a status or token lengths"
             }
             ItemsError::IncompleteNotLast => "only the last item can be incomplete",
+            ItemsError::UnfinishedNotLast => "only the last item can be unfinished",
             ItemsError::PartsNotText => {
                 "a message that is incomplete or has token lengths needs string content"
             }
@@ -725,7 +760,8 @@ impl fmt::Display for ItemsError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subset {
     pub tool_choice: ToolChoice,
-    /// What of the last item the answer continues, or `None` for a new turn.
+    /// What of the last item the answer continues, or `None` for a new turn or
+    /// an [`Item::Unfinished`], which [`check_prompt`] reads for itself.
     pub continuation: Option<ContinueField>,
 }
 
@@ -823,6 +859,9 @@ fn check_item(item: &Item, last: bool) -> Result<(), (&'static str, ItemsError)>
     }
     if item.status().is_some() && !last {
         return Err(("status", ItemsError::IncompleteNotLast));
+    }
+    if matches!(item, Item::Unfinished { .. }) && !last {
+        return Err(("type", ItemsError::UnfinishedNotLast));
     }
     Ok(())
 }

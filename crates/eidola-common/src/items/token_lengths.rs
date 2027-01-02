@@ -4,7 +4,10 @@
 //! text split another way. Sent back beside the text, the lengths say which
 //! tokens it was: no two ordinary tokens of a tokenizer a node serves have the
 //! same bytes, so the text and the lengths determine the ids. They cannot name
-//! a control token, and their number is read without a tokenizer, which is what
+//! a control token: where one stands is the model's format's to say, and the
+//! lengths of an [`Item::Unfinished`](super::Item::Unfinished), whose text
+//! spells its control tokens, count each as one token as long as its name.
+//! Their number is read without a tokenizer, which is what
 //! a request is priced by.
 //!
 //! The lengths are written in base64url digits, in order. A digit from 0 to 62

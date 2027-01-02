@@ -22,6 +22,9 @@
 //! Reasoning between two calls likewise starts a second message, and the
 //! outputs of both follow it in the order they were sent.
 //!
+//! A last [`Item::Unfinished`] is raw text, not a part of a message, and is in
+//! none: [`check_prompt`] says whether a format goes on from it.
+//!
 //! Any list of chat messages can be written as items that group back into it.
 //! Where two assistant messages in a row would join, the boundary is written
 //! out: an answer's phase is `final_answer`, and calls that follow another
@@ -186,6 +189,7 @@ pub fn chat_messages(items: &[Item]) -> Vec<ChatMessage<'_>> {
                 call_id: Some(call_id),
                 ..new(ChatRole::Tool)
             }),
+            Item::Unfinished { .. } => {}
         }
     }
     messages
@@ -209,6 +213,7 @@ pub fn check_prompt(
             messages: &views,
             tools: tools.as_ref(),
             continuation,
+            unfinished: matches!(input.last(), Some(Item::Unfinished { .. })),
         },
     )
     .map_err(|refusal| Refusal {
@@ -231,6 +236,9 @@ fn item_param(messages: &[ChatMessage<'_>], items: usize, param: &str) -> String
 
     if param == "continue_final_message" {
         return format!("input[{}].status", items.saturating_sub(1));
+    }
+    if param == "unfinished" {
+        return format!("input[{}]", items.saturating_sub(1));
     }
     if let Some((t, rest)) = indexed(param, "tools") {
         return format!("tools[{t}]{}", flat(rest));

@@ -43,18 +43,22 @@ pub(crate) fn event() -> impl Strategy<Value = Event> {
     prop_oneof![
         8 => (index.clone(), text()).prop_map(|(index, text)| delta(index, &text)),
         1 => index.clone().prop_map(|index| Event::ItemDone { index, phase: None }),
-        1 => (index, text(), prop_oneof![Just("reasoning"), Just("message"), Just("call")])
+        1 => (index, text(), prop_oneof![
+            Just("reasoning"), Just("message"), Just("unfinished"), Just("call")
+        ])
             .prop_map(|(index, text, kind)| Event::ItemStarted {
                 index,
                 item: match kind {
                     "reasoning" => StartedItem::Reasoning,
                     "message" => StartedItem::Message,
+                    "unfinished" => StartedItem::Unfinished,
                     _ => serde_json::from_value(serde_json::json!({
                         "type": "function_call", "call_id": "c", "name": text,
                     }))
                     .unwrap(),
                 },
             }),
+        1 => Just(Event::NotContinuable),
         1 => Just(done()),
     ]
 }

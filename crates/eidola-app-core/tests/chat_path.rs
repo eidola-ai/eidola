@@ -9150,6 +9150,7 @@ fn qwen35_renders(body: &serde_json::Value) -> Result<(), String> {
             messages,
             tools: None,
             continuation: None,
+            unfinished: false,
         },
     )
     .map_err(|r| format!("{}: {}", r.param, r.reason))
@@ -10774,6 +10775,292 @@ fn an_answer_cut_inside_what_the_engine_dropped_is_not_continuable() {
             "got {refused:?}"
         );
         assert_eq!(mock.chat_hits(), hits, "nothing was sent");
+    });
+}
+
+/// The raw text of a call a length cut off, as an unfinished item holds it.
+const CUT_CALL: &str = "<tool_call>\n<function=echo>\n<parameter=text>\nhalf";
+
+fn unfinished(raw: &str) -> serde_json::Value {
+    serde_json::json!({"type": "unfinished", "content": raw})
+}
+
+fn said(text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "message", "content": text})
+}
+
+/// A gateway that answers the first requests with `items`, each stopped at its
+/// ceiling or not, and says of every one that stopped that it can be continued.
+/// The turns offer a tool, and the model is dear enough that each request asks
+/// for the first rung, far under the model's limit.
+fn scripted(items: &[(Vec<serde_json::Value>, bool)]) -> (MockServer, AppCore, tempfile::TempDir) {
+    let scripts = items
+        .iter()
+        .map(|(items, cut)| chat_harness::items::Script {
+            items: items.clone(),
+            output_tokens: if *cut { 8_192 } else { 10 },
+            cut: *cut,
+        })
+        .collect();
+    let (mock, core, dir) = setup(MockConfig {
+        chat: ChatBehavior::StreamingWithMetadataRefund,
+        items_script: std::sync::Arc::new(std::sync::Mutex::new(scripts)),
+        token_rates: chat_harness::ONE_RUNG_RATES,
+        ..ladder_config(ChatBehavior::OkBlocking, 131_072)
+    });
+    with_account(&core);
+    with_echo_tool(&core);
+    (mock, core, dir)
+}
+
+/// What a turn emitted, whatever its space's id.
+fn emitted(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>, space: &str) -> Vec<String> {
+    drain(rx)
+        .iter()
+        .map(|change| format!("{change:?}").replace(space, "the space"))
+        .collect()
+}
+
+/// **An answer that a length cut inside a call keeps what it had finished, and
+/// nothing of the call.** Cut after text, after a finished call (which runs, and
+/// the turn goes on), in the round after that, or with nothing before it: the
+/// Record's rows, the posts, what the caller watches and what the next turn
+/// sends hold none of the raw text. The answer is marked as cut off, is not
+/// gone on with though there is room and the engine says it could be, and is
+/// not offered to be. Its holds settle, and it emits, as the same answer does
+/// when it ends by itself.
+#[test]
+fn an_answer_cut_inside_a_call_keeps_only_what_it_finished() {
+    run(|| {
+        let call = || {
+            serde_json::json!({"type": "function_call", "call_id": tool_call_id(1),
+                "name": TOOL_NAME, "arguments": "{\"text\":\"round-1\"}"})
+        };
+        // Each request's items before the cut, whether it is cut, and the rows
+        // the turn leaves.
+        type Requests = Vec<(Vec<serde_json::Value>, bool)>;
+        let cases: [(&str, Requests, &str, &[&str]); 5] = [
+            (
+                "after text",
+                vec![(vec![said("Looking it up.")], true)],
+                "Looking it up.",
+                &["user_input", "inference"],
+            ),
+            (
+                "after a finished call",
+                vec![
+                    (vec![said("One moment."), call()], true),
+                    (vec![said("High at noon.")], false),
+                ],
+                "High at noon.",
+                &["user_input", "tool_call", "tool_result", "inference"],
+            ),
+            (
+                "in the round after a call",
+                vec![(vec![call()], false), (vec![said("High at noon.")], true)],
+                "High at noon.",
+                &["user_input", "tool_call", "tool_result", "inference"],
+            ),
+            (
+                "with nothing before it",
+                vec![(vec![], true)],
+                "",
+                &["user_input", "inference"],
+            ),
+            (
+                "before a call was begun",
+                vec![(vec![said("Done with that.")], true)],
+                "Done with that.",
+                &["user_input", "inference"],
+            ),
+        ];
+        for (case, requests, content, kinds) in cases {
+            let raw = if case == "before a call was begun" {
+                ""
+            } else {
+                CUT_CALL
+            };
+            let cut: Requests = requests
+                .iter()
+                .map(|(items, cut)| {
+                    let mut items = items.clone();
+                    items.extend(cut.then(|| unfinished(raw)));
+                    (items, *cut)
+                })
+                .collect();
+            let whole: Requests = requests.iter().map(|(i, _)| (i.clone(), false)).collect();
+            let ends_cut = requests.last().unwrap().1;
+
+            let (mock, core, _dir) = scripted(&cut);
+            let mut rx = core.subscribe_changes();
+            let (result, streamed, reasoning) = ladder_turn(&core, "When is high tide?");
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            let emissions = emitted(&mut rx, &result.space_id);
+
+            let asked = mock.items_bodies();
+            assert_eq!(asked.len(), requests.len(), "{case}: not gone on with");
+            for body in &asked {
+                assert!(body.get("tools").is_some(), "{case}");
+                assert_eq!(body["max_output_tokens"], 8_192, "{case}: there is room");
+            }
+            assert_eq!(result.content, content, "{case}");
+            assert!(streamed.ends_with(content), "{case}: {streamed:?}");
+            assert!(!streamed.contains('<') && reasoning.is_empty(), "{case}");
+            assert_eq!(result.truncated, ends_cut, "{case}");
+            assert!(!result.continuable, "{case}");
+
+            // What is stored.
+            let space = result.space_id.clone();
+            let actions = core.runtime().block_on(core.test_space_actions(space));
+            let actions = actions.expect("raw actions");
+            let stored: Vec<&str> = actions.iter().map(|a| a.action_type.as_str()).collect();
+            assert_eq!(stored, kinds, "{case}");
+            for block in actions.iter().flat_map(|a| &a.blocks) {
+                assert!(
+                    !format!("{block:?}").contains("tool_call>"),
+                    "{case}: {block:?}"
+                );
+            }
+            let answer = actions.last().unwrap();
+            assert_eq!(Some(&answer.id), result.response_action_id.as_ref());
+            assert_eq!(
+                answer.blocks.len(),
+                usize::from(!content.is_empty()),
+                "{case}"
+            );
+            if kinds.len() == 4 {
+                let found = actions[2].blocks[0].text_content.as_deref();
+                assert_eq!(found, Some(tool_result_text(1).as_str()), "{case}: it ran");
+            }
+            let post = post_at(&core, &result.space_id, 1);
+            assert_eq!(post.action_id, answer.id);
+            assert!(post.truncated == ends_cut && !post.continuable, "{case}");
+            assert_eq!(block_text(&post), content, "{case}");
+
+            // The Record's own copy of the exchange is the whole stream.
+            let rows = completion_rows(&core);
+            assert_eq!(rows.len(), requests.len(), "{case}");
+            let bodies = rows.iter().map(|row| request_detail(&core, &row.id));
+            let bodies: Vec<String> = bodies
+                .map(|row| {
+                    assert!(row.action_id.is_some(), "{case}: an action's own");
+                    String::from_utf8(row.response_body.unwrap()).unwrap()
+                })
+                .collect();
+            let holds = |body: &String| body.contains("\"unfinished\"");
+            assert_eq!(bodies.iter().filter(|b| holds(b)).count(), 1, "{case}");
+
+            // Its holds: one a request, settled by what the answers carried.
+            assert_settled(&core);
+            assert_eq!(settled_credentials(&core), requests.len(), "{case}");
+            assert_eq!(mock.refund_hits(), 0, "{case}: in band");
+            assert_eq!(mock.hold_mismatches(), 0, "{case}");
+
+            // As the same answer that ended by itself.
+            let (_mock, twin, _dir) = scripted(&whole);
+            let mut rx = twin.subscribe_changes();
+            let (ended, _, _) = ladder_turn(&twin, "When is high tide?");
+            let ended = ended.expect("the whole answer");
+            assert!(!ended.truncated);
+            assert_eq!(emissions, emitted(&mut rx, &ended.space_id), "{case}");
+            assert_eq!(result.credits_charged, ended.credits_charged, "{case}");
+
+            // It cannot be continued, and the next turn sends none of the text.
+            let hits = mock.chat_hits();
+            let refused = core
+                .runtime()
+                .block_on(core.continue_answer(post.action_id));
+            assert!(
+                matches!(refused, Err(AppError::WrongPostKind { .. })),
+                "{case}: {refused:?}"
+            );
+            assert_eq!(mock.chat_hits(), hits, "{case}: nothing was sent");
+            let space = Some(result.space_id.clone());
+            let next = core
+                .runtime()
+                .block_on(core.chat("And low?".into(), MODEL.into(), space));
+            next.unwrap_or_else(|e| panic!("{case}: the next turn: {e}"));
+            let bodies = mock.items_bodies();
+            let sent = bodies.last().unwrap()["input"].as_array().unwrap();
+            for item in sent {
+                assert_ne!(item["type"], "unfinished", "{case}");
+                assert!(!item.to_string().contains("tool_call>"), "{case}: {item}");
+            }
+            assert_eq!(mock.contract_refusals(), Vec::<String>::new(), "{case}");
+        }
+    });
+}
+
+/// **An answer already being continued that is then cut inside a call** is
+/// written once, whole up to the call, and is gone on with no further.
+#[test]
+fn a_continued_answer_cut_inside_a_call_is_written_up_to_it() {
+    run(|| {
+        let (mock, core, _dir) = scripted(&[
+            (vec![said("The moon ")], true),
+            (vec![said("pulls."), unfinished(CUT_CALL)], true),
+        ]);
+        let (result, streamed, _) = ladder_turn(&core, "Why are there tides?");
+        let result = result.expect("the answer so far");
+        assert_eq!(result.content, "The moon pulls.");
+        assert_eq!(streamed, "The moon pulls.");
+        assert!(result.truncated && !result.continuable);
+        assert_eq!(mock.chat_hits(), 2, "continued once, and not again");
+        let posts = core
+            .runtime()
+            .block_on(core.get_space_tree(result.space_id.clone()))
+            .expect("tree");
+        assert_eq!(posts.len(), 2);
+        assert_eq!(block_text(&posts[1]), "The moon pulls.");
+        assert!(posts[1].truncated && !posts[1].continuable);
+        assert_settled(&core);
+        assert_eq!(settled_credentials(&core), 2);
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+/// **An answer that said it can no longer be continued is not**, whatever its
+/// ending says: cut off in plain text, it is written and marked, and neither
+/// gone on with nor offered to be. One that ends by itself is whole.
+#[test]
+fn an_answer_that_said_it_cannot_be_continued_is_not() {
+    run(|| {
+        let notice = chat_harness::items::not_continuable;
+        for (case, items, cut) in [
+            ("before its text", vec![notice(), said("The moon.")], true),
+            ("after its text", vec![said("The moon."), notice()], true),
+            ("not cut", vec![said("The moon."), notice()], false),
+        ] {
+            let (mock, core, _dir) = scripted(&[(items, cut)]);
+            let mut rx = core.subscribe_changes();
+            let (result, streamed, _) = ladder_turn(&core, "Why are there tides?");
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(result.content, "The moon.", "{case}");
+            assert_eq!(streamed, "The moon.", "{case}");
+            assert_eq!(result.truncated, cut, "{case}");
+            assert!(!result.continuable, "{case}");
+            assert_eq!(mock.chat_hits(), 1, "{case}: not continued");
+            let changes = drain(&mut rx);
+            for expected in [
+                Change::Space(result.space_id.clone()),
+                Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+                Change::Record,
+            ] {
+                assert!(changes.contains(&expected), "{case}: {expected:?}");
+            }
+            let post = post_at(&core, &result.space_id, 1);
+            assert!(post.truncated == cut && !post.continuable, "{case}");
+            assert_eq!(block_text(&post), "The moon.", "{case}");
+            assert_settled(&core);
+            let refused = core
+                .runtime()
+                .block_on(core.continue_answer(post.action_id));
+            assert!(
+                matches!(refused, Err(AppError::WrongPostKind { .. })),
+                "{case}: {refused:?}"
+            );
+            assert_eq!(mock.chat_hits(), 1, "{case}: nothing was sent");
+        }
     });
 }
 

@@ -84,6 +84,7 @@ fn event() -> impl Strategy<Value = Event> {
         8 => ".{0,40}".prop_map(|text: String| delta(&text)),
         1 => Just(Event::ItemStarted { index: 0, item: StartedItem::Message }),
         1 => Just(Event::ItemDone { index: 0, phase: None }),
+        1 => Just(Event::NotContinuable),
         1 => (0usize..9000).prop_map(|n| done(Some(n.max(1)))),
     ]
 }
@@ -133,6 +134,63 @@ proptest! {
             })
             .collect();
         prop_assert_eq!(joined(read), joined(events.into_iter().map(|(_, e)| e).collect()));
+    }
+}
+
+/// **The notice that an answer can no longer be continued stays where it was
+/// sent**, however many events wait with it for one frame: the text before it is
+/// merged, the text after it is, and neither with the other.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_merged_across_the_notice_that_an_answer_cannot_be_continued() {
+    let started = || Event::ItemStarted {
+        index: 0,
+        item: StartedItem::Message,
+    };
+    for (before, after) in [(0, 1), (1, 0), (1, 1), (40, 40), (900, 900)] {
+        let mut events = vec![started()];
+        events.extend((0..before).map(|_| delta("so far ")));
+        events.push(Event::NotContinuable);
+        events.extend((0..after).map(|_| delta("from here ")));
+        let waiting = events.into_iter().map(|e| (Duration::ZERO, e)).collect();
+        let frames = delivered(waiting, Cadence::CLIENT_FACING).await;
+        let read: Vec<Event> = frames
+            .iter()
+            .flatten()
+            .filter_map(|event| match event {
+                StreamEvent::Json(json) => serde_json::from_str(json).ok(),
+                _ => None,
+            })
+            .collect();
+        let at = |event: &Event| matches!(event, Event::NotContinuable);
+        assert_eq!(read.iter().filter(|event| at(event)).count(), 1);
+        let notice = read.iter().position(at).unwrap();
+        let text = |events: &[Event]| -> String {
+            let text = events.iter().filter_map(|event| match event {
+                Event::ItemDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            });
+            text.collect()
+        };
+        assert_eq!(text(&read[..notice]), "so far ".repeat(before));
+        assert_eq!(text(&read[notice..]), "from here ".repeat(after));
+        let deltas = read
+            .iter()
+            .filter(|event| matches!(event, Event::ItemDelta { .. }));
+        // They did wait together, and were merged on either side.
+        assert!(before + after < 80 || deltas.count() < (before + after) / 10);
+        if before + after <= 80 {
+            assert!(
+                frames.iter().any(|frame| {
+                    let holds = |what: &str| {
+                        frame.iter().any(
+                            |event| matches!(event, StreamEvent::Json(json) if json.contains(what)),
+                        )
+                    };
+                    holds("not_continuable") && (before == 0 || holds("so far"))
+                }),
+                "{before} {after}: one frame holds both"
+            );
+        }
     }
 }
 

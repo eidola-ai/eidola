@@ -84,6 +84,7 @@ fn as_messages(body: &str) -> Option<ValidRequest> {
             }
             Some(_) => Some(ContinueField::Content),
         },
+        unfinished: false,
         cached_prefix: None,
         reasoning_effort,
         turns: Vec::new(),

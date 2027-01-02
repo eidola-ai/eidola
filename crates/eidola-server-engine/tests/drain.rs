@@ -9,6 +9,7 @@ mod common;
 use common::ChatParts as _;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eidola_common::engine_protocol::{CachedPrefix, PreAdmission, refused_before_admission};
@@ -19,7 +20,7 @@ use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::ModelSpec;
 use eidola_server_engine::BootError;
 use eidola_server_engine::auth::CallerTokens;
-use eidola_server_engine::drain::{Drain, DrainConfig};
+use eidola_server_engine::drain::{self, Drain, DrainConfig};
 use eidola_server_engine::http::{self, AppState};
 use eidola_server_engine::pipeline::Decoder;
 use eidola_server_engine::telemetry::{Source, Value as Observed};
@@ -29,8 +30,29 @@ use serde_json::Value;
 /// The mock executor's step time.
 const STEP: Duration = Duration::from_millis(20);
 
-/// The mock executor, every step that runs a row slowed to its step time.
-struct Slow(MockExecutor, Duration);
+/// How the mock executor runs.
+#[derive(Clone, Default)]
+struct Pace {
+    /// What every step that runs a row takes.
+    step: Duration,
+    /// Every token sampled is this one.
+    says: Option<u32>,
+    /// It runs no row while this is set.
+    held: Arc<AtomicBool>,
+}
+
+impl Pace {
+    /// [`STEP`] a step.
+    fn stepping() -> Self {
+        Pace {
+            step: STEP,
+            ..Pace::default()
+        }
+    }
+}
+
+/// The mock executor at a [`Pace`].
+struct Slow(MockExecutor, Pace);
 
 impl Executor for Slow {
     fn spec(&self) -> &ModelSpec {
@@ -38,9 +60,16 @@ impl Executor for Slow {
     }
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         if !step.seqs.is_empty() {
-            std::thread::sleep(self.1);
+            while self.1.held.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(self.1.step);
         }
-        self.0.execute(step)
+        let mut out = self.0.execute(step)?;
+        if let Some(token) = self.1.says {
+            out.tokens.fill(token);
+        }
+        Ok(out)
     }
 }
 
@@ -55,7 +84,7 @@ struct Parts {
     state: Arc<AppState>,
 }
 
-fn parts(config: DrainConfig, max_seqs: u32, step: Duration) -> Parts {
+fn parts(config: DrainConfig, max_seqs: u32, pace: Pace) -> Parts {
     let (stopped_tx, engine_stopped) = tokio::sync::oneshot::channel();
     let model = common::loaded();
     let vocab = model.tokenizer().vocab_size() as u32;
@@ -68,7 +97,7 @@ fn parts(config: DrainConfig, max_seqs: u32, step: Duration) -> Parts {
         128,
     );
     let engine = worker::spawn(
-        move || Ok(Slow(MockExecutor::new(spec, MockConfig::default()), step)),
+        move || Ok(Slow(MockExecutor::new(spec, MockConfig::default()), pace)),
         SchedulerConfig {
             max_seqs,
             max_prefill_chunk: 64,
@@ -124,11 +153,11 @@ struct Node {
 }
 
 async fn node(config: DrainConfig, max_seqs: u32) -> Node {
-    node_stepping(config, max_seqs, STEP).await
+    node_at(config, max_seqs, Pace::stepping()).await
 }
 
-/// [`node`], its executor taking `step` a step.
-async fn node_stepping(config: DrainConfig, max_seqs: u32, step: Duration) -> Node {
+/// [`node`], its executor at `pace`.
+async fn node_at(config: DrainConfig, max_seqs: u32, pace: Pace) -> Node {
     let Parts {
         router,
         drain,
@@ -136,7 +165,7 @@ async fn node_stepping(config: DrainConfig, max_seqs: u32, step: Duration) -> No
         telemetry,
         engine_stopped,
         state,
-    } = parts(config, max_seqs, step);
+    } = parts(config, max_seqs, pace);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
@@ -444,19 +473,43 @@ async fn the_deadline_ends_what_is_left_with_its_usage() {
     assert_eq!((s.finished, s.cancelled), (0, 2), "{s:?}");
 }
 
-/// **A draining stream holds no more than it can still deliver**: an engine far faster
-/// than the stream cadence fills a stream's queue, and the drain leaves less time than
-/// the whole answer would take to write; the stream ends early enough that its ending,
-/// its usage and `[DONE]` arrive before serving stops. (Here the connection outlives
+/// **A draining stream holds no more than it can still deliver**: an engine faster than
+/// the stream cadence fills a stream's queue, and the drain leaves less time than the
+/// whole answer would take to write; the stream ends early enough that its ending, its
+/// usage and `[DONE]` arrive before serving stops. (Here the connection outlives
 /// serving, which in the node it does not, so the test times the ending itself.)
+///
+/// The engine is held until the drain has begun, and every token is the vocabulary's
+/// longest text, so the answer never fits in the time left, however fast either side is.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draining_stream_ends_in_time_to_deliver_its_ending() {
     let config = DrainConfig {
         withdrawal: Duration::ZERO,
         deadline: Duration::from_millis(400),
-        flush: Duration::from_millis(400),
+        flush: Duration::from_millis(200),
     };
-    let mut node = node_stepping(config, 4, Duration::ZERO).await;
+    let model = common::loaded();
+    let tokenizer = model.tokenizer();
+    let text = |id: u32| {
+        let bytes = tokenizer
+            .token_bytes(id)
+            .filter(|_| !tokenizer.is_added(id));
+        bytes.and_then(|bytes| std::str::from_utf8(bytes).ok())
+    };
+    let (len, longest) = (0..tokenizer.vocab_size() as u32)
+        .filter_map(|id| Some((text(id)?.len(), id)))
+        .max()
+        .unwrap();
+    let now = tokio::time::Instant::now();
+    let most = drain::deliverable(now, now + config.deadline + config.flush);
+    assert!(900 * len > most, "{len}-byte tokens, {most} bytes");
+    let pace = Pace {
+        says: Some(longest),
+        ..Pace::default()
+    };
+    let held = pace.held.clone();
+    held.store(true, Ordering::Release);
+    let mut node = node_at(config, 4, pace).await;
     let long = node
         .ask(&common::request("go on", 900))
         .send()
@@ -464,6 +517,8 @@ async fn a_draining_stream_ends_in_time_to_deliver_its_ending() {
         .unwrap();
     let start = Instant::now();
     node.begin_drain();
+    node.draining().await;
+    held.store(false, Ordering::Release);
     let (events, done) = read_stream(long).await;
     let took = start.elapsed();
     assert!(took < config.deadline + config.flush, "{took:?}");
@@ -525,7 +580,7 @@ fn child_node_stopped_by_sigterm() {
         engine_stopped,
         state,
         ..
-    } = parts(config, 4, STEP);
+    } = parts(config, 4, Pace::stepping());
     // Only the router may keep the engine running, so it stops once serving ends.
     drop((engine, state));
     let result = eidola_server_engine::run(

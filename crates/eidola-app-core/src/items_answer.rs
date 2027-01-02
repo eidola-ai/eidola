@@ -27,7 +27,19 @@ pub(crate) struct Ending {
     pub(crate) resumable: bool,
     /// Its items, sent back as they are, render to the tokens generated.
     pub(crate) replays: bool,
+    /// It was stopped in, or before, a segment that is none of its items. Only the
+    /// proxy asks.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) unfinished: bool,
     pub(crate) usage: Usage,
+}
+
+impl Ending {
+    /// Whether what stopped the answer stopped it within its last item.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn cut_its_last_item(&self) -> bool {
+        self.truncated && !self.unfinished
+    }
 }
 
 /// An answer read to its end.
@@ -36,6 +48,9 @@ pub(crate) struct ItemsAnswer {
     /// The whole answer: what the request continued, and what came. As the
     /// engine gave it, so it can be sent back; the last item is `incomplete`
     /// where the answer is `resumable`.
+    ///
+    /// An unfinished item is not among them: its text is the model's markup, not
+    /// its answer, and [`Ending::unfinished`] is all that is kept of it.
     pub(crate) items: Vec<Item>,
     pub(crate) ending: Ending,
 }
@@ -60,6 +75,10 @@ pub(crate) struct Reader {
     resumes: bool,
     next: u32,
     stage: Stage,
+    /// The last item that started is an unfinished one, which is not in `items`.
+    unfinished: bool,
+    /// The answer said that it can no longer be continued.
+    not_continuable: bool,
     header: LeadingHeaderFilter,
     hold: AnswerHold,
     ending: Option<Ending>,
@@ -112,6 +131,8 @@ impl Reader {
             items,
             next: 0,
             stage: Stage::Opening,
+            unfinished: false,
+            not_continuable: false,
             header: if spoke {
                 LeadingHeaderFilter::passing()
             } else {
@@ -182,7 +203,7 @@ impl Reader {
                 Ok(None)
             }
             Event::ItemStarted { index, item } => {
-                if self.stage != Stage::Between || index != self.next {
+                if self.stage != Stage::Between || self.unfinished || index != self.next {
                     return Err(order());
                 }
                 if !self.hold.take(&item) {
@@ -199,6 +220,9 @@ impl Reader {
                     return Err(order());
                 }
                 if !self.hold.take(&delta) {
+                    return Ok(None);
+                }
+                if self.unfinished {
                     return Ok(None);
                 }
                 Ok(match self.items.last_mut() {
@@ -226,6 +250,9 @@ impl Reader {
                     return Err(order());
                 }
                 self.stage = Stage::Between;
+                if self.unfinished {
+                    return Ok(None);
+                }
                 let Some(Item::Message { phase, .. }) = self.items.last_mut() else {
                     return Ok(None);
                 };
@@ -235,6 +262,14 @@ impl Reader {
                 // Only the first message's first line is judged.
                 let held = self.header.finish();
                 Ok((!held.is_empty()).then_some(Shown::Content(held)))
+            }
+            Event::NotContinuable => {
+                if !matches!(self.stage, Stage::Between | Stage::Within)
+                    || std::mem::replace(&mut self.not_continuable, true)
+                {
+                    return Err(order());
+                }
+                Ok(None)
             }
             // Only a node says it, to a gateway; a direct engine's reader
             // has no use for it.
@@ -257,11 +292,16 @@ impl Reader {
                     ) => true,
                     _ => return Err(unusable("it does not say how it ended")),
                 };
+                if self.unfinished && !truncated {
+                    return Err(order());
+                }
                 self.stage = Stage::Done;
                 let given = self.next as usize;
                 if replay.as_ref().is_some_and(|r| r.tokens.len() != given) {
                     return Err(unusable("its token lengths are not its items'"));
                 }
+                // The lengths are of the whole answer, whose last item is not kept.
+                let replay = replay.filter(|_| !self.unfinished);
                 // Lengths of nothing say nothing of what a request went on from.
                 let replays = replay.is_some() && given > 0;
                 if given > 0 {
@@ -280,12 +320,16 @@ impl Reader {
                 let last = self.items.last();
                 let resumable = truncated
                     && continuable == Some(true)
+                    && !self.not_continuable
+                    && !self.unfinished
                     && matches!(last, Some(Item::Message { .. } | Item::Reasoning { .. }));
                 set_incomplete(&mut self.items, resumable);
                 self.ending = Some(Ending {
                     truncated,
                     resumable,
                     replays,
+                    #[cfg(any(test, feature = "desktop"))]
+                    unfinished: self.unfinished,
                     usage,
                 });
                 Ok(None)
@@ -310,6 +354,10 @@ impl Reader {
             };
         }
         self.items.push(match started {
+            StartedItem::Unfinished => {
+                self.unfinished = true;
+                return Ok(());
+            }
             StartedItem::Message => Item::Message {
                 role: Role::Assistant,
                 content: Content::Text(String::new()),
@@ -639,6 +687,77 @@ mod tests {
             assert_eq!(answer.ending.resumable, resumable);
             assert_eq!(turn_items::is_incomplete(&answer.items[0]), resumable);
         }
+    }
+
+    /// The raw text a length left is no part of what is shown or kept, the items
+    /// before it are whole, and the answer is cut and not yet to be gone on with.
+    #[test]
+    fn an_unfinished_item_is_not_part_of_the_answer() {
+        const RAW: &str = "<tool_call>\n<function=f>";
+        let call = json!({"type": "function_call", "call_id": "c", "name": "n"});
+        for before in [vec![], vec![message()], vec![message(), call]] {
+            let mut events = vec![created("m")];
+            let at = before.len() as u32;
+            for (i, item) in (0..).zip(&before) {
+                events.extend([started(i, item.clone()), delta(i, "{}"), closed(i)]);
+            }
+            events.extend([
+                started(at, json!({"type": "unfinished"})),
+                delta(at, RAW),
+                closed(at),
+            ]);
+            let mut lengths = vec![json!("C"); before.len()];
+            lengths.push(json!("L"));
+            let mut end = cut(true);
+            end["replay"] = json!({"tokens": lengths});
+            events.push(end);
+
+            let mut reader = Reader::new(&[], "m", 1_000);
+            for event in &events {
+                if let Some(Shown::Content(text) | Shown::Reasoning(text)) = reader.read(event) {
+                    assert_eq!(text, "{}");
+                }
+            }
+            let answer = reader.finish().unwrap();
+            assert_eq!(answer.items.len(), before.len());
+            assert!(!format!("{:?}", answer.items).contains("tool_call"));
+            assert!(!answer.items.iter().any(turn_items::is_incomplete));
+            let ending = answer.ending;
+            assert!(ending.truncated && ending.unfinished);
+            assert!(!ending.resumable && !ending.replays);
+
+            // It is the last item, of an answer a length ended.
+            let end = events.len() - 1;
+            let whole = [&events[..end], &[done(json!({}))]].concat();
+            assert!(read(&[], &whole).is_err());
+            let more = [&events[..end], &[started(at + 1, message())]].concat();
+            assert!(read(&[], &more).unwrap_err().contains("out of order"));
+        }
+    }
+
+    /// An answer that said it can no longer be continued is not, whatever its
+    /// end says; the event is one of an open answer, and comes once.
+    #[test]
+    fn a_notice_that_it_cannot_be_continued_holds_to_the_end() {
+        let notice = || json!({"type": "response.not_continuable"});
+        let whole = [
+            created("m"),
+            started(0, message()),
+            delta(0, "a"),
+            closed(0),
+            cut(true),
+        ];
+        assert!(read(&[], &whole).unwrap().ending.resumable);
+        for at in 1..whole.len() {
+            let events = [&whole[..at], &[notice()], &whole[at..]].concat();
+            let answer = read(&[], &events).unwrap();
+            assert!(answer.ending.truncated && !answer.ending.resumable, "{at}");
+            assert_eq!(said(&answer.items[0]), "a");
+            let twice = [&events[..], &[notice()]].concat();
+            assert!(read(&[], &twice).unwrap_err().contains("out of order"));
+        }
+        let first = [&[notice()], &whole[..]].concat();
+        assert!(read(&[], &first).unwrap_err().contains("out of order"));
     }
 
     #[test]

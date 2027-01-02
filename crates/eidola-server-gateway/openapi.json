@@ -387,7 +387,7 @@
         },
         "responses": {
           "200": {
-            "description": "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`",
+            "description": "The answer, as server-sent events written in fixed-size frames on a fixed tick: `response.created`, each output item (`item.started`, `item.delta`s, `item.done`), at most one `response.not_continuable` among them, `response.done`, then a `response.refund` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the `response.refund` event, charged for what was generated, and no `[DONE]`",
             "content": {
               "text/event-stream": {
                 "schema": {
@@ -397,7 +397,7 @@
             }
           },
           "400": {
-            "description": "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window",
+            "description": "Invalid request; a member the request type does not name; a request outside what a node serves (an empty `input`, an `incomplete` or `unfinished` item other than the last, `phase`, `status` or `tokens` on a system or user message, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a `max_output_tokens` past the model's, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window",
             "content": {
               "application/json": {
                 "schema": {
@@ -868,6 +868,37 @@
                 "type": "string",
                 "enum": [
                   "function_call_output"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "What the model had generated after the last item it finished, where a\nlength stopped it: a call half written, or a header that names no\nrecipient yet. Only ever the last item.",
+            "required": [
+              "content",
+              "type"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "description": "The raw text in the model's own format, control tokens spelled by\nname. Empty where every item before it is finished and nothing has\nbegun."
+              },
+              "tokens": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TokenLengths",
+                    "description": "Of every token of `content`, its control tokens included."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "unfinished"
                 ]
               }
             }
@@ -1580,6 +1611,21 @@
           },
           {
             "type": "object",
+            "description": "The answer cannot be continued from here on. What came before it can\nstill be resumed from; what follows cannot. At most once.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "response.not_continuable"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "status",
               "usage",
@@ -1591,7 +1637,7 @@
                   "boolean",
                   "null"
                 ],
-                "description": "Whether the answer can be continued, where a length ended it: the\noutput items, sent back with the last one `incomplete`, resume it\nexactly, by its text and its format's added tokens, and there is room\nto. Absent on any other ending."
+                "description": "Whether the answer can be continued, where a length ended it: the\noutput items, sent back with a last message or reasoning\n`incomplete` and an unfinished item as it came, resume it\nexactly, by its text and its format's added tokens, and there is room\nto. Absent on any other ending."
               },
               "reason": {
                 "oneOf": [
@@ -1727,7 +1773,7 @@
             "items": {
               "$ref": "#/components/schemas/Item"
             },
-            "description": "The conversation. If its last item is `incomplete`, the answer\ncontinues it."
+            "description": "The conversation. If its last item is `incomplete` or `unfinished`, the\nanswer continues it."
           },
           "max_output_tokens": {
             "type": [
@@ -1970,6 +2016,21 @@
                 "type": "string",
                 "enum": [
                   "function_call"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The raw text of a segment a length cut off: always the last item.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "unfinished"
                 ]
               }
             }

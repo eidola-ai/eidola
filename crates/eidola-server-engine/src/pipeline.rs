@@ -145,6 +145,7 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
         messages: req.messages.as_array().unwrap_or_default(),
         tools: req.tools.as_ref(),
         continuation: req.continuation,
+        unfinished: req.unfinished,
     };
     let format = model.codec().format();
     prompt_rules::check(format, &conversation)

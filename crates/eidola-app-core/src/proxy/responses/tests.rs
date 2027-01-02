@@ -525,7 +525,11 @@ fn events(bytes: &[u8]) -> Vec<Value> {
 /// A whole stream of `chunks`, by the writer of `request`'s answer, and the
 /// same answer as one object.
 fn answered(request: &ProxyRequest, chunks: &[Value]) -> (Vec<Value>, Value) {
-    let mut reader = super::super::answer::AnswerReader::new(Wire::Chat, request.begun(), "m");
+    answered_by(Wire::Chat, request, chunks)
+}
+
+fn answered_by(wire: Wire, request: &ProxyRequest, chunks: &[Value]) -> (Vec<Value>, Value) {
+    let mut reader = super::super::answer::AnswerReader::new(wire, request.begun(), "m");
     let mut writer = Writer::new(&request.reply, "m@b");
     let mut out = writer.open();
     for chunk in chunks {
@@ -704,6 +708,62 @@ fn a_cut_answer_can_be_sent_back_to_go_on_with() {
     assert_eq!(events[4]["delta"], "two");
     assert_eq!(whole["output"][0]["content"][0]["text"], "one two");
     assert_eq!(whole["status"], "completed");
+}
+
+/// **What a length left of a call is not shown to another app**, as text or as a
+/// call: the response is `incomplete`, and the items before it are whole.
+#[test]
+fn an_unfinished_item_is_left_out_of_a_response() {
+    const RAW: &str = "<tool_call>\n<function=f>";
+    let request = read_ok(&with("stream", json!(true)));
+    let item = |index: u32, item: Value, text: &str| {
+        [
+            json!({"type": "item.started", "index": index, "item": item}),
+            json!({"type": "item.delta", "index": index, "delta": text}),
+            json!({"type": "item.done", "index": index}),
+        ]
+    };
+    let message = item(0, json!({"type": "message"}), "Looking.");
+    let call = json!({"type": "function_call", "call_id": "c1", "name": "f"});
+    let call = item(1, call, "{}");
+    for before in [vec![], message.to_vec(), [message, call].concat()] {
+        let count = before.len() / 3;
+        let mut chunks = vec![json!({"type": "response.created", "id": "r", "model": "m",
+            "input_tokens": 3, "cached_tokens": 0})];
+        chunks.extend(before);
+        chunks.push(json!({"type": "response.not_continuable"}));
+        chunks.extend(item(count as u32, json!({"type": "unfinished"}), RAW));
+        chunks.push(json!({"type": "response.done", "status": "incomplete",
+            "reason": "max_output_tokens", "continuable": true,
+            "usage": {"input_tokens": 3, "cached_tokens": 0, "output_tokens": 9,
+                "reasoning_tokens": 0}}));
+        let (events, whole) = answered_by(Wire::Items, &request, &chunks);
+
+        assert!(!json!([events, whole]).to_string().contains("tool_call>"));
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.incomplete");
+        for response in [&last["response"], &whole] {
+            assert_eq!(response["status"], "incomplete");
+            assert_eq!(
+                response["incomplete_details"]["reason"],
+                "max_output_tokens"
+            );
+            let output = response["output"].as_array().unwrap();
+            assert_eq!(output.len(), count);
+            assert!(output.iter().all(|item| item["status"] == "completed"));
+        }
+        // Every item that was opened was closed, as the response has it.
+        let of = |kind: &str| -> Vec<&Value> {
+            let events = events.iter().filter(|event| event["type"] == kind);
+            events.map(|event| &event["item"]).collect()
+        };
+        assert_eq!(of("response.output_item.added").len(), count);
+        let output = last["response"]["output"].as_array().unwrap();
+        assert_eq!(
+            of("response.output_item.done"),
+            output.iter().collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
