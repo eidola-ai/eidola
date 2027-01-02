@@ -21,6 +21,8 @@
 //! - **The downstream never sees a credential.** The `refund` Eidola answers
 //!   with is wallet material this app consumes; it is stripped on the way out.
 
+#[path = "proxy_apis/chat.rs"]
+mod chat;
 mod chat_harness;
 #[path = "proxy_apis/messages.rs"]
 mod messages;

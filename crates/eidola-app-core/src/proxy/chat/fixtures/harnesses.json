@@ -1,0 +1,295 @@
+{
+  "about": "What each program sends over chat completions, one conversation in each one's own form. Written from the source of the version named, not recorded.",
+  "programs": {
+    "pi 1.12.0": {
+      "model": "m",
+      "messages": [
+        {
+          "role": "developer",
+          "content": "You are a coding agent."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "read a.txt"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": "Reading.",
+          "reasoning_content": "I will read it.\n",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": "{\"path\":\"a.txt\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "hello",
+          "tool_call_id": "call_1"
+        },
+        {
+          "role": "assistant",
+          "content": "It says hello.",
+          "reasoning_content": "It says hello.\n"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "and b.txt?"
+            }
+          ]
+        }
+      ],
+      "stream": true,
+      "prompt_cache_key": "session-1",
+      "stream_options": {
+        "include_usage": true
+      },
+      "store": false,
+      "max_completion_tokens": 16384,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "strict": false
+          }
+        }
+      ],
+      "reasoning_effort": "medium"
+    },
+    "goose 1.65.0": {
+      "model": "m",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent."
+        },
+        {
+          "role": "user",
+          "content": "read a.txt"
+        },
+        {
+          "role": "assistant",
+          "content": "Reading.",
+          "reasoning_content": "I will read it.\n",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": "{\"path\":\"a.txt\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "hello",
+          "tool_call_id": "call_1"
+        },
+        {
+          "role": "assistant",
+          "content": "It says hello.",
+          "reasoning_content": "It says hello.\n"
+        },
+        {
+          "role": "user",
+          "content": "and b.txt?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "tool_choice": "auto",
+      "max_tokens": 16384,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "hermes-agent 1.0.6": {
+      "model": "m",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent."
+        },
+        {
+          "role": "user",
+          "content": "read a.txt"
+        },
+        {
+          "role": "assistant",
+          "content": "Reading.",
+          "reasoning_content": "I will read it.\n",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": "{\"path\":\"a.txt\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "hello",
+          "tool_call_id": "call_1"
+        },
+        {
+          "role": "assistant",
+          "content": "It says hello.",
+          "reasoning_content": "It says hello.\n"
+        },
+        {
+          "role": "user",
+          "content": "and b.txt?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "max_tokens": 16384,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "prompt_cache_key": "session-1"
+    },
+    "openclaw 2026.12.27": {
+      "model": "m",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent."
+        },
+        {
+          "role": "user",
+          "content": "read a.txt"
+        },
+        {
+          "role": "assistant",
+          "content": "Reading.",
+          "reasoning_content": "I will read it.\n",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": "{\"path\":\"a.txt\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "hello",
+          "tool_call_id": "call_1",
+          "name": "read"
+        },
+        {
+          "role": "assistant",
+          "content": "It says hello.",
+          "reasoning_content": "It says hello.\n"
+        },
+        {
+          "role": "user",
+          "content": "and b.txt?"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "store": false,
+      "prompt_cache_key": "session-1",
+      "temperature": 0.5,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "strict": false
+          }
+        }
+      ],
+      "max_completion_tokens": 16384,
+      "reasoning_effort": "medium"
+    }
+  }
+}

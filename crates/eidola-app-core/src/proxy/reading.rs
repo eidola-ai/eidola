@@ -4,15 +4,18 @@
 //!
 //! What every API's reader decides the same way is here: how the system
 //! messages a conversation opens with are joined, how reasoning is carried by
-//! a caller that holds it for the proxy ([`seal`]), and what stands in for
-//! content a model cannot be shown ([`Reading::unseen`]).
+//! a caller that holds it for the proxy ([`seal`]), which phase a message has
+//! where the API loses it ([`place_phases`]), and what stands in for content a
+//! model cannot be shown ([`Reading::unseen`]).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use eidola_common::items::{Content, Item, Part, PartKind, Role, Tool};
+use eidola_common::items::{Content, Item, Part, PartKind, Phase, Role, Tool};
 use serde_json::{Map, Value};
 
-use super::contract::{RequestRefusal, says_nothing};
+use super::contract::{
+    RequestRefusal, null, null_or_false, null_or_one, null_or_zero, says_nothing,
+};
 
 /// What opens reasoning sealed by this proxy.
 pub(crate) const SEALED: &str = "eidola1.";
@@ -22,6 +25,44 @@ pub(crate) type Read<T> = Result<T, RequestRefusal>;
 /// A member, whether a value of it is taken, and what to send instead of one
 /// that is not.
 pub(crate) type Rule = (&'static str, fn(&Value) -> bool, &'static str);
+
+/// Members that would change the answer if they were honored, which no route
+/// does, in an OpenAI API: the values that change nothing, and how to say them.
+/// Any other value is refused under any key.
+pub(crate) const NOT_HONORED: &[Rule] = &[
+    ("top_logprobs", null_or_zero, "0"),
+    ("presence_penalty", null_or_zero, "0"),
+    ("frequency_penalty", null_or_zero, "0"),
+    ("repetition_penalty", null_or_one, "1"),
+    ("functions", says_nothing, "`tools`"),
+    ("verbosity", null, "null"),
+    ("n", null_or_one, "1"),
+    ("best_of", null_or_one, "1"),
+    ("logprobs", null_or_false, "false"),
+    ("logit_bias", says_nothing, "an empty object"),
+    ("min_tokens", null_or_zero, "0"),
+    ("ignore_eos", null_or_false, "false"),
+    ("stop_token_ids", says_nothing, "an empty list"),
+    ("audio", null, "null"),
+    ("prediction", null, "null"),
+    ("guided_json", null, "null"),
+    ("guided_regex", null, "null"),
+    ("guided_choice", null, "null"),
+    ("guided_grammar", null, "null"),
+    ("structured_outputs", null, "null"),
+    ("json_schema", null, "null"),
+    ("grammar", null, "null"),
+];
+
+/// The sampling members, each passed on as it came.
+const SAMPLING: &[Rule] = &[
+    ("temperature", Value::is_number, "a number"),
+    ("top_p", Value::is_number, "a number"),
+    ("top_k", is_integer, "an integer"),
+    ("min_p", Value::is_number, "a number"),
+    ("seed", is_integer, "an integer"),
+    ("stop", is_stop, "a string or a list of strings"),
+];
 
 /// What has been read of a body, whose answer is written by `R`.
 #[derive(Default)]
@@ -86,6 +127,40 @@ impl<R> Reading<R> {
     pub(crate) fn push_tool(&mut self, from: String, tool: Tool) {
         self.tools.push(tool);
         self.paths.tools.push(from);
+    }
+
+    /// Judge an OpenAI body's own members: those the API's module does not `read`
+    /// are noted, or refused where no route honors them, by its own
+    /// `not_honored` or every API's.
+    pub(crate) fn members(
+        &mut self,
+        object: &Map<String, Value>,
+        read: &[&str],
+        not_honored: &[Rule],
+    ) -> Read<()> {
+        for (name, value) in object {
+            if read.contains(&name.as_str()) {
+                continue;
+            }
+            match not_honored
+                .iter()
+                .chain(NOT_HONORED)
+                .find(|(known, ..)| known == name)
+            {
+                Some((_, neutral, _)) if neutral(value) => {}
+                Some((_, _, instead)) => {
+                    return Err(RequestRefusal::unsupported(
+                        name.as_str(),
+                        format!(
+                            "this proxy cannot honor `{name}`: leave it out, or send {instead}"
+                        ),
+                    ));
+                }
+                None if says_nothing(value) => {}
+                None => self.leave(|| RequestRefusal::unknown("", name)),
+            }
+        }
+        Ok(())
     }
 
     /// Note the members of the object at `at` that are none of `known`.
@@ -181,6 +256,28 @@ pub(crate) fn content_of(mut texts: Vec<Part>) -> Content {
     }
 }
 
+/// Give each message of the assistant's the phase the engine that wrote it
+/// gave it: `commentary` where a call comes right after it, and `final_answer`
+/// anywhere else. The API loses it, and a prompt that is to repeat what was
+/// generated needs it.
+pub(crate) fn place_phases(items: &mut [Item]) {
+    for i in 0..items.len() {
+        let called = matches!(items.get(i + 1), Some(Item::FunctionCall { .. }));
+        if let Item::Message {
+            role: Role::Assistant,
+            phase,
+            ..
+        } = &mut items[i]
+        {
+            *phase = Some(if called {
+                Phase::Commentary
+            } else {
+                Phase::FinalAnswer
+            });
+        }
+    }
+}
+
 /// A name that says something.
 pub(crate) fn said(name: Option<&Value>) -> Option<&str> {
     name?.as_str().filter(|name| !name.is_empty())
@@ -201,4 +298,47 @@ pub(crate) fn seal(text: &str) -> String {
 pub(crate) fn unseal(sealed: &str) -> Option<String> {
     let text = URL_SAFE_NO_PAD.decode(sealed.strip_prefix(SEALED)?).ok()?;
     String::from_utf8(text).ok()
+}
+
+fn is_stop(v: &Value) -> bool {
+    v.is_string() || v.as_array().is_some_and(|s| s.iter().all(Value::is_string))
+}
+
+/// An OpenAI body's sampling members.
+pub(crate) fn sampling(object: &Map<String, Value>) -> Read<Map<String, Value>> {
+    let mut sampling = Map::new();
+    for (name, ok, what) in SAMPLING {
+        match object.get(*name) {
+            None | Some(Value::Null) => {}
+            Some(value) if ok(value) => {
+                sampling.insert(name.to_string(), value.clone());
+            }
+            Some(_) => {
+                return Err(RequestRefusal::invalid(
+                    *name,
+                    format!("`{name}` must be {what}"),
+                ));
+            }
+        }
+    }
+    Ok(sampling)
+}
+
+pub(crate) fn object_of<'a>(at: &str, value: &'a Value) -> Read<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .ok_or_else(|| RequestRefusal::invalid(at, "this must be an object"))
+}
+
+pub(crate) fn text(at: &str, object: &Map<String, Value>, member: &str) -> Read<String> {
+    object
+        .get(member)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            RequestRefusal::invalid(
+                format!("{at}.{member}"),
+                format!("`{member}` must be a string"),
+            )
+        })
 }
