@@ -205,7 +205,7 @@ pub fn prepare_checked(
     };
     drop(cache_key);
 
-    let reasoned = first_reasoned(model.codec().format(), &messages);
+    let resumes = resumes_from(model.codec().format(), &messages, continuation, thinks);
 
     // Only the template's own text becomes control tokens: one spelled by the
     // request's data is encoded as the text it is.
@@ -259,8 +259,7 @@ pub fn prepare_checked(
             "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
         )))?;
     let prompt_tokens = tokens.len() as u32;
-    let continued = continuation.map(|_| reasoning_header(model.codec().format()));
-    let resumed = reasoned.and_then(|answer| match model.codec() {
+    let resumed = resumes.and_then(|(answer, continued)| match model.codec() {
         Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continued),
         Codec::Text { tokenizer, .. } => asked_by(&**tokenizer, &tokens, answer, continued),
     });
@@ -298,14 +297,46 @@ pub fn prepare_checked(
     })
 }
 
-/// What the prompt for a new answer that reasons ends with in `format`, after the tokens that
-/// open the assistant's turn.
-fn reasoning_header(format: PromptFormat) -> &'static str {
-    match format {
+/// The answer whose prompt a later request goes on from instead of from this one, counted
+/// among the assistant messages: the running turn's first that reasoned ([`first_reasoned`]),
+/// else the one a `continuation` goes on with. A continuation's prompt ends inside a message,
+/// so the next turn may not begin with it, and a client declares the prompt that asked for
+/// the answer, however often that is continued. With it, for a continuation, the header that
+/// prompt ended with.
+fn resumes_from(
+    format: PromptFormat,
+    messages: &Json,
+    continuation: Option<ContinueField>,
+    thinks: Option<Thinks>,
+) -> Option<(usize, Option<&'static str>)> {
+    let reasoned = first_reasoned(format, messages);
+    let Some(field) = continuation else {
+        return Some((reasoned?, None));
+    };
+    let reasons = reasoned.is_some()
+        || field == ContinueField::ReasoningContent
+        || thinks
+            .unwrap_or_else(|| prompt_rules::default_thinking(format))
+            .thinks();
+    let answer = reasoned.or_else(|| {
+        let of_assistant = |m: &&Json| m.get("role").and_then(Json::as_str) == Some("assistant");
+        let answers = messages.as_array()?.iter().filter(of_assistant).count();
+        answers.checked_sub(1)
+    })?;
+    Some((answer, Some(answer_header(format, reasons))))
+}
+
+/// What the prompt for a new answer ends with in `format`, after the tokens that open the
+/// assistant's turn, where the answer `reasons` or is to go without.
+fn answer_header(format: PromptFormat, reasons: bool) -> &'static str {
+    match (format, reasons) {
         // The model writes its own `<think>`.
-        PromptFormat::MimoV26 => "",
-        PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 => "<think>",
-        PromptFormat::Qwen38 | PromptFormat::Qwen35 => "<think>\n",
+        (PromptFormat::MimoV26, true) => "",
+        (PromptFormat::DeepSeekV41 | PromptFormat::Qwen4, true) => "<think>",
+        (PromptFormat::Qwen38 | PromptFormat::Qwen35, true) => "<think>\n",
+        (PromptFormat::MimoV26 | PromptFormat::Qwen4, false) => "<think></think>",
+        (PromptFormat::DeepSeekV41, false) => "</think>",
+        (PromptFormat::Qwen38 | PromptFormat::Qwen35, false) => "<think>\n\n</think>\n\n",
     }
 }
 

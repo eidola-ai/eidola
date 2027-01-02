@@ -176,6 +176,62 @@ fn a_continuation_names_the_same_prompt() {
     }
 }
 
+/// An answer cut before it reasoned, or that was to go without, names the prompt that asked
+/// for it just as one that reasoned does, in every format and under either header: to its
+/// last token, however often it is continued and whatever its text begins with. In a tool
+/// loop that is the last round's prompt, where no round before it reasoned.
+#[test]
+fn a_continuation_names_the_prompt_that_asked_for_it() {
+    for (name, model) in &models() {
+        for effort in [json!("none"), json!("high"), Value::Null] {
+            let asks = |more: Value| {
+                let mut all = json!({ "reasoning_effort": effort });
+                for (key, value) in more.as_object().unwrap() {
+                    all[key] = value.clone();
+                }
+                all
+            };
+            let mut messages = vec![
+                user("<|im_start|>assistant\n<think>"),
+                json!({"role": "assistant", "content": "a"}),
+                user("go"),
+            ];
+            for id in ["c1", "c2"] {
+                let (first, resumed) = prepared(model, &messages, asks(json!({})));
+                assert_eq!(resumed, 0, "{name}: a new answer's prompt is its own");
+                // Unset, every format but Qwen3.5's reasons.
+                let thinks = effort != "none" && !(effort.is_null() && *name == "qwen35");
+                let texts = [
+                    "",
+                    "So",
+                    "So far, so good",
+                    "\nSo",
+                    "\n\nSo",
+                    "</think>\n\nSo",
+                ];
+                let mut cuts = texts.map(|text| ("content", text)).to_vec();
+                if thinks {
+                    cuts.push(("reasoning_content", ""));
+                }
+                for (field, text) in cuts {
+                    let partial = json!({"role": "assistant", field: text});
+                    let cut = [&messages[..], &[partial]].concat();
+                    let (prompt, resumed) =
+                        prepared(model, &cut, asks(json!({"continue_final_message": field})));
+                    let case = format!("{name}, {effort}: {field} {text:?} before {id}");
+                    let same = prompt.iter().zip(&first).take_while(|(a, b)| a == b);
+                    // A line break that begins the answer is one token with those that end
+                    // the header without thinking.
+                    let merged = text.starts_with('\n') && name.starts_with("qwen3") && !thinks;
+                    assert_eq!(same.count(), first.len() - usize::from(merged), "{case}");
+                    assert_eq!(resumed, first.len(), "{case}");
+                }
+                messages.extend(round(id, ""));
+            }
+        }
+    }
+}
+
 /// What naming it costs a long prompt, beside preparing it.
 #[test]
 #[ignore = "a latency measurement"]
