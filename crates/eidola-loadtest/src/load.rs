@@ -588,7 +588,7 @@ pub struct AbuseLoad {
     /// Bodies declaring more than the gateway reads.
     pub oversized: usize,
     /// Small bodies trickled, and large ones (past the ungated size, so each
-    /// needs a large-body permit).
+    /// counts against the large bodies' budget).
     pub slow_small: usize,
     pub slow_large: usize,
     /// Bytes a second each slow body is trickled at.

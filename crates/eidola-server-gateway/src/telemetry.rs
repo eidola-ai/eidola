@@ -433,8 +433,9 @@ pub mod metrics {
 
     /// Request bodies refused before a handler ran, by `payload` (the
     /// expected body type's name, fixed in code) and `class`: `too_large`,
-    /// `unreadable`, `read_timeout`, `no_permit` (no large-body permit
-    /// free), `too_deep`, `too_many_values`, `data`, `syntax`,
+    /// `unreadable`, `read_timeout`, `no_permit` (no room in the
+    /// budget to read it), `no_parse_room` (read, then no room to parse it),
+    /// `too_deep`, `too_many_values`, `data`, `syntax`,
     /// `missing_content_type`, `bytes` or `other`.
     pub static BODY_REJECTED: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()

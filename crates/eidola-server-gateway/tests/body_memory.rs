@@ -51,11 +51,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// Small bodies, and large ones (past the ungated size, each under a
-/// large-body permit), sent at once.
+/// Small bodies, and large ones (past the ungated size, each counted against
+/// the large bodies' budget), sent at once.
 const SMALL: usize = 14;
 const SMALL_BYTES: usize = 64 * 1024;
-const LARGE: usize = 2;
+const LARGE: usize = 24;
 const LARGE_BYTES: usize = eidola_server_gateway::UNGATED_REQUEST_BODY_BYTES + 1;
 /// What each body sends before it is measured: this many segments of this
 /// many bytes, well past the connection's first read buffer (which the
