@@ -30,6 +30,7 @@ pub mod gpu_cc;
 pub mod http;
 pub mod items;
 pub mod model;
+mod muse;
 pub mod pipeline;
 pub mod replay;
 pub mod storage;
@@ -47,6 +48,7 @@ use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::deepseek::{DsCpuExecutor, DsCpuExecutorConfig};
 use eidola_engine_cpu::mimo::{MimoCpuExecutor, MimoCpuExecutorConfig, MtpHidden};
+use eidola_engine_cpu::muse::{MuseCpuExecutor, MuseCpuExecutorConfig};
 use eidola_engine_cpu::qwen::{QwenCpuExecutor, QwenCpuExecutorConfig};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use tokio::sync::oneshot;
@@ -539,6 +541,78 @@ pub fn qwen4_cpu_config(
     })
 }
 
+/// The Muse Glimmer 1.5 CPU executor's configuration: one captured shape, as for the
+/// others; a global group of `kv_blocks` blocks, and beside it the windowed groups and the
+/// host tier the shared sizing rules give this model's dimensions, whose blocks are f32
+/// here. Refuses what the executor would panic on: more drafts than the drafter's block
+/// holds, or any without a drafter.
+#[allow(clippy::too_many_arguments)]
+pub fn muse_cpu_config(
+    muse: &eidola_engine_model::muse::MuseConfig,
+    drafter: Option<&eidola_engine_model::muse::DrafterConfig>,
+    sizing: &config::Sizing,
+    cache: &config::CacheConfig,
+    draft_steps: Option<eidola_engine::spec::DraftSteps>,
+    kv_blocks: u32,
+    kv_host_bytes: u64,
+    sampleable_vocab_size: u32,
+) -> Result<MuseCpuExecutorConfig, BootError> {
+    use eidola_common::engine_deployment::{
+        SharedWindowBlockBytes, shared_window_blocks, shared_windows_host_pools,
+    };
+    let widest = drafter.map_or(0, |d| d.block_size.saturating_sub(1) as u32);
+    if sizing.draft_tokens > widest {
+        return Err(BootError(format!(
+            "{} ({}) exceeds the {widest} drafts of the model's drafter",
+            config::env::DRAFT_TOKENS,
+            sizing.draft_tokens
+        )));
+    }
+    let dims = model::muse_dims(muse, drafter);
+    let blocks = |blocks: u64| {
+        u32::try_from(blocks).map_err(|_| BootError("the window pools overflow".to_string()))
+    };
+    let window_blocks = shared_window_blocks(&dims, sizing, cache, u64::from(kv_blocks));
+    let (host_blocks, window_host_blocks) = if kv_host_bytes == 0 {
+        (0, 0)
+    } else {
+        // Two bytes a value on a device, four here.
+        let SharedWindowBlockBytes {
+            global,
+            sliding,
+            drafter,
+        } = SharedWindowBlockBytes::of(&dims, sizing);
+        let block = SharedWindowBlockBytes {
+            global: 2 * global,
+            sliding: 2 * sliding,
+            drafter: 2 * drafter,
+        };
+        shared_windows_host_pools(&dims, sizing, block, kv_host_bytes).ok_or_else(|| {
+            BootError(format!(
+                "{} ({kv_host_bytes}) does not hold one conversation",
+                config::env::KV_HOST_BYTES
+            ))
+        })?
+    };
+    Ok(MuseCpuExecutorConfig {
+        block_size: sizing.kv_block_size,
+        num_blocks: kv_blocks,
+        window_blocks: blocks(window_blocks)?,
+        host_blocks: blocks(host_blocks)?,
+        window_host_blocks: blocks(window_host_blocks)?,
+        num_state_slots: sizing.max_seqs,
+        max_model_len: sizing.max_model_len,
+        buckets: vec![Bucket {
+            max_seqs: sizing.max_seqs,
+            max_tokens: sizing.max_batched_tokens,
+        }],
+        draft_tokens: sizing.draft_tokens,
+        draft_steps,
+        sampleable_vocab_size,
+        record: false,
+    })
+}
+
 /// The MiMo-V2.6-Flash CPU executor's configuration: one captured shape, within which the
 /// executor runs any batch unpadded; every KV group `kv_blocks` blocks; the host tier's from
 /// `kv_host_bytes` ([`cpu_host_blocks`]). Refuses more drafts than the model has MTP layers.
@@ -729,6 +803,41 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             );
             (engine, None)
         }
+        (ExecutorConfig::Cpu { kv_blocks }, Served::Muse { model: reference }) => {
+            let drafter = model
+                .drafter()
+                .map(|pack| {
+                    eidola_engine_model::muse::drafter_of(pack.store().clone(), reference.config())
+                })
+                .transpose()
+                .map_err(|e| BootError(format!("cannot load the drafter: {e}")))?
+                .map(Arc::new);
+            let exec_config = muse_cpu_config(
+                reference.config(),
+                drafter.as_ref().map(|d| d.config()),
+                &sizing,
+                &config.cache,
+                config.draft_steps.clone(),
+                *kv_blocks,
+                config.kv_host_bytes,
+                sampleable_vocab_size,
+            )?;
+            let reference = reference.clone();
+            let engine = worker::spawn(
+                move || {
+                    // The executor panics on a configuration it does not run; the checks
+                    // above refuse every one the node can be given that would.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        MuseCpuExecutor::new(reference, drafter, exec_config)
+                    }))
+                    .map_err(|_| "the Muse executor refused this model".to_string())
+                },
+                scheduler,
+                SWEEP_INTERVAL,
+                stopped_tx,
+            );
+            (engine, None)
+        }
         (ExecutorConfig::Cpu { kv_blocks }, Served::Mimo { .. }) => {
             let reference = model.reference().cloned().ok_or_else(|| {
                 BootError("the loaded model has no reference weights for the cpu executor".into())
@@ -771,6 +880,11 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
                 Served::DeepSeek { .. } => start_cuda::<cuda::boot::DeepSeek>,
                 Served::Qwen { .. } => start_cuda::<cuda::boot::Qwen>,
                 Served::Qwen4 { .. } => start_cuda::<cuda::boot::Qwen4>,
+                Served::Muse { .. } => {
+                    return Err(BootError(
+                        "Muse Glimmer 1.5 is served on the cpu executor only".into(),
+                    ));
+                }
             };
             start(
                 &model,

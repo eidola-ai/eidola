@@ -38,6 +38,8 @@
 //! answer, and the property tests hold the two to each other as they do
 //! [`check`].
 
+use std::collections::HashMap;
+
 use crate::architecture::Architecture;
 use crate::engine_protocol::ContinueField;
 use crate::py_json::{self, Json};
@@ -56,16 +58,20 @@ pub enum PromptFormat {
     Qwen35,
     /// Qwen4's prompt encoder, which continues a message.
     Qwen4,
+    /// Muse Glimmer 1.5's prompt encoder, which continues a message or an
+    /// unfinished item.
+    MuseGlimmer15,
 }
 
 impl PromptFormat {
     /// Every format.
-    pub const ALL: [PromptFormat; 5] = [
+    pub const ALL: [PromptFormat; 6] = [
         PromptFormat::MimoV26,
         PromptFormat::DeepSeekV41,
         PromptFormat::Qwen38,
         PromptFormat::Qwen35,
         PromptFormat::Qwen4,
+        PromptFormat::MuseGlimmer15,
     ];
 
     /// Whether a request may continue a final message in this format
@@ -78,7 +84,8 @@ impl PromptFormat {
             | PromptFormat::DeepSeekV41
             | PromptFormat::Qwen38
             | PromptFormat::Qwen35
-            | PromptFormat::Qwen4 => true,
+            | PromptFormat::Qwen4
+            | PromptFormat::MuseGlimmer15 => true,
         }
     }
 
@@ -89,9 +96,15 @@ impl PromptFormat {
     /// the node before it renders.
     pub const fn continues_unfinished(self) -> bool {
         match self {
-            PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 => true,
+            PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 | PromptFormat::MuseGlimmer15 => true,
             PromptFormat::MimoV26 | PromptFormat::Qwen38 | PromptFormat::Qwen35 => false,
         }
+    }
+
+    /// Whether the format can be told not to reason. [`thinking`] refuses
+    /// `none` in one that cannot, and [`offered_efforts`] leaves it out.
+    pub const fn can_go_without_reasoning(self) -> bool {
+        !matches!(self, PromptFormat::MuseGlimmer15)
     }
 
     /// Whether the format renders a system message only as the first message
@@ -110,6 +123,7 @@ impl Architecture {
             Architecture::Qwen38Dense27B => PromptFormat::Qwen38,
             Architecture::Qwen35Dense2B | Architecture::Qwen35Dense08B => PromptFormat::Qwen35,
             Architecture::Qwen4Moe35BA3B => PromptFormat::Qwen4,
+            Architecture::MuseGlimmer15Dense30B => PromptFormat::MuseGlimmer15,
         }
     }
 }
@@ -314,6 +328,13 @@ const DEEPSEEK_ARGUMENTS_MISSING: &str = "this model replays a tool call only wi
 const DEEPSEEK_ARGUMENTS: &str = "a tool call's string arguments must decode without a lone \
                                   surrogate or nesting deeper than the model reads";
 const DEEPSEEK_DESCRIPTION: &str = "a namespaced tool's description must be a string";
+const MUSE_ARGUMENTS: &str =
+    "this model replays a tool call's arguments only as a string that encodes an object";
+const MUSE_NAMESPACE: &str =
+    "a tool's namespace must be a string, or an object with a name and a description";
+const MUSE_NAME: &str = "this model calls a tool by a name of one word without `<`, and `self`, \
+                         `user` and `commentary` are its own";
+const MUSE_AMBIGUOUS: &str = "this model would call this tool by the name of another one";
 const MIMO_ARGUMENTS: &str =
     "this model replays a tool call's arguments only as an object, or a string that encodes one";
 
@@ -335,6 +356,7 @@ pub fn check<J: JsonView>(
         PromptFormat::Qwen38 => qwen(request, true),
         PromptFormat::Qwen35 => qwen(request, false),
         PromptFormat::Qwen4 => qwen4(request),
+        PromptFormat::MuseGlimmer15 => muse(request),
     }
 }
 
@@ -854,6 +876,87 @@ fn mimo_call<J: JsonView>(call: &J, at: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Muse Glimmer 1.5's encoder, which renders any order of items.
+fn muse<J: JsonView>(request: &Conversation<'_, J>) -> Result<(), Refusal> {
+    for (m, message) in request.messages.iter().enumerate() {
+        if role(message) != Some("assistant") {
+            continue;
+        }
+        let at = format!("messages[{m}]");
+        for (c, call) in calls(message, &at)?.iter().enumerate() {
+            let arguments = call.get("function").and_then(|f| f.get("arguments"));
+            let arguments = arguments.and_then(J::as_str).unwrap_or_default();
+            let blank = py_strip(arguments).is_empty();
+            if !blank && !matches!(py_json::parse(arguments), Ok(Json::Object(_))) {
+                return Err(Refusal::new(
+                    format!("{at}.tool_calls[{c}].function.arguments"),
+                    MUSE_ARGUMENTS,
+                ));
+            }
+        }
+    }
+    let Some(tools) = request.tools.filter(|t| t.kind() != JsonKind::Null) else {
+        return Ok(());
+    };
+    let tools = tools
+        .as_array()
+        .ok_or_else(|| Refusal::new("tools", TOOLS_ARRAY))?;
+    let mut called = HashMap::new();
+    for (t, tool) in tools.iter().enumerate() {
+        let at = format!("tools[{t}]");
+        let declared @ (namespace, name) = muse_tool(tool, &at)?;
+        let joined = match namespace {
+            "" => name.to_string(),
+            _ => format!("{namespace}.{name}"),
+        };
+        if *called.entry(joined).or_insert(declared) != declared {
+            return Err(Refusal::new(at, MUSE_AMBIGUOUS));
+        }
+    }
+    Ok(())
+}
+
+/// A tool is called by naming it as the recipient of a message, so one whose
+/// name ends a header early, or is another recipient's, would never be. Its
+/// namespace (empty for none) and its name.
+fn muse_tool<'a, J: JsonView>(tool: &'a J, at: &str) -> Result<(&'a str, &'a str), Refusal> {
+    let Some(name) = tool
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(J::as_str)
+    else {
+        return Err(Refusal::new(format!("{at}.function.name"), NAME_STRING));
+    };
+    let namespace_at = format!("{at}.namespace");
+    let namespace = match tool.get("namespace").map(|n| (n.kind(), n)) {
+        None | Some((JsonKind::Null, _)) => "",
+        Some((JsonKind::String, name)) => name.as_str().unwrap_or_default(),
+        Some((JsonKind::Object, namespace)) => {
+            let text = |key| namespace.get(key).map(|v| (v.kind(), v.as_str()));
+            match (text("name"), text("description")) {
+                (Some((_, Some(name))), None | Some((JsonKind::Null | JsonKind::String, _))) => {
+                    name
+                }
+                _ => return Err(Refusal::new(namespace_at, MUSE_NAMESPACE)),
+            }
+        }
+        Some(_) => return Err(Refusal::new(namespace_at, MUSE_NAMESPACE)),
+    };
+    let word = |name: &str| {
+        !name
+            .chars()
+            .any(|c| c == '<' || c.is_whitespace() || c.is_control())
+    };
+    if !word(namespace) {
+        return Err(Refusal::new(namespace_at, MUSE_NAME));
+    }
+    let own = namespace.is_empty() && matches!(name, "" | "self" | "user" | "commentary");
+    if own || !word(name) {
+        return Err(Refusal::new(format!("{at}.function.name"), MUSE_NAME));
+    }
+    Ok((namespace, name))
+}
+
 /// OpenAI's `reasoning_effort` levels. What each renders is its model's prompt
 /// format's ([`crate::prompt_rules::thinking`]); a value outside these is
 /// refused as a shape.
@@ -932,6 +1035,8 @@ impl Thinks {
     }
 }
 
+const ALWAYS_REASONS: &str = "this model always reasons: it takes the efforts minimal and low \
+                              (which are one), medium, high and xhigh";
 const NO_THINKING_TO_CONTINUE: &str = "a continuation of the reasoning cannot turn reasoning off";
 
 /// The levels a format reasons at, lowest first, and its default: what its
@@ -940,6 +1045,7 @@ const fn levels(format: PromptFormat) -> (&'static [&'static str], Option<&'stat
     match format {
         PromptFormat::Qwen38 => (&["low", "medium", "xhigh"], Some("xhigh")),
         PromptFormat::Qwen4 => (&["low", "high", "xhigh"], Some("high")),
+        PromptFormat::MuseGlimmer15 => (&["low", "medium", "high", "xhigh"], Some("xhigh")),
         PromptFormat::DeepSeekV41 => (&["low", "high"], Some("high")),
         PromptFormat::Qwen35 | PromptFormat::MimoV26 => (&[], None),
     }
@@ -958,6 +1064,7 @@ const fn thinks_by_default(format: PromptFormat) -> bool {
 /// | --- | --- | --- | --- | --- | --- |
 /// | Qwen3.8 | `low` | `low` | `medium` | `xhigh` | `xhigh` |
 /// | Qwen4 | `low` | `low` | `high` | `high` | `xhigh` |
+/// | Muse Glimmer 1.5 | `low` (8) | `low` (8) | `medium` (32) | `high` (256) | `xhigh` (512) |
 /// | DeepSeek-V4.1 | `low` (50) | `low` (50) | `high` (75) | `high` (75) | `high` (75) |
 /// | Qwen3.5, MiMo-V2.6 | on | on | on | on | on |
 ///
@@ -965,7 +1072,7 @@ const fn thinks_by_default(format: PromptFormat) -> bool {
 /// request never reasons less than it asked; a model with one level reasons
 /// at it for every level. DeepSeek-V4.1's levels are its reference
 /// template's own reading of OpenAI's (its `max`, 100, is no OpenAI level's).
-/// `none` is no reasoning on every format.
+/// `none` is no reasoning, on every format but Muse Glimmer 1.5's, which has none such.
 fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> {
     use PromptFormat as F;
     use ReasoningEffort as E;
@@ -977,6 +1084,10 @@ fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> 
         (F::Qwen4, E::Minimal | E::Low) => Some("low"),
         (F::Qwen4, E::Medium | E::High) => Some("high"),
         (F::Qwen4, E::Xhigh) => Some("xhigh"),
+        (F::MuseGlimmer15, E::Minimal | E::Low) => Some("low"),
+        (F::MuseGlimmer15, E::Medium) => Some("medium"),
+        (F::MuseGlimmer15, E::High) => Some("high"),
+        (F::MuseGlimmer15, E::Xhigh) => Some("xhigh"),
         (F::DeepSeekV41, E::Minimal | E::Low) => Some("low"),
         (F::DeepSeekV41, E::Medium | E::High | E::Xhigh) => Some("high"),
     }
@@ -986,7 +1097,8 @@ fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> 
 /// format's default renders), the setting it renders otherwise, or the
 /// refusal of one that would not apply as sent.
 ///
-/// - `reasoning_effort` `none`: no reasoning, on every format.
+/// - `reasoning_effort` `none`: no reasoning, and refused in a format that always reasons
+///   ([`PromptFormat::can_go_without_reasoning`]).
 /// - Any other level: reasoning at the level [`level`]'s table names.
 ///
 /// Refused: turning reasoning off for a continuation of the reasoning. On MiMo-V2.6 a
@@ -1003,6 +1115,9 @@ pub fn thinking(format: PromptFormat, thinking: Thinking) -> Result<Option<Think
         return Ok(None);
     };
     let on = effort != ReasoningEffort::None;
+    if !on && !format.can_go_without_reasoning() {
+        return Err(Refusal::new("reasoning_effort", ALWAYS_REASONS));
+    }
     if !on && thinking.continuation == Some(ContinueField::ReasoningContent) {
         return Err(Refusal::new("reasoning_effort", NO_THINKING_TO_CONTINUE));
     }
@@ -1047,19 +1162,28 @@ pub const fn keeps_answer(
 ) -> bool {
     match (format, follows) {
         (_, Follows::Nothing) => format.continues_messages(),
-        (PromptFormat::MimoV26 | PromptFormat::Qwen38 | PromptFormat::Qwen4, _) => true,
+        (
+            PromptFormat::MimoV26
+            | PromptFormat::Qwen38
+            | PromptFormat::Qwen4
+            | PromptFormat::MuseGlimmer15,
+            _,
+        ) => true,
         (PromptFormat::Qwen35, Follows::ToolResults) => true,
         (PromptFormat::Qwen35, Follows::User) => false,
         (PromptFormat::DeepSeekV41, _) => tools || !thinks,
     }
 }
 
-/// The levels a client offers for `format`, lowest first: `none`, then for
-/// each level the format reasons at the effort of its name, else the lowest
-/// that renders it (for a format with one level, `medium`, OpenAI's
-/// default). Each renders a different prompt.
+/// The levels a client offers for `format`, lowest first: `none`, where the
+/// format can go without reasoning, then for each level the format reasons at
+/// the effort of its name, else the lowest that renders it (for a format with
+/// one level, `medium`, OpenAI's default). Each renders a different prompt.
 pub fn offered_efforts(format: PromptFormat) -> Vec<ReasoningEffort> {
-    let mut offered = vec![ReasoningEffort::None];
+    let mut offered = Vec::new();
+    if format.can_go_without_reasoning() {
+        offered.push(ReasoningEffort::None);
+    }
     match levels(format).0 {
         [] => offered.push(ReasoningEffort::Medium),
         named => {
@@ -1327,7 +1451,16 @@ mod tests {
         let on = |level| Ok(Some(Thinks::On(level)));
         for format in PromptFormat::ALL {
             assert_eq!(t(format, None), Ok(None), "{format:?}");
-            assert_eq!(t(format, Some(E::None)), Ok(Some(Thinks::Off)));
+            let none = t(format, Some(E::None));
+            if format == MuseGlimmer15 {
+                let refused = none.unwrap_err();
+                assert_eq!(refused.param, "reasoning_effort");
+                for effort in &E::ALL[1..] {
+                    assert!(refused.reason.contains(effort.as_str()));
+                }
+            } else {
+                assert_eq!(none, Ok(Some(Thinks::Off)));
+            }
         }
         assert_eq!(t(Qwen38, Some(E::Minimal)), on(Some("low")));
         assert_eq!(t(Qwen38, Some(E::Medium)), on(Some("medium")));
@@ -1339,8 +1472,101 @@ mod tests {
         assert_eq!(t(Qwen35, Some(E::Low)), on(None));
         assert_eq!(t(Qwen35, Some(E::Medium)), on(None));
         assert_eq!(t(MimoV26, Some(E::Xhigh)), on(None));
+        assert_eq!(t(MuseGlimmer15, Some(E::Minimal)), on(Some("low")));
+        for effort in &E::ALL[2..] {
+            assert_eq!(t(MuseGlimmer15, Some(*effort)), on(Some(effort.as_str())));
+        }
+        assert_eq!(default_thinking(MuseGlimmer15), Thinks::On(Some("xhigh")));
         assert_eq!(default_thinking(Qwen35), Thinks::Off);
         assert_eq!(default_thinking(Qwen4), Thinks::On(Some("high")));
+    }
+
+    /// Muse's own recipients and names that end a header are no tools' names, and a
+    /// replayed call's arguments encode an object.
+    #[test]
+    fn muse_takes_tools_it_can_call_and_calls_it_can_write() {
+        let tool = |tool: Value| {
+            let tools = Some(json!([tool]));
+            verdict_with(PromptFormat::MuseGlimmer15, json!([user("q")]), tools, None)
+                .map_err(|refusal| refusal.param)
+        };
+        let named = |name: &str| tool(json!({"function": {"name": name}}));
+        for name in ["f", "get_weather", "a.b", "selfie", "ünï", "a::b"] {
+            assert_eq!(named(name), Ok(()), "{name}");
+        }
+        for name in [
+            "",
+            "self",
+            "user",
+            "commentary",
+            "a b",
+            "a<b",
+            "a\nb",
+            "a\u{0}",
+        ] {
+            let at = "tools[0].function.name".to_string();
+            assert_eq!(named(name), Err(at), "{name:?}");
+        }
+        let within = |namespace: Value| {
+            tool(json!({"function": {"name": "self"}, "namespace": namespace})).is_ok()
+        };
+        for namespace in [
+            json!("n"),
+            json!({"name": "n"}),
+            json!({"name": "n", "description": null}),
+            json!({"name": "n", "description": "d"}),
+        ] {
+            assert!(within(namespace));
+        }
+        for namespace in [
+            json!(null),
+            json!(""),
+            json!("a b"),
+            json!(5),
+            json!({}),
+            json!({"name": null}),
+            json!({"name": "n", "description": 5}),
+        ] {
+            assert!(!within(namespace.clone()), "{namespace}");
+        }
+        // A call is told whose it is by the joined name alone.
+        let plain = json!({"function": {"name": "n.f"}});
+        let inside = json!({"function": {"name": "f"}, "namespace": "n"});
+        let deeper = json!({"function": {"name": "m.f"}, "namespace": "n"});
+        let split = json!({"function": {"name": "f"}, "namespace": {"name": "n.m"}});
+        for (tools, taken) in [
+            (json!([plain, inside]), false),
+            (json!([inside, plain]), false),
+            (json!([deeper, split]), false),
+            (json!([inside, inside]), true),
+            (json!([plain, deeper]), true),
+        ] {
+            let muse = PromptFormat::MuseGlimmer15;
+            let verdict = verdict_with(muse, json!([user("q")]), Some(tools), None);
+            let expected = if taken {
+                Ok(())
+            } else {
+                Err("tools[1]".into())
+            };
+            assert_eq!(verdict.map_err(|refusal| refusal.param), expected);
+        }
+        for (arguments, taken) in [
+            ("{}", true),
+            ("", true),
+            (" ", true),
+            (r#"{"a": [1]}"#, true),
+            (" {}\n", true),
+            // Blank to Python, and not to JSON.
+            ("\u{3000}", true),
+            ("{}\u{3000}", false),
+            ("[]", false),
+            ("null", false),
+            ("{", false),
+        ] {
+            let message = call(json!(arguments));
+            let verdict = verdict(PromptFormat::MuseGlimmer15, json!([user("q"), message]));
+            assert_eq!(verdict.is_ok(), taken, "{arguments:?}");
+        }
     }
 
     #[test]
@@ -1368,6 +1594,7 @@ mod tests {
     #[test]
     fn each_offered_effort_renders_its_own_level() {
         for format in PromptFormat::ALL {
+            let goes_without = usize::from(format.can_go_without_reasoning());
             let offered = offered_efforts(format);
             let rendered: Vec<_> = offered
                 .iter()
@@ -1386,7 +1613,8 @@ mod tests {
             let mut distinct = rendered.clone();
             distinct.dedup();
             assert_eq!(distinct, rendered, "{format:?}");
-            assert_eq!(offered.len(), 1 + levels(format).0.len().max(1));
+            let levels = levels(format).0.len().max(1);
+            assert_eq!(offered.len(), goes_without + levels);
             assert!(offered.windows(2).all(|w| w[0] < w[1]));
         }
         assert_eq!(
@@ -1399,6 +1627,15 @@ mod tests {
                 ReasoningEffort::None,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
+                ReasoningEffort::Xhigh
+            ]
+        );
+        assert_eq!(
+            offered_efforts(PromptFormat::MuseGlimmer15),
+            [
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
                 ReasoningEffort::Xhigh
             ]
         );

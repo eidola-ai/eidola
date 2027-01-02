@@ -382,14 +382,20 @@ async fn stream_reply(
             None,
         ),
         NodeReply::Text(text) | NodeReply::AtItsLimit(text) => (
-            StartedItem::Message,
+            StartedItem::Message { phase: None },
             text.as_str(),
             Some(Phase::FinalAnswer),
         ),
-        NodeReply::CutShort | NodeReply::ErrorEvent(_) => {
-            (StartedItem::Message, "a partial answer", None)
-        }
-        NodeReply::EndsAfterDone => (StartedItem::Message, "an answer", Some(Phase::FinalAnswer)),
+        NodeReply::CutShort | NodeReply::ErrorEvent(_) => (
+            StartedItem::Message { phase: None },
+            "a partial answer",
+            None,
+        ),
+        NodeReply::EndsAfterDone => (
+            StartedItem::Message { phase: None },
+            "an answer",
+            Some(Phase::FinalAnswer),
+        ),
         NodeReply::Refuse(..) | NodeReply::PadForever => {
             unreachable!("answered before any stream")
         }

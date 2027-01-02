@@ -3,12 +3,14 @@
 //! model's own.
 
 mod common;
+#[path = "responses/muse.rs"]
+mod muse;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{DEEPSEEK, DevModel, MIMO, QWEN, QWEN4, QWEN35, TestNode};
+use common::{DEEPSEEK, DevModel, MIMO, MUSE, QWEN, QWEN4, QWEN35, TestNode};
 use eidola_common::items::Phase;
 use eidola_common::items::events::{Event, IncompleteReason, StartedItem, Status, Usage};
 use eidola_common::prompt_rules::PromptFormat;
@@ -28,7 +30,10 @@ use eidola_server_engine::worker::{self, Admission};
 use eidola_server_engine::{items, pipeline, telemetry};
 use serde_json::{Value, json};
 
+/// The models that answer without reasoning where they are asked to, one message a turn.
+/// What Muse's answers are beyond that is in [`muse`].
 const MODELS: [&DevModel; 5] = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4];
+const EVERY: [&DevModel; 6] = [&MIMO, &DEEPSEEK, &QWEN, &QWEN35, &QWEN4, &MUSE];
 const BLOCK: u32 = 16;
 
 // ---------------------------------------------------------------------------------------
@@ -96,7 +101,9 @@ async fn scripted_with(
 ) -> Node {
     let model = dev.loaded();
     let (vocab, eos) = match model.codec() {
-        Codec::Text { tokenizer, .. } => (tokenizer.vocab_size(), tokenizer.eos_token_ids()),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+            (tokenizer.vocab_size(), tokenizer.eos_token_ids())
+        }
         Codec::Qwen4(tokenizer) => (tokenizer.vocab_size(), tokenizer.eos_token_ids()),
     };
     let geometry = Geometry::default().vocab(vocab as u32).block_size(BLOCK);
@@ -207,20 +214,29 @@ impl Answer {
         };
         assert!(id.starts_with("resp_"), "{id}");
         let (mut items, mut counts): (Vec<Value>, Vec<u32>) = (Vec::new(), Vec::new());
-        let (mut open, mut severed) = (false, None);
+        let (mut open, mut severed, mut started) = (false, None, None);
         while let Some(event) = events.next() {
             match event {
                 Event::ItemStarted { index, item } => {
                     assert!(!open && index as usize == items.len(), "{index} {items:?}");
                     open = true;
                     items.push(match item {
-                        StartedItem::Message => {
+                        StartedItem::Message { phase } => {
+                            started = phase;
                             json!({"type": "message", "role": "assistant", "content": ""})
                         }
                         StartedItem::Reasoning => json!({"type": "reasoning", "content": ""}),
                         StartedItem::Unfinished => json!({"type": "unfinished", "content": ""}),
-                        StartedItem::FunctionCall { call_id, name, .. } => {
-                            json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": ""})
+                        StartedItem::FunctionCall {
+                            call_id,
+                            name,
+                            namespace,
+                        } => {
+                            let mut call = json!({"type": "function_call", "call_id": call_id, "name": name, "arguments": ""});
+                            if let Some(namespace) = namespace {
+                                call["namespace"] = namespace.into();
+                            }
+                            call
                         }
                     });
                 }
@@ -243,6 +259,8 @@ impl Answer {
                     open = false;
                     let item = items.last_mut().unwrap();
                     assert_eq!(phase.is_some(), item["type"] == "message", "{item}");
+                    let said = started.take();
+                    assert!(said.is_none() || said == phase, "{said:?} {phase:?}");
                     if let Some(phase) = phase {
                         item["phase"] = json!(phase);
                     }
@@ -346,7 +364,7 @@ fn body_model(body: &Value) -> String {
 
 fn token_of(model: &LoadedModel, id: u32) -> (Vec<u8>, bool) {
     let token = match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.token(id),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.token(id),
         Codec::Qwen4(tokenizer) => tokenizer.token(id),
     };
     let (bytes, added) = token.unwrap();
@@ -355,7 +373,7 @@ fn token_of(model: &LoadedModel, id: u32) -> (Vec<u8>, bool) {
 
 fn ordinary(model: &LoadedModel, bytes: &[u8]) -> u32 {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.ordinary_token(bytes),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.ordinary_token(bytes),
         Codec::Qwen4(tokenizer) => tokenizer.ordinary_token(bytes),
     }
     .unwrap()
@@ -363,7 +381,9 @@ fn ordinary(model: &LoadedModel, bytes: &[u8]) -> u32 {
 
 fn eos_of(model: &LoadedModel) -> Vec<u32> {
     match model.codec() {
-        Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids().to_vec(),
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+            tokenizer.eos_token_ids().to_vec()
+        }
         Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids().to_vec(),
     }
 }
@@ -407,7 +427,7 @@ fn plainly(model: &LoadedModel) -> Vec<u32> {
             tokenizer.encode_with_specials(CONTENT).unwrap(),
             tokenizer.eos_token_ids()[0],
         ),
-        Codec::Text { tokenizer, .. } => (
+        Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => (
             tokenizer.encode(CONTENT).unwrap(),
             tokenizer.eos_token_ids()[0],
         ),
@@ -431,6 +451,22 @@ fn in_bytes(model: &LoadedModel, ids: &[u32], split: impl Fn(usize) -> bool) -> 
     out
 }
 
+/// Which of `ids` are between two messages' texts, where the format writes an answer as
+/// several.
+fn headers(model: &LoadedModel, ids: &[u32]) -> Vec<bool> {
+    let mut header = model.codec().format() == PromptFormat::MuseGlimmer15;
+    let of = |id: &u32| {
+        let before = header;
+        match token_of(model, *id) {
+            (text, true) if text == b"<|message|>" => header = false,
+            (text, true) if text == b"<|eom|>" => header = true,
+            _ => {}
+        }
+        before
+    };
+    ids.iter().map(of).collect()
+}
+
 // ---------------------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------------------
@@ -440,7 +476,7 @@ fn in_bytes(model: &LoadedModel, ids: &[u32], split: impl Fn(usize) -> bool) -> 
 /// model generated, canonical or not, which the prefix cache then holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_sent_back_is_the_tokens_it_was_generated_in() {
-    for dev in MODELS {
+    for dev in EVERY {
         let model = dev.loaded();
         let node = scripted(dev, Duration::ZERO, 1).await;
         let format = model.codec().format();
@@ -459,8 +495,12 @@ async fn an_answer_sent_back_is_the_tokens_it_was_generated_in() {
             String::from_utf8_lossy(&read).contains(CONTENT)
         });
         let text = text.unwrap();
+        // Nor has the header a message of Muse's begins with: it is no item's text.
+        let headers = headers(&model, &canonical);
         for split in 0..4 {
-            let picked = |at: usize| (calls_split || at < text) && split > 0 && at % 4 < split;
+            let picked = |at: usize| {
+                (calls_split || at < text) && !headers[at] && split > 0 && at % 4 < split
+            };
             let ids = in_bytes(&model, &canonical, picked);
             let answer = node.says(&ids, &asked).await;
             assert_eq!(answer.status, Status::Completed, "{format:?}");
@@ -783,7 +823,9 @@ async fn a_cut_answer_goes_on_from_the_ids_it_had() {
         let model = dev.loaded();
         let node = scripted(dev, Duration::ZERO, 1).await;
         let encode = |text: &str| match model.codec() {
-            Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+            Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+                tokenizer.encode(text).unwrap()
+            }
             Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
         };
         let (mut cuts, mut went_on) = (0, 0);
@@ -884,7 +926,9 @@ async fn an_answer_cut_before_any_text_does_not_continue() {
             // Tags, each as its token and spelled, and half a character.
             for text in ["</think>", "<think>", "<tool_call>", "ü"] {
                 let token = match model.codec() {
-                    Codec::Text { tokenizer, .. } => tokenizer.encode(text).unwrap(),
+                    Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+                        tokenizer.encode(text).unwrap()
+                    }
                     Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(text).unwrap(),
                 };
                 for mut ids in [token, spelled(&model, text)] {
@@ -1474,7 +1518,7 @@ async fn a_stopped_answer_has_no_replay() {
 /// being read, which shows nothing, is told too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_being_read_is_counted() {
-    for dev in MODELS {
+    for dev in EVERY {
         let model = dev.loaded();
         let node = scripted(dev, Duration::ZERO, 1).await;
         let asked = request(dev, vec![message("user", "What of the weather?")]);

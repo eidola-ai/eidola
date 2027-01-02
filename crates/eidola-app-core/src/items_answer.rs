@@ -516,7 +516,7 @@ impl Reader {
     fn start(&mut self, started: StartedItem, index: u32) -> Result<(), AppError> {
         if index == 0 && self.resumes {
             return match (self.items.last(), started) {
-                (Some(Item::Message { .. }), StartedItem::Message)
+                (Some(Item::Message { .. }), StartedItem::Message { .. })
                 | (Some(Item::Reasoning { .. }), StartedItem::Reasoning) => Ok(()),
                 _ => Err(unusable(
                     "it does not go on from where the last one stopped",
@@ -528,7 +528,7 @@ impl Reader {
                 self.unfinished = true;
                 return Ok(());
             }
-            StartedItem::Message => Item::Message {
+            StartedItem::Message { .. } => Item::Message {
                 role: Role::Assistant,
                 content: Content::Text(String::new()),
                 phase: None,

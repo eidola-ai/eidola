@@ -58,7 +58,9 @@ impl Format {
         let model = self.model();
         match model.codec() {
             Codec::Qwen4(tokenizer) => tokenizer.encode_with_specials(piece).unwrap(),
-            Codec::Text { tokenizer, .. } => tokenizer.encode(piece).unwrap(),
+            Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => {
+                tokenizer.encode(piece).unwrap()
+            }
         }
     }
 

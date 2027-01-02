@@ -125,6 +125,11 @@ impl DeploymentFixture {
             (env::CACHE_MAX_AGE_SECS, "7200"),
             (env::KV_HOST_BYTES, "34359738368"),
         ];
+        let mut env: BTreeMap<_, _> = env.map(|(k, v)| (k, v.to_string())).into();
+        if architecture.drafter_is_a_pack() {
+            env.insert(env::DRAFTER_DIR, "/tinfoil/models/drafter".into());
+            env.insert(env::DRAFTER_SHA256, "6".repeat(64));
+        }
         Self {
             architecture,
             weights: FixtureWeights {
@@ -138,7 +143,7 @@ impl DeploymentFixture {
             cpus: 16,
             memory_mib: 65_536,
             gpus: 0,
-            env: env.map(|(k, v)| (k, v.to_string())).into(),
+            env,
             tee: FixtureTee::Tdx,
         }
     }
@@ -147,6 +152,20 @@ impl DeploymentFixture {
     pub fn with_env(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.env.insert(name, value.into());
         self
+    }
+
+    /// The fixture drafting `k` tokens, without a drafter's weights if none.
+    pub fn with_drafts(mut self, k: u32) -> Self {
+        if k == 0 {
+            self.env.remove(env::DRAFTER_DIR);
+            self.env.remove(env::DRAFTER_SHA256);
+        }
+        self.with_env(env::DRAFT_TOKENS, k.to_string())
+    }
+
+    /// Its drafter's weights are a pack of their own.
+    fn has_drafter(&self) -> bool {
+        self.env.contains_key(env::DRAFTER_DIR)
     }
 
     fn on_gpus(&self) -> bool {
@@ -172,6 +191,20 @@ impl DeploymentFixture {
         } else {
             ""
         };
+        let (drafter, mounts) = if self.has_drafter() {
+            let pack = format!(
+                r#"  - name: "drafter"
+    repo: "example/fixture-drafter@{}"
+    mpk: "{}_4096_3892cd2f-a06e-5aee-8276-93140b9f06ed"
+    schema: 2
+"#,
+                "7".repeat(40),
+                "8".repeat(64),
+            );
+            (pack, r#""weights", "drafter""#)
+        } else {
+            (String::new(), r#""weights""#)
+        };
         let mut env = String::new();
         let served = [(env::MODEL_ID, &w.sha256), (env::WEIGHTS_SHA256, &w.sha256)];
         for (name, value) in served
@@ -189,14 +222,14 @@ memory: {memory}
     repo: "{repo}@{revision}"
     mpk: "{root}_{pack}_3892cd2f-a06e-5aee-8276-93140b9f06ec"
     schema: 2
-shim:
+{drafter}shim:
   upstream-port: 8080
   paths:
     - /*
 containers:
   - name: "eidola-server-engine"
     image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:{image}"
-{gpu_access}    models: ["weights"]
+{gpu_access}    models: [{mounts}]
     secrets:
       - ENGINE_GATEWAY_TOKEN
       - ENGINE_OTEL_EXPORTER_OTLP_ENDPOINT
@@ -221,6 +254,14 @@ containers:
             0 => String::new(),
             n => format!("  \"expected_gpus\": {n},\n"),
         };
+        let drafter = if self.has_drafter() {
+            format!(
+                "  \"drafter\": {{ \"repo\": \"example/fixture-drafter\", \"revision\": \"{}\" }},\n",
+                "7".repeat(40)
+            )
+        } else {
+            String::new()
+        };
         let tee = match self.tee {
             FixtureTee::SevSnp => "  \"sev_snp\": {}",
             FixtureTee::Tdx => {
@@ -243,7 +284,7 @@ containers:
     "repo": "{repo}",
     "revision": "{revision}"
   }},
-{expected_gpus}{tee}
+{drafter}{expected_gpus}{tee}
 }}
 "#,
             architecture = self.architecture,

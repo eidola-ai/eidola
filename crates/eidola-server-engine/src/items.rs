@@ -11,11 +11,12 @@
 //! take one: its prompt ends with that item's raw text, and the answer's first item is what
 //! the text became.
 //!
-//! The items are grouped into the chat messages the prompt formats are written for
-//! (`items::chat_messages`, the only grouping). The strict type only validates `tools`:
-//! what is rendered is their text in the same body, parsed by the chat crate's
-//! order-preserving parser, because `serde_json::Value` sorts object keys and rounds large
-//! integers, and the templates print both (`eidola-engine-chat/AGENTS.md`).
+//! For the prompt formats written for chat messages the items are grouped into those
+//! (`items::chat_messages`, the only grouping); Muse Glimmer 1.5's is rendered from the
+//! items. The strict type only validates `tools`: what is rendered is their text in the
+//! same body, parsed by the chat crate's order-preserving parser, because
+//! `serde_json::Value` sorts object keys and rounds large integers, and the templates print
+//! both (`eidola-engine-chat/AGENTS.md`).
 
 use eidola_common::engine_protocol::{CachedPrefix, ContinueField, ToolChoice};
 use eidola_common::items::events::{Event, StartedItem};
@@ -26,6 +27,7 @@ use eidola_common::prompt_rules::ReasoningEffort;
 use eidola_engine::engine::FinishReason;
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
+use eidola_engine_chat::muse::Part;
 use eidola_engine_chat::replay::{Lengths, Slot, TurnLengths, run_lengths};
 use eidola_engine_chat::{ChatDelta, ToolCall};
 use serde::Deserialize;
@@ -53,9 +55,9 @@ const _: () = assert!(
 
 /// A request that passed every check that needs no model: what the pipeline runs.
 pub struct ValidRequest {
-    /// The conversation as the chat messages the prompt formats are written for, and the
-    /// tools, their key order and number spelling as sent.
-    pub messages: Json,
+    /// The conversation.
+    pub items: Vec<Item>,
+    /// The tools, their key order and number spelling as sent.
     pub tools: Option<Json>,
     /// Whether tool calls are parsed out of the output (`tools` given and `tool_choice`
     /// not `"none"`).
@@ -75,17 +77,18 @@ pub struct ValidRequest {
     /// The final message's field the prompt continues, or `None` for a new assistant
     /// turn.
     pub continuation: Option<ContinueField>,
-    /// The raw text of the unfinished item the request ends with. The last of `messages`
-    /// is then the assistant's it goes on from, which may say nothing.
-    pub unfinished: Option<String>,
     /// The declared cached prefix, checked against the tokenized prompt and then by the
     /// engine at admission.
     pub cached_prefix: Option<CachedPrefix>,
     /// Which the model's prompt format renders (`prompt_rules::thinking`).
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// The token lengths of each of `messages`' assistant messages, in order, where the
-    /// request has any (`eidola_engine_chat::replay`).
-    pub turns: Vec<TurnLengths>,
+}
+
+impl ValidRequest {
+    /// Whether the request ends with an unfinished item.
+    pub fn ends_unfinished(&self) -> bool {
+        matches!(self.items.last(), Some(Item::Unfinished { .. }))
+    }
 }
 
 impl std::fmt::Debug for ValidRequest {
@@ -149,34 +152,21 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
     // with it the reusable cache prefix, relative to the same request under "auto").
     let shown = subset.tool_choice == ToolChoice::Auto && req.tools.is_some();
 
-    let (mut messages, mut turns, last) = {
-        let messages = items::chat_messages(&req.input);
-        let turns = turn_lengths(&messages, &req.input);
-        let last = messages
-            .last()
-            .filter(|message| message.role == items::ChatRole::Assistant)
-            .map(|message| message.first_item);
-        let messages: Vec<Json> = messages.iter().map(message).collect();
-        (messages, turns, last)
+    // What the answer's check renders with it, where that is one message: the running
+    // answer's items before the unfinished one.
+    let before = match req.input.split_last() {
+        Some((Item::Unfinished { .. }, before)) => {
+            let messages = items::chat_messages(before);
+            let answer = messages
+                .last()
+                .filter(|message| message.role == items::ChatRole::Assistant)
+                .map_or(before.len(), |message| message.first_item);
+            Some(before[answer..].to_vec())
+        }
+        _ => None,
     };
-    let (mut unfinished, mut before) = (None, None);
-    if let Some(Item::Unfinished { content, tokens }) = req
-        .input
-        .pop_if(|item| matches!(item, Item::Unfinished { .. }))
-    {
-        if last.is_none() {
-            messages.push(nothing_said());
-            turns.push(TurnLengths::default());
-        }
-        if let Some(turn) = turns.last_mut() {
-            turn.unfinished = tokens.and_then(|tokens| run_lengths(tokens.iter()));
-        }
-        before = Some(req.input.split_off(last.unwrap_or(req.input.len())));
-        unfinished = Some(content);
-    }
-    let messages = Json::Array(messages);
     let continued = subset.continuation.and_then(|_| {
-        let mut item = req.input.pop()?;
+        let mut item = req.input.last()?.clone();
         match &mut item {
             Item::Message { status, tokens, .. } | Item::Reasoning { status, tokens, .. } => {
                 (*status, *tokens) = (None, None);
@@ -188,7 +178,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         Some(item)
     });
     let request = ValidRequest {
-        messages,
+        items: req.input,
         tools: None,
         parse_tools: false,
         max_output_tokens: req.max_output_tokens,
@@ -200,14 +190,12 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         stop,
         cache_key,
         continuation: subset.continuation,
-        unfinished,
         cached_prefix,
         reasoning_effort: req.reasoning_effort,
-        turns,
     };
-    // The strict tree has said all it can: it is dropped before the second parse, which
-    // is of the tools alone, so the two are never held at once.
-    drop(req);
+    // The strict tools have said all they can: they are dropped before the second parse,
+    // so the two are never held at once.
+    drop(req.tools);
     let sent = if shown { tools_text(body)? } else { None };
     let tools = sent.map(chat_tools).transpose()?;
     let answer = AnswerOf {
@@ -304,6 +292,43 @@ fn call(call: &FunctionCall<'_>) -> Json {
     Json::Object(members)
 }
 
+/// A request's items as the chat formats take them.
+pub struct Chat {
+    /// The messages the prompt formats are written for.
+    pub messages: Json,
+    /// The token lengths of each assistant message, in order
+    /// (`eidola_engine_chat::replay`).
+    pub turns: Vec<TurnLengths>,
+    /// The raw text of the unfinished item the request ends with. The last of `messages`
+    /// is then the assistant's it goes on from, which may say nothing.
+    pub unfinished: Option<String>,
+}
+
+pub fn conversation(mut items: Vec<Item>) -> Chat {
+    let grouped = items::chat_messages(&items);
+    let mut turns = turn_lengths(&grouped, &items);
+    let answers = grouped
+        .last()
+        .is_some_and(|message| message.role == items::ChatRole::Assistant);
+    let mut messages: Vec<Json> = grouped.iter().map(message).collect();
+    let mut unfinished = None;
+    if let Some(Item::Unfinished { content, tokens }) = items.pop() {
+        if !answers {
+            messages.push(nothing_said());
+            turns.push(TurnLengths::default());
+        }
+        if let Some(turn) = turns.last_mut() {
+            turn.unfinished = tokens.and_then(|tokens| run_lengths(tokens.iter()));
+        }
+        unfinished = Some(content);
+    }
+    Chat {
+        messages: Json::Array(messages),
+        turns,
+        unfinished,
+    }
+}
+
 /// The conversation `input` is, as the messages the chat templates are given.
 pub(crate) fn chat_messages(input: &[Item]) -> Vec<Json> {
     items::chat_messages(input).iter().map(message).collect()
@@ -378,10 +403,19 @@ pub struct Answer {
 impl Answer {
     /// An answer to a request that continues `item`: it is the first output item, and
     /// starts before anything new is read.
-    pub fn continuing(item: Item, events: &mut Vec<Event>) -> Answer {
+    pub fn continuing(mut item: Item, events: &mut Vec<Event>) -> Answer {
         let mut answer = Answer::default();
+        // What it was as far as it went: more may follow it now.
+        if let Item::Message { phase, .. } = &mut item {
+            *phase = None;
+        }
         answer.start(item, events);
         answer
+    }
+
+    /// Gives out what the answer starts with, before its first step.
+    pub fn open(&mut self, decoder: &mut Decoder, events: &mut Vec<Event>) {
+        self.give(decoder.opening(), events);
     }
 
     /// The items given out, each with the whole of its text.
@@ -398,9 +432,9 @@ impl Answer {
     fn start(&mut self, item: Item, events: &mut Vec<Event>) {
         // What is unfinished after a message is a call.
         let called = matches!(item, Item::FunctionCall { .. } | Item::Unfinished { .. });
-        self.close(called, events);
+        self.close(Some(phase_before(called)), events);
         let started = match &item {
-            Item::Message { .. } => StartedItem::Message,
+            Item::Message { phase, .. } => StartedItem::Message { phase: *phase },
             Item::Reasoning { .. } => StartedItem::Reasoning,
             Item::FunctionCall {
                 call_id,
@@ -423,20 +457,16 @@ impl Answer {
         self.open = true;
     }
 
-    /// Ends the open item: `called` if a call follows it.
-    fn close(&mut self, called: bool, events: &mut Vec<Event>) {
+    /// Ends the open item, a message as `said`.
+    fn close(&mut self, said: Option<Phase>, events: &mut Vec<Event>) {
         if !std::mem::take(&mut self.open) {
             return;
         }
         let index = self.items.len().saturating_sub(1) as u32;
         let phase = match self.items.last_mut() {
             Some(Item::Message { phase, .. }) => {
-                *phase = Some(if called {
-                    Phase::Commentary
-                } else {
-                    Phase::FinalAnswer
-                });
-                *phase
+                *phase = said;
+                said
             }
             _ => None,
         };
@@ -478,20 +508,32 @@ impl Answer {
             events.push(Event::NotContinuable);
         }
         self.push(std::mem::take(&mut step.delta), events);
+        self.take(std::mem::take(&mut step.parts), events);
         if let Some(raw) = step.unfinished.take() {
-            self.start(
-                Item::Unfinished {
-                    content: String::new(),
-                    tokens: None,
-                },
-                events,
-            );
+            let item = Item::Unfinished {
+                content: String::new(),
+                tokens: None,
+            };
+            self.start(item, events);
             if !raw.is_empty() {
                 self.text(raw, events);
             }
-            self.close(false, events);
+            self.close(None, events);
         }
         step
+    }
+
+    /// Gives out `parts`, which begin and end their items themselves.
+    fn take(&mut self, parts: Vec<Part>, events: &mut Vec<Event>) {
+        for part in parts {
+            match part {
+                Part::Reasoning => self.start(reasoning(), events),
+                Part::Message(phase) => self.start(said(phase), events),
+                Part::Text(text) => self.text(text, events),
+                Part::End(phase) => self.close(phase, events),
+                Part::Call { call, namespace } => self.call(call, namespace, events),
+            }
+        }
     }
 
     /// Gives out `delta`, which the answer's next token gave: its text, in the order a
@@ -499,52 +541,40 @@ impl Answer {
     pub fn push(&mut self, delta: ChatDelta, events: &mut Vec<Event>) {
         if !delta.reasoning_content.is_empty() {
             if !(self.open && matches!(self.items.last(), Some(Item::Reasoning { .. }))) {
-                self.start(
-                    Item::Reasoning {
-                        content: String::new(),
-                        status: None,
-                        tokens: None,
-                    },
-                    events,
-                );
+                self.start(reasoning(), events);
             }
             self.text(delta.reasoning_content, events);
         }
         if !delta.content.is_empty() {
             if !(self.open && matches!(self.items.last(), Some(Item::Message { .. }))) {
-                self.start(
-                    Item::Message {
-                        role: Role::Assistant,
-                        content: Content::Text(String::new()),
-                        phase: None,
-                        status: None,
-                        tokens: None,
-                    },
-                    events,
-                );
+                self.start(said(None), events);
             }
             self.text(delta.content, events);
         }
         for call in delta.tool_calls {
-            let ToolCall {
-                id,
-                name,
-                arguments,
-                ..
-            } = call;
-            self.start(
-                Item::FunctionCall {
-                    call_id: id,
-                    name,
-                    arguments: String::new(),
-                    namespace: None,
-                    tokens: None,
-                },
-                events,
-            );
-            self.text(arguments, events);
-            self.close(false, events);
+            self.call(call, None, events);
         }
+    }
+
+    fn call(&mut self, call: ToolCall, namespace: Option<String>, events: &mut Vec<Event>) {
+        let ToolCall {
+            id,
+            name,
+            arguments,
+            ..
+        } = call;
+        self.start(
+            Item::FunctionCall {
+                call_id: id,
+                name,
+                arguments: String::new(),
+                namespace,
+                tokens: None,
+            },
+            events,
+        );
+        self.text(arguments, events);
+        self.close(None, events);
     }
 
     /// More of the open item's text, joined to what the same step already gave of it.
@@ -580,7 +610,36 @@ impl Answer {
 
     /// Ends the answer.
     pub fn finish(&mut self, events: &mut Vec<Event>) {
-        self.close(false, events);
+        self.close(Some(phase_before(false)), events);
+    }
+}
+
+/// What a chat format's message is: said on the way where a call follows it.
+fn phase_before(called: bool) -> Phase {
+    if called {
+        Phase::Commentary
+    } else {
+        Phase::FinalAnswer
+    }
+}
+
+/// Reasoning with no text yet.
+fn reasoning() -> Item {
+    Item::Reasoning {
+        content: String::new(),
+        status: None,
+        tokens: None,
+    }
+}
+
+/// A message with no text yet, and its phase where that is known.
+fn said(phase: Option<Phase>) -> Item {
+    Item::Message {
+        role: Role::Assistant,
+        content: Content::Text(String::new()),
+        phase,
+        status: None,
+        tokens: None,
     }
 }
 
@@ -776,7 +835,7 @@ mod tests {
 
         let plain = parse(&body).unwrap();
         let read = parse_request(&padded, "m").unwrap().0;
-        assert_eq!(read.messages, plain.messages);
+        assert_eq!(read.items, plain.items);
         assert_eq!(read.tools, plain.tools);
         assert_eq!(read.max_output_tokens, plain.max_output_tokens);
         assert_eq!(read.cache_key.is_some(), plain.cache_key.is_some());

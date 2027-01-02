@@ -79,6 +79,13 @@ pub const QWEN4_REQUIRED_FILES: [&str; 4] = [
     TIKTOKEN_CONFIG_FILE,
 ];
 
+/// The files a Muse Glimmer 1.5 manifest must list besides its shards: the
+/// configuration, the tokenizer, and the generation defaults (its
+/// end-of-sequence ids and sampling defaults). Its prompt encoder is compiled
+/// in, so its node reads no template.
+pub const MUSE_GLIMMER_1_5_REQUIRED_FILES: [&str; 3] =
+    ["config.json", "tokenizer.json", "generation_config.json"];
+
 /// The covered files a manifest of `architecture` must list besides its
 /// shards: those its node reads whatever else the directory holds.
 pub fn required_files(architecture: Architecture) -> &'static [&'static str] {
@@ -92,6 +99,7 @@ pub fn required_files(architecture: Architecture) -> &'static [&'static str] {
         Architecture::DeepSeekV41Flash => &DEEPSEEK_V4_1_REQUIRED_FILES,
         Architecture::Qwen35Dense2B | Architecture::Qwen35Dense08B => &QWEN3_5_REQUIRED_FILES,
         Architecture::Qwen4Moe35BA3B => &QWEN4_REQUIRED_FILES,
+        Architecture::MuseGlimmer15Dense30B => &MUSE_GLIMMER_1_5_REQUIRED_FILES,
     }
 }
 

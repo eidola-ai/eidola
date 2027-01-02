@@ -766,7 +766,7 @@ fn an_unfinished_item_places_only_its_formats_tags() {
             let (mut text, mut controls) = (Vec::new(), Vec::new());
             for id in prepared.request.prompt {
                 let (bytes, added) = match model.codec() {
-                    Codec::Text { tokenizer, .. } => tokenizer.token(id),
+                    Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.token(id),
                     Codec::Qwen4(tokenizer) => tokenizer.token(id),
                 }
                 .unwrap();

@@ -33,6 +33,13 @@
 //! placeholders are zero, which as the head's rows keeps them out of the ranking as in
 //! Qwen3.8's.
 //!
+//! The Muse Glimmer 1.5 dev model is derived the same way from the model crate's BF16
+//! fixture (`tests/fixtures/muse_tiny_bf16`): its embedding and head widened from 512 rows
+//! to the released 202,048, `config.json` with that vocabulary and the released special
+//! and vision token ids, and the chat crate's pinned `tokenizer.json` and
+//! `generation_config.json`. Its drafter, a model of its own, is derived likewise into
+//! `drafter/`, the two codebooks of its candidates widened.
+//!
 //! The output is gibberish (random weights); tests assert structure and token-level
 //! equality, never semantics.
 
@@ -84,6 +91,20 @@ pub const QWEN_VISION_END: u32 = 248_054;
 pub const QWEN_IMAGE_TOKEN: u32 = 248_056;
 pub const QWEN_VIDEO_TOKEN: u32 = 248_057;
 
+/// Rows of the Muse dev model's widened embedding and head: the released head's.
+pub const MUSE_VOCAB: usize = 202_048;
+
+/// The released Muse tokenizer's ids: `<|begin_of_text|>`, `<|end_of_text|>`, the padding
+/// and mask tokens, and the image and video placeholders.
+const MUSE_BEGIN: u32 = 200_000;
+const MUSE_END: u32 = 200_001;
+const MUSE_PAD: u32 = 200_018;
+const MUSE_VIDEO: u32 = 200_091;
+const MUSE_IMAGE: u32 = 200_092;
+
+/// The Muse dev model's drafter, within its directory.
+pub const MUSE_DRAFTER_DIR: &str = "drafter";
+
 const QWEN_WIDENED: [&str; 2] = ["model.language_model.embed_tokens.weight", "lm_head.weight"];
 
 /// Every input file of the Qwen3.8 derivation.
@@ -108,6 +129,20 @@ fn qwen4_input_files() -> Vec<PathBuf> {
         tiny.join("model.safetensors"),
         chat.join("tiktoken.model.gz"),
         chat.join("tokenizer_config.json"),
+        chat.join("generation_config.json"),
+    ]
+}
+
+/// Every input file of the Muse derivation.
+fn muse_input_files() -> Vec<PathBuf> {
+    let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/muse_tiny_bf16");
+    let chat = crates_dir().join("eidola-engine-chat/tests/fixtures/muse");
+    vec![
+        tiny.join("config.json"),
+        tiny.join("model.safetensors"),
+        tiny.join("drafter/config.json"),
+        tiny.join("drafter/model.safetensors"),
+        chat.join("tokenizer.json.gz"),
         chat.join("generation_config.json"),
     ]
 }
@@ -209,6 +244,15 @@ pub fn ensure_qwen4_dev_model(out: &Path) -> std::io::Result<()> {
         &qwen4_input_files(),
     )?;
     ensure_built(out, &fingerprint, write_qwen4_dev_model)
+}
+
+/// [`ensure_dev_model`] for the Muse Glimmer 1.5 dev model.
+pub fn ensure_muse_dev_model(out: &Path) -> std::io::Result<()> {
+    let fingerprint = fingerprint_of(
+        "eidola-server-engine muse dev model v1",
+        &muse_input_files(),
+    )?;
+    ensure_built(out, &fingerprint, write_muse_dev_model)
 }
 
 /// [`ensure_dev_model`] for the Qwen3.5 dev model.
@@ -407,6 +451,56 @@ pub fn write_qwen4_dev_model(out: &Path) -> std::io::Result<()> {
     for name in ["tokenizer_config.json", "generation_config.json"] {
         std::fs::copy(chat.join(name), out.join(name))?;
     }
+    Ok(())
+}
+
+/// Writes the Muse Glimmer 1.5 dev model into `out` (module docs).
+pub fn write_muse_dev_model(out: &Path) -> std::io::Result<()> {
+    let tiny = crates_dir().join("eidola-engine-model/tests/fixtures/muse_tiny_bf16");
+    let chat = crates_dir().join("eidola-engine-chat/tests/fixtures/muse");
+    let (tiny_drafter, drafter) = (tiny.join("drafter"), out.join(MUSE_DRAFTER_DIR));
+    std::fs::create_dir_all(&drafter)?;
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tiny.join("config.json"))?)?;
+    config["text_config"]["vocab_size"] = MUSE_VOCAB.into();
+    config["text_config"]["bos_token_id"] = MUSE_BEGIN.into();
+    config["text_config"]["eos_token_id"] = MUSE_END.into();
+    config["text_config"]["pad_token_id"] = MUSE_PAD.into();
+    config["image_token_id"] = MUSE_IMAGE.into();
+    config["video_token_id"] = MUSE_VIDEO.into();
+    std::fs::write(out.join("config.json"), canonical_json(&config, true))?;
+    let file = widened_safetensors(
+        &tiny.join("model.safetensors"),
+        &QWEN_WIDENED,
+        MUSE_VOCAB,
+        &[],
+    )?;
+    std::fs::write(out.join("model.safetensors"), file)?;
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tiny_drafter.join("config.json"))?)?;
+    config["vocab_size"] = MUSE_VOCAB.into();
+    std::fs::write(drafter.join("config.json"), canonical_json(&config, true))?;
+    let file = widened_safetensors(
+        &tiny_drafter.join("model.safetensors"),
+        &[
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+        ],
+        MUSE_VOCAB,
+        &[],
+    )?;
+    std::fs::write(drafter.join("model.safetensors"), file)?;
+
+    let mut tokenizer = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(chat.join("tokenizer.json.gz"))?)
+        .read_to_end(&mut tokenizer)?;
+    std::fs::write(out.join("tokenizer.json"), tokenizer)?;
+    std::fs::copy(
+        chat.join("generation_config.json"),
+        out.join("generation_config.json"),
+    )?;
     Ok(())
 }
 

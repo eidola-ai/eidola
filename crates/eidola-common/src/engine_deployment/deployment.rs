@@ -1429,11 +1429,11 @@ shim:
             }
             for (executor, widest) in [(Executor::Cpu, 8), (Executor::Cuda, 3)] {
                 let check = |k: u32| {
-                    let mut fixture = match executor {
+                    let fixture = match executor {
                         Executor::Cpu => DeploymentFixture::cpu(architecture),
                         Executor::Cuda => DeploymentFixture::cuda(architecture),
-                    };
-                    fixture.env.insert(env::DRAFT_TOKENS, k.to_string());
+                    }
+                    .with_drafts(k);
                     check_deployment(
                         "config",
                         fixture.config_yaml().as_bytes(),
@@ -1465,14 +1465,13 @@ shim:
     }
 
     /// A deployment may set draft steps only where its architecture's width
-    /// follows the load, which none served yet does.
+    /// follows the load: Muse Glimmer 1.5's.
     #[test]
     fn draft_steps_are_refused_where_the_width_is_fixed() {
         for architecture in Architecture::ALL {
             if !architecture.is_implemented() {
                 continue;
             }
-            assert!(!architecture.draft_follows_load(), "{architecture}");
             let mut fixture = DeploymentFixture::cuda(architecture);
             fixture.env.insert(env::DRAFT_TOKENS, "3".into());
             let check = |fixture: &DeploymentFixture| {
@@ -1485,6 +1484,10 @@ shim:
             };
             assert_eq!(check(&fixture).unwrap().measured.draft_steps, None);
             fixture.env.insert(env::DRAFT_STEPS, "3:48-64,0".into());
+            if architecture == Architecture::MuseGlimmer15Dense30B {
+                assert!(check(&fixture).unwrap().measured.draft_steps.is_some());
+                continue;
+            }
             let err = check(&fixture).unwrap_err();
             let why = format!("ENGINE_DRAFT_STEPS is set, but {architecture} drafts one width");
             assert!(err.contains(&why), "{err}");

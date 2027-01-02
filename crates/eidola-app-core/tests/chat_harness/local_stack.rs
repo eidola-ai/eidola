@@ -214,7 +214,7 @@ impl Request {
                     use eidola_common::items::events::StartedItem;
                     let is = match item {
                         StartedItem::Reasoning => thinking,
-                        StartedItem::Message => !thinking,
+                        StartedItem::Message { .. } => !thinking,
                         _ => false,
                     };
                     if is {

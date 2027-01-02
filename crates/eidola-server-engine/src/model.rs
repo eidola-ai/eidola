@@ -22,7 +22,7 @@
 //! `config.json`, so it needs only the tokenizer; and Qwen4 encodes its prompt with a
 //! compiled-in encoder over its tiktoken vocabulary (`tiktoken.model` and its special
 //! tokens in `tokenizer_config.json`) and reads its EOS ids and sampling defaults from
-//! `generation_config.json`. Qwen3.5 and DeepSeek-V4.1 read `generation_config.json` when
+//! `generation_config.json`, as Muse Glimmer 1.5 does beside its `tokenizer.json`. Qwen3.5 and DeepSeek-V4.1 read `generation_config.json` when
 //! there is one. A covered file the node does not read is hashed all the same.
 //!
 //! The **manifest** is one line per file, `<sha256 hex, lowercase>  <file name>\n` (two
@@ -57,7 +57,8 @@
 //! a synthetic dev model only on a `dev-writable` node and narrower than every released
 //! one, and refused otherwise; `qwen4_moe` is Qwen4-35B-A3B when every dimension is its
 //! (`qwen4_architecture`), or a synthetic dev model only on a `dev-writable` node and
-//! narrower than it; and anything else is read as MiMo-V2.6, whose configuration parser
+//! narrower than it; `muse_glimmer` is Muse Glimmer 1.5 30B by the same rule
+//! (`muse_architecture`); and anything else is read as MiMo-V2.6, whose configuration parser
 //! refuses what it is not.
 //!
 //! What is loaded depends on the executor: the CPU executor runs the reference model,
@@ -72,8 +73,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use eidola_common::architecture::{
-    Architecture, BlockDrafterDims, HybridDims, QWEN4_35B_A3B_DIMS, QWEN35_2B_DIMS,
-    QWEN35_08B_DIMS, QWEN38_DIMS, SharedWindowDims, SparseMoeDims,
+    Architecture, BlockDrafterDims, HybridDims, MUSE_GLIMMER_DIMS, QWEN4_35B_A3B_DIMS,
+    QWEN35_2B_DIMS, QWEN35_08B_DIMS, QWEN38_DIMS, SharedWindowDims, SparseMoeDims,
 };
 use eidola_common::prompt_rules::PromptFormat;
 use eidola_common::weights_manifest::{self, TIKTOKEN_CONFIG_FILE, TIKTOKEN_FILE};
@@ -86,7 +87,7 @@ use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZ
 use eidola_engine_chat::{ChatFormat, Tokenizer};
 use eidola_engine_model::deepseek::{DsConfig, DsLoadOptions, DsModel, DsWeights};
 use eidola_engine_model::mimo::{LoadOptions, MimoConfig, MimoModel, ModelWeights};
-use eidola_engine_model::muse::{DrafterConfig, MuseConfig};
+use eidola_engine_model::muse::{DrafterConfig, MuseConfig, MuseModel};
 use eidola_engine_model::qwen::config::LayerKind;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel, QwenWeights, WeightFormat};
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights};
@@ -113,6 +114,9 @@ pub const QWEN3_5_MODEL_TYPE: &str = "qwen3_5";
 
 /// `config.json`'s `model_type` for Qwen4.
 pub const QWEN4_MODEL_TYPE: &str = "qwen4_moe";
+
+/// `config.json`'s `model_type` for Muse Glimmer 1.5.
+pub const MUSE_GLIMMER_MODEL_TYPE: &str = "muse_glimmer";
 
 /// A tensor of DeepSeek-V4.1's Engram compressed-vocabulary map (one `int32` or `int64`
 /// per token id). The node derives the map from the tokenizer, as the reference does
@@ -248,6 +252,9 @@ pub enum Served {
     /// Qwen4-35B-A3B, text only: the reference model over the verified mapping (its large
     /// weights left there, as both executors read them).
     Qwen4 { model: Arc<Qwen4Model> },
+    /// Muse Glimmer 1.5 30B, text only: the reference model over the verified mapping. Its
+    /// drafter is [`LoadedModel::drafter`].
+    Muse { model: Arc<MuseModel> },
 }
 
 /// The chat side of the model served: its tokenizer, and how its prompts are rendered.
@@ -262,6 +269,10 @@ pub enum Codec {
     /// Qwen4, over its tiktoken vocabulary: the prompt encoder and the output parser,
     /// which reads ids, are compiled into the chat crate (`eidola_engine_chat::qwen4`).
     Qwen4(Arc<Qwen4Tokenizer>),
+    /// Muse Glimmer 1.5, over its `tokenizer.json`: the prompt encoder, which renders a
+    /// request's items, and the output parser, which reads ids, are compiled into the chat
+    /// crate (`eidola_engine_chat::muse`).
+    Muse(Arc<Tokenizer>),
 }
 
 /// How a text format renders a prompt.
@@ -288,13 +299,14 @@ impl Codec {
                 },
             },
             Codec::Qwen4(_) => PromptFormat::Qwen4,
+            Codec::Muse(_) => PromptFormat::MuseGlimmer15,
         }
     }
 
     /// The token ids that end a sequence.
     pub fn eos_token_ids(&self) -> &[u32] {
         match self {
-            Codec::Text { tokenizer, .. } => tokenizer.eos_token_ids(),
+            Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.eos_token_ids(),
             Codec::Qwen4(tokenizer) => tokenizer.eos_token_ids(),
         }
     }
@@ -302,7 +314,7 @@ impl Codec {
     /// The ids the tokenizer defines.
     pub fn vocab_size(&self) -> usize {
         match self {
-            Codec::Text { tokenizer, .. } => tokenizer.vocab_size(),
+            Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer.vocab_size(),
             Codec::Qwen4(tokenizer) => tokenizer.vocab_size(),
         }
     }
@@ -582,6 +594,25 @@ impl LoadedModel {
                     defaults,
                 )
             }
+            Architecture::MuseGlimmer15Dense30B => {
+                let tokenizer = Tokenizer::for_format(
+                    ChatFormat::MuseGlimmer1_5,
+                    &chat[TOKENIZER_FILE],
+                    &chat[GENERATION_CONFIG_FILE],
+                )
+                .map_err(|e| ModelError(e.to_string()))?;
+                let defaults = GenerationDefaults::parse(&chat[GENERATION_CONFIG_FILE])?;
+                let model = eidola_engine_model::muse::model_of(store.clone(), Ok)
+                    .map_err(|e| ModelError(format!("cannot load the weights: {e}")))?;
+                check_head(tokenizer.vocab_size(), model.config().vocab_size)?;
+                (
+                    Served::Muse {
+                        model: Arc::new(model),
+                    },
+                    Codec::Muse(Arc::new(tokenizer)),
+                    defaults,
+                )
+            }
             _ => {
                 let config = eidola_engine_model::mimo::config_of(&store)
                     .map_err(|e| ModelError(format!("config.json: {e}")))?;
@@ -678,6 +709,7 @@ impl LoadedModel {
             Served::DeepSeek { config, .. } => config.max_positions.unwrap_or(usize::MAX),
             Served::Qwen { model, .. } => model.config().max_position_embeddings,
             Served::Qwen4 { model, .. } => model.config().max_position_embeddings,
+            Served::Muse { model } => model.config().max_position_embeddings,
         };
         u32::try_from(n).unwrap_or(u32::MAX)
     }
@@ -685,12 +717,15 @@ impl LoadedModel {
     /// The token ids the model may emit (the engine's `sampleable_vocab_size`): the
     /// tokenizer's ids, and for DeepSeek-V4.1 only those below its image token, which the
     /// text model cannot embed (the ids from it on are the vision tower's). The Qwen
-    /// models' vision placeholders sit among their added tokens, so the whole vocabulary
-    /// is sampleable.
+    /// models' and Muse's vision placeholders sit among their added tokens, so the whole
+    /// vocabulary is sampleable.
     pub fn sampleable_vocab_size(&self) -> u32 {
         let vocab = self.codec.vocab_size() as u32;
         match &self.served {
-            Served::Mimo { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => vocab,
+            Served::Mimo { .. }
+            | Served::Qwen { .. }
+            | Served::Qwen4 { .. }
+            | Served::Muse { .. } => vocab,
             Served::DeepSeek { config, .. } => {
                 config.image_token_id.map_or(vocab, |i| i.min(vocab))
             }
@@ -707,7 +742,10 @@ impl LoadedModel {
     pub fn reference(&self) -> Option<&Arc<MimoModel>> {
         match &self.served {
             Served::Mimo { reference, .. } => reference.as_ref(),
-            Served::DeepSeek { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => None,
+            Served::DeepSeek { .. }
+            | Served::Qwen { .. }
+            | Served::Qwen4 { .. }
+            | Served::Muse { .. } => None,
         }
     }
 
@@ -765,9 +803,39 @@ fn architecture_of(
                     .map_err(|e| ModelError(format!("config.json: {e}")))?,
                 storage,
             )?,
+            Some(MUSE_GLIMMER_MODEL_TYPE) => muse_architecture(
+                &MuseConfig::from_json_bytes(config_json, CONFIG_FILE)
+                    .map_err(|e| ModelError(format!("config.json: {e}")))?,
+                storage,
+            )?,
             _ => Architecture::MimoV26Flash,
         },
     )
+}
+
+/// The architecture of a parsed `muse_glimmer` configuration, on a node whose weights
+/// storage is `storage`: Muse Glimmer 1.5 30B when every dimension of the model is its
+/// (`MUSE_GLIMMER_DIMS`, by [`muse_dims`]). Any other shape is refused, except a narrower
+/// synthetic dev model on a `dev-writable` node, as for [`qwen4_architecture`].
+pub fn muse_architecture(
+    config: &MuseConfig,
+    storage: WeightsStorage,
+) -> Result<Architecture, ModelError> {
+    let dims = muse_dims(config, None);
+    let released = SharedWindowDims {
+        drafter: BlockDrafterDims::NONE,
+        ..MUSE_GLIMMER_DIMS
+    };
+    let dev = storage == WeightsStorage::DevWritable && dims.hidden < released.hidden;
+    if dims == released || dev {
+        Ok(Architecture::MuseGlimmer15Dense30B)
+    } else {
+        Err(ModelError(
+            "config.json: a muse_glimmer model of a shape no architecture names (Muse Glimmer \
+             1.5 30B's is the one served)"
+                .into(),
+        ))
+    }
 }
 
 /// The [`SharedWindowDims`] of a Muse configuration and its drafter's, if it drafts: what

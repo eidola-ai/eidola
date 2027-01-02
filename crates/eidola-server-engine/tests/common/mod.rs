@@ -19,9 +19,9 @@ use eidola_common::items::events::{Event, Status};
 use eidola_engine_chat::json::{self as chat_json, Json};
 use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::{Tokenizer, mimo, qwen};
-use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
+use eidola_server_engine::config::{Config, DrafterWeights, ExecutorKind, WeightsStorage, env};
 use eidola_server_engine::items::{ValidRequest, parse_request};
-use eidola_server_engine::model::{Codec, LoadedModel, TextPrompt};
+use eidola_server_engine::model::{Codec, DrafterPack, LoadedModel, TextPrompt};
 use eidola_server_engine::worker::{EngineHandle, Stats};
 use serde_json::{Value, json};
 
@@ -46,6 +46,8 @@ pub struct DevModel {
     dir: OnceLock<PathBuf>,
     hash: OnceLock<String>,
     loaded: OnceLock<Arc<LoadedModel>>,
+    /// Its drafter's directory within its own, where that is a model of its own.
+    drafter: Option<&'static str>,
 }
 
 pub static MIMO: DevModel = DevModel::new(MODEL_ID, "engine-dev-model", fixture::ensure_dev_model);
@@ -69,6 +71,12 @@ pub static QWEN35: DevModel = DevModel::new(
     "engine-dev-model-qwen35",
     fixture::ensure_qwen35_dev_model,
 );
+pub static MUSE: DevModel = DevModel::new(
+    MUSE_MODEL_ID,
+    "engine-dev-model-muse",
+    fixture::ensure_muse_dev_model,
+)
+.drafted_by(fixture::MUSE_DRAFTER_DIR);
 
 /// The chat parts of a model that a test knows its model has.
 pub trait ChatParts {
@@ -79,12 +87,13 @@ pub trait ChatParts {
     /// A Qwen3.8 or Qwen3.5 model's chat template.
     fn qwen_template(&self) -> &qwen::ChatTemplate;
     fn qwen4_tokenizer(&self) -> &Arc<Qwen4Tokenizer>;
+    fn muse_tokenizer(&self) -> &Arc<Tokenizer>;
 }
 
 impl ChatParts for LoadedModel {
     fn tokenizer(&self) -> &Tokenizer {
         match self.codec() {
-            Codec::Text { tokenizer, .. } => tokenizer,
+            Codec::Text { tokenizer, .. } | Codec::Muse(tokenizer) => tokenizer,
             Codec::Qwen4(_) => panic!("Qwen4 has no text tokenizer"),
         }
     }
@@ -112,7 +121,14 @@ impl ChatParts for LoadedModel {
     fn qwen4_tokenizer(&self) -> &Arc<Qwen4Tokenizer> {
         match self.codec() {
             Codec::Qwen4(tokenizer) => tokenizer,
-            Codec::Text { .. } => panic!("not a Qwen4 model"),
+            Codec::Text { .. } | Codec::Muse(_) => panic!("not a Qwen4 model"),
+        }
+    }
+
+    fn muse_tokenizer(&self) -> &Arc<Tokenizer> {
+        match self.codec() {
+            Codec::Muse(tokenizer) => tokenizer,
+            Codec::Text { .. } | Codec::Qwen4(_) => panic!("not a Muse model"),
         }
     }
 }
@@ -121,6 +137,7 @@ pub const DEEPSEEK_MODEL_ID: &str = "deepseek-test";
 pub const QWEN_MODEL_ID: &str = "qwen-test";
 pub const QWEN4_MODEL_ID: &str = "qwen4-test";
 pub const QWEN35_MODEL_ID: &str = "qwen35-test";
+pub const MUSE_MODEL_ID: &str = "muse-test";
 
 impl DevModel {
     const fn new(
@@ -135,7 +152,25 @@ impl DevModel {
             dir: OnceLock::new(),
             hash: OnceLock::new(),
             loaded: OnceLock::new(),
+            drafter: None,
         }
+    }
+
+    /// The model with a drafter of its own, in the directory `within` its own.
+    const fn drafted_by(mut self, within: &'static str) -> Self {
+        self.drafter = Some(within);
+        self
+    }
+
+    /// The weights of its drafter, where that is a model of its own.
+    pub fn drafter(&self) -> Option<DrafterWeights> {
+        self.drafter.map(|within| {
+            let dir = self.dir().join(within);
+            DrafterWeights {
+                sha256: fixture::weights_hash_of(&dir),
+                dir: dir.display().to_string(),
+            }
+        })
     }
 
     /// Its directory, cached under the target directory.
@@ -157,22 +192,26 @@ impl DevModel {
     pub fn loaded(&self) -> Arc<LoadedModel> {
         self.loaded
             .get_or_init(|| {
-                Arc::new(
-                    LoadedModel::load(
-                        self.dir(),
-                        self.hash(),
-                        WeightsStorage::DevWritable,
-                        ExecutorKind::Cpu,
-                    )
-                    .unwrap(),
-                )
+                let storage = WeightsStorage::DevWritable;
+                let drafter = self
+                    .drafter()
+                    .map(|weights| DrafterPack::open(&weights, storage).unwrap());
+                let model =
+                    LoadedModel::load(self.dir(), self.hash(), storage, ExecutorKind::Cpu).unwrap();
+                Arc::new(model.with_drafter(drafter))
             })
             .clone()
     }
 
     /// A complete, valid environment for a node over it.
     pub fn env(&self) -> HashMap<&'static str, String> {
-        HashMap::from([
+        let drafter = self.drafter().into_iter().flat_map(|weights| {
+            [
+                (env::DRAFTER_DIR, weights.dir),
+                (env::DRAFTER_SHA256, weights.sha256),
+            ]
+        });
+        let node = HashMap::from([
             (env::MODEL_ID, self.id.to_string()),
             (env::WEIGHTS_DIR, self.dir().display().to_string()),
             (env::WEIGHTS_SHA256, self.hash().to_string()),
@@ -192,7 +231,8 @@ impl DevModel {
             (env::CACHE_IDLE_TTL_SECS, "900".into()),
             (env::CACHE_MAX_AGE_SECS, "7200".into()),
             (env::KV_HOST_BYTES, "0".into()),
-        ])
+        ]);
+        node.into_iter().chain(drafter).collect()
     }
 
     /// [`DevModel::env`] with `overrides`, parsed.

@@ -50,7 +50,7 @@ pub(crate) fn event() -> impl Strategy<Value = Event> {
                 index,
                 item: match kind {
                     "reasoning" => StartedItem::Reasoning,
-                    "message" => StartedItem::Message,
+                    "message" => StartedItem::Message { phase: None },
                     "unfinished" => StartedItem::Unfinished,
                     _ => serde_json::from_value(serde_json::json!({
                         "type": "function_call", "call_id": "c", "name": text,

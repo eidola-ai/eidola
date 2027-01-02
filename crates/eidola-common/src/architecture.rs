@@ -63,11 +63,14 @@ pub enum Architecture {
     /// layers, each with a mixture of 256 experts, four residual streams, a
     /// hashed n-gram embedding and one MTP layer, on one GPU.
     Qwen4Moe35BA3B,
+    /// Muse Glimmer 1.5 30B, text only: a dense model of 13 global and 39
+    /// sliding attention layers, with a drafter that is a model of its own.
+    MuseGlimmer15Dense30B,
 }
 
 impl Architecture {
     /// Every architecture, implemented or not.
-    pub const ALL: [Architecture; 7] = [
+    pub const ALL: [Architecture; 8] = [
         Architecture::MimoV26Flash,
         Architecture::MimoV26Pro,
         Architecture::DeepSeekV41Flash,
@@ -75,6 +78,7 @@ impl Architecture {
         Architecture::Qwen35Dense2B,
         Architecture::Qwen35Dense08B,
         Architecture::Qwen4Moe35BA3B,
+        Architecture::MuseGlimmer15Dense30B,
     ];
 
     /// The spelling the catalog and `deployment.json` use.
@@ -87,6 +91,7 @@ impl Architecture {
             Architecture::Qwen35Dense2B => "Qwen35Dense2B",
             Architecture::Qwen35Dense08B => "Qwen35Dense08B",
             Architecture::Qwen4Moe35BA3B => "Qwen4Moe35BA3B",
+            Architecture::MuseGlimmer15Dense30B => "MuseGlimmer15Dense30B",
         }
     }
 
@@ -106,6 +111,7 @@ impl Architecture {
             Architecture::Qwen35Dense2B => true,
             Architecture::Qwen35Dense08B => true,
             Architecture::Qwen4Moe35BA3B => true,
+            Architecture::MuseGlimmer15Dense30B => true,
         }
     }
 
@@ -130,6 +136,9 @@ impl Architecture {
             Architecture::Qwen35Dense2B => core::slice::from_ref(&QWEN35_DENSE_2B),
             Architecture::Qwen35Dense08B => core::slice::from_ref(&QWEN35_DENSE_08B),
             Architecture::Qwen4Moe35BA3B => core::slice::from_ref(&QWEN4_MOE_35B_A3B),
+            Architecture::MuseGlimmer15Dense30B => {
+                core::slice::from_ref(&MUSE_GLIMMER_15_DENSE_30B)
+            }
         }
     }
 
@@ -165,6 +174,7 @@ impl Architecture {
             | Architecture::Qwen35Dense2B
             | Architecture::Qwen35Dense08B
             | Architecture::Qwen4Moe35BA3B => false,
+            Architecture::MuseGlimmer15Dense30B => true,
         }
     }
 
@@ -181,6 +191,7 @@ impl Architecture {
             | Architecture::Qwen35Dense2B
             | Architecture::Qwen35Dense08B
             | Architecture::Qwen4Moe35BA3B => false,
+            Architecture::MuseGlimmer15Dense30B => true,
         }
     }
 }
@@ -990,6 +1001,15 @@ pub const MUSE_GLIMMER_DIMS: SharedWindowDims = SharedWindowDims {
         top: 16,
         block: 16,
     },
+};
+
+/// Muse Glimmer 1.5 30B's numbers on its one GPU.
+pub const MUSE_GLIMMER_15_DENSE_30B: Shape = Shape {
+    // Its drafter's block holds 15 drafts; the grammar holds a CUDA draft to
+    // `caps::CUDA_DRAFT_TOKENS`.
+    mtp_layers: 3,
+    output_bytes_per_token: 992,
+    memory: MemoryModel::SharedWindows(MUSE_GLIMMER_DIMS),
 };
 
 /// One window-KV cell of DeepSeek-V4.1: 512 FP8 codes and an E8M0 scale per

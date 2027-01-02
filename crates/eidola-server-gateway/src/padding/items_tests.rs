@@ -82,7 +82,7 @@ async fn delivered(events: Vec<(Duration, Event)>, cadence: Cadence) -> Vec<Vec<
 fn event() -> impl Strategy<Value = Event> {
     prop_oneof![
         8 => ".{0,40}".prop_map(|text: String| delta(&text)),
-        1 => Just(Event::ItemStarted { index: 0, item: StartedItem::Message }),
+        1 => Just(Event::ItemStarted { index: 0, item: StartedItem::Message { phase: None } }),
         1 => Just(Event::ItemDone { index: 0, phase: None }),
         1 => Just(Event::NotContinuable),
         1 => (0usize..9000).prop_map(|n| done(Some(n.max(1)))),
@@ -144,7 +144,7 @@ proptest! {
 async fn nothing_is_merged_across_the_notice_that_an_answer_cannot_be_continued() {
     let started = || Event::ItemStarted {
         index: 0,
-        item: StartedItem::Message,
+        item: StartedItem::Message { phase: None },
     };
     for (before, after) in [(0, 1), (1, 0), (1, 1), (40, 40), (900, 900)] {
         let mut events = vec![started()];
@@ -204,7 +204,7 @@ async fn ending(tokens: Option<usize>) -> (Duration, usize) {
             Duration::ZERO,
             Event::ItemStarted {
                 index: 0,
-                item: StartedItem::Message,
+                item: StartedItem::Message { phase: None },
             },
         ),
         (Duration::ZERO, delta("last words")),

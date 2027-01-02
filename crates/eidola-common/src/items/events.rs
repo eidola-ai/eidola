@@ -204,7 +204,14 @@ impl utoipa::ToSchema for ClientEvent {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StartedItem {
-    Message,
+    Message {
+        /// Its place in its turn, where the model's format says so before the text: a
+        /// message whose [`Event::ItemDone`] never came is sent back with it. The same
+        /// as that event's. Absent where only what follows the message says, and of one
+        /// that the request continues, which the client has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<Phase>,
+    },
     Reasoning,
     FunctionCall {
         call_id: String,
