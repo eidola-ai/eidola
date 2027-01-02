@@ -10603,6 +10603,22 @@ impl Inner {
         SPEND_RECOVERY_REQUEST_TIMEOUT
     }
 
+    /// How long a turn's stream from the gateway may say nothing:
+    /// [`route::GATEWAY_STREAM_IDLE`], unless a test shortened it.
+    fn turn_stream_idle(&self) -> std::time::Duration {
+        #[cfg(feature = "test-support")]
+        {
+            let ms = self
+                .test
+                .turn_stream_idle_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+        route::GATEWAY_STREAM_IDLE
+    }
+
     /// Acquire the credential spend for one request: the ACT provisioning
     /// queue's acquire → spend-proof → flip-to-`spending` step, with the
     /// inputs as they will be presented in the request body
@@ -11319,6 +11335,9 @@ impl Inner {
 
         let status = resp.status();
         let record_id = resp.record_id();
+        // The gateway's answers are padded, so its silence is bounded.
+        let gateway = matches!(prep.route.upstream, route::Upstream::Gateway { .. });
+        let silence = gateway.then(|| self.turn_stream_idle());
 
         // **Two arms answer before any stream exists, and each can carry the
         // round's refund in its body.** A non-2xx is an error document — the
@@ -11338,7 +11357,8 @@ impl Inner {
         // The shape check is strict when `Content-Type` is present and
         // permissive when it is absent — see [`is_event_stream`].
         if !status.is_success() || !is_event_stream(resp.headers()) {
-            let answer = match peer_read::read_bounded(resp, peer_read::MAX_RESPONSE_BYTES).await {
+            let ceiling = peer_read::MAX_RESPONSE_BYTES;
+            let answer = match peer_read::read_bounded_within(resp, ceiling, silence).await {
                 Ok(answer) => answer,
                 // **A body that could not be read is a read failure, not
                 // an empty answer** — defaulting it would report the
@@ -11434,6 +11454,10 @@ impl Inner {
         // the terminal `response.refund` event, emitted before
         // `[DONE]` even when the server's own persistence of that token failed
         // (the one case recovery can never answer) — is the reader's to find.
+        let strictness = match silence {
+            Some(idle) => whole_answer::Strictness::Padded(idle),
+            None => prep.route.upstream.whole_answer().strictness(),
+        };
         let whole_answer::EventsRead {
             read_error,
             finished,
@@ -11442,7 +11466,7 @@ impl Inner {
             resp,
             &prep.route.backend_id,
             peer_read::MAX_ASSEMBLED_STREAM_BYTES,
-            prep.route.upstream.whole_answer().strictness(),
+            strictness,
             |json| {
                 if let Some(reader) = &mut items_reader {
                     if let Some(shown) = reader.read(json) {
@@ -11561,9 +11585,17 @@ impl Inner {
         // the failure as its error. No `inference` — the upstream never claimed
         // a completion. An answer that could not be read failed there, whatever
         // its stream came to after; one whose stream said it was over is whole,
-        // whatever followed.
+        // whatever followed. The gateway's answer is whole from its
+        // `response.done`: what follows it is the refunds, which recovery
+        // answers for when they are lost. A direct engine may still fail an
+        // answer after that, up to its `[DONE]`.
         let unread = items_reader.as_mut().and_then(items_answer::Reader::failed);
-        if let Some(e) = unread.or(read_error) {
+        let whole = finished
+            || gateway
+                && items_reader
+                    .as_ref()
+                    .is_some_and(items_answer::Reader::ended);
+        if let Some(e) = unread.or(read_error.filter(|_| !whole)) {
             return Err(self.fail_round(prep, record_id.as_deref(), e).await);
         }
 
@@ -11583,7 +11615,7 @@ impl Inner {
 
         if let Some(reader) = items_reader {
             // No answer unless the stream said it was over, as below.
-            let read = if finished {
+            let read = if whole {
                 reader.finish()
             } else {
                 Err(whole_answer::stream_ended_unfinished())
@@ -13176,6 +13208,17 @@ impl AppCore {
     pub fn set_spend_recovery_timeout_for_test(&self, timeout: std::time::Duration) {
         self.inner.test.spend_recovery_timeout_ms.store(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// **Test-only seam:** shorten how long a turn's stream from the gateway
+    /// may say nothing ([`route::GATEWAY_STREAM_IDLE`]). Per core.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn set_turn_stream_idle_for_test(&self, idle: std::time::Duration) {
+        self.inner.test.turn_stream_idle_ms.store(
+            u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
     }

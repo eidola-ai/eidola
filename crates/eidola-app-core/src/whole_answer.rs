@@ -42,7 +42,7 @@ pub(crate) enum WholeAnswer {
     /// [`Self::Assembled`], with silence bounded ([`Strictness::Padded`]):
     /// the gateway writes a frame on every tick from the moment it answers,
     /// so a reader that must not wait on a stopped gateway for ever can hold
-    /// it to an idle bound. Only the proxy reads one.
+    /// it to an idle bound. Only the proxy reads a whole answer so.
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     Padded(std::time::Duration),
 }

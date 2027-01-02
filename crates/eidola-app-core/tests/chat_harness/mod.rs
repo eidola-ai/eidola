@@ -985,7 +985,9 @@ pub struct MockConfig {
     /// item's text alone encodes to its tokens.
     pub replays: bool,
     /// The answers the first requests for items are given, one each.
-    pub items_script: Arc<std::sync::Mutex<std::collections::VecDeque<items::Script>>>,
+    pub items_script: items::Scripts,
+    /// What becomes of the first answers of items on their way, one each.
+    pub tampers: items::Tampers,
     /// The model an answer of items names, where it is not the one asked.
     pub answers_as: Option<&'static str>,
     /// The `(value, scale_factor)` of [`MODEL`]'s cached-prompt rate, which
@@ -1396,6 +1398,7 @@ impl Default for MockConfig {
             ignores_stream: false,
             replays: false,
             items_script: Arc::default(),
+            tampers: Default::default(),
             answers_as: None,
             router: RouterBehavior::Passthrough,
             summary: SummaryBehavior::Passthrough,
@@ -3057,6 +3060,13 @@ async fn handle_conn(
                 model: items_model(&config, &request.model),
                 script: config.items_script.lock().unwrap().pop_front(),
                 replays: config.replays,
+                tamper: config
+                    .tampers
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_default(),
+                hold: config.stream_hold.clone(),
             };
             let answered = Box::pin(items::ASKED.scope(
                 request.clone(),

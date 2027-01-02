@@ -5882,6 +5882,75 @@ fn mid_sse_abort_emits_user_turn_and_keeps_the_post() {
     });
 }
 
+/// **An answer whose end arrived is kept, however its stream then ends**: the
+/// connection dying, ending or going silent after the answer said how it ended
+/// costs only the refunds that were to follow, which recovery answers for.
+/// Nothing is asked twice, and nothing is shown that is not written.
+#[test]
+fn an_answer_whose_end_arrived_is_kept_when_its_stream_dies() {
+    use chat_harness::items::{At, Cut, Script, cuts, scripts};
+    for (cut, recovered) in [
+        (Cut::Abort, 1),
+        (Cut::End, 1),
+        (Cut::Silence, 1),
+        (Cut::Refund, 0),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                // The refunds come after the end, as the gateway sends them.
+                items_script: scripts([Script {
+                    items: vec![said("High at noon.")],
+                    output_tokens: 5,
+                    cut: false,
+                }]),
+                tampers: cuts(&[(At::Done, cut)]),
+                ..MockConfig::default()
+            });
+            core.set_turn_stream_idle_for_test(std::time::Duration::from_millis(400));
+            with_account(&core);
+            let (result, content, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.unwrap_or_else(|e| panic!("{cut:?}: {e}"));
+            assert_eq!(content, result.content, "{cut:?}");
+            assert!(!result.truncated, "{cut:?}");
+            assert_eq!(inferences(&core, &result.space_id).len(), 1);
+            assert_eq!(mock.chat_hits(), 1, "{cut:?}");
+            assert_eq!(mock.refund_hits(), recovered, "{cut:?}");
+            assert_settled(&core);
+        });
+    }
+}
+
+/// **A gateway that goes silent does not hold a turn for ever**: it writes a
+/// frame on every tick, so a stream, or an error document, that says nothing
+/// for the idle bound has stopped. The turn fails there and its hold settles.
+#[test]
+fn a_turn_gives_up_on_a_silent_gateway_and_settles() {
+    for chat in [ChatBehavior::StreamingHeld, ChatBehavior::BodyHeld(500)] {
+        run(move || {
+            let hold = chat_harness::StreamHold::default();
+            let _release = hold.release_on_drop();
+            let (mock, core, _dir) = setup(MockConfig {
+                chat,
+                stream_hold: hold.clone(),
+                ..MockConfig::default()
+            });
+            core.set_turn_stream_idle_for_test(std::time::Duration::from_millis(300));
+            with_account(&core);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let result = core.runtime().block_on(async {
+                let turn = core.chat_stream_reply("hello".into(), MODEL.into(), None, None, tx);
+                tokio::time::timeout(std::time::Duration::from_secs(20), turn).await
+            });
+            let result = result.expect("the turn ends by itself");
+            let err = result.expect_err("a stopped gateway is not an answer");
+            assert!(matches!(err, AppError::Network { .. }), "{err:?}");
+            assert!(inferences(&core, &only_space(&core)).is_empty());
+            assert!(mock.refund_hits() >= 1);
+            assert_settled(&core);
+        });
+    }
+}
+
 /// **A stream the gateway cut short is not an answer, and it settles from
 /// the refund it carried.** The gateway ends a cut-short stream with its
 /// metadata event (the refund it settled on) and no `[DONE]`: the turn fails

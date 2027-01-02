@@ -132,6 +132,10 @@ pub(crate) struct TestSeams {
     /// otherwise). Per core, so a shortened deadline never meets another
     /// test's settlement.
     pub(crate) spend_recovery_timeout_ms: AtomicU64,
+    /// How long a turn's stream from the gateway may say nothing, in
+    /// milliseconds, when a test has shortened it
+    /// (`route::GATEWAY_STREAM_IDLE` otherwise).
+    pub(crate) turn_stream_idle_ms: AtomicU64,
     /// How many clients [`Inner::build_client`] has built: the seam a test
     /// observes a fresh client per operation through.
     pub(crate) client_builds: AtomicU64,
@@ -178,6 +182,7 @@ impl Default for TestSeams {
                 crate::utility::SUMMARY_HEADERS_LIMIT,
             ) as u64),
             spend_recovery_timeout_ms: Default::default(),
+            turn_stream_idle_ms: Default::default(),
             client_builds: Default::default(),
             fail_cache_key_cleanup: Default::default(),
             fail_account_writes: Default::default(),
