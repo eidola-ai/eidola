@@ -81,3 +81,9 @@ uv run --script dev/muse_gen_fixtures.py --model-dir <dir> --revision <commit sh
 The released template rewrites some of the text it is given (`<|`, `<image>`, `<video>`, and "reasoning effort" in the first system message), and the encoder does not (`src/muse/encoding.rs`). So each case's `prompt` is from the same template with those replacements taken out, and where that is another text the released template's is beside it as `template`. All other cases were checked to have the ids `apply_chat_template(tokenize=True)` gives.
 
 The revision, the template's and tokenizer's SHA-256 and the package versions are in `meta`; regenerating at the recorded revision reproduces the committed files byte for byte. A new revision whose `tokenizer.json` differs also needs its hash pinned in `src/tokenizer.rs`. It executes the template it is pointed at: run it only on files you trust. Refresh the lock with `uv lock --script dev/muse_gen_fixtures.py`.
+
+`muse_gen_vllm_fixtures.py` runs the parsers vLLM serves the model with (`muse_glimmer`) over whole outputs, in the trained form and out of it, and writes what they read to `tests/fixtures/muse/vllm_parser_cases.json`; `tests/muse_vllm_differential.rs` lists where this crate's reading differs and why. It executes the vLLM files it is pointed at, whose hashes and commit are in `meta`.
+
+```sh
+uv run --script dev/muse_gen_vllm_fixtures.py --vllm-src <checkout> --vllm-commit <commit sha>
+```

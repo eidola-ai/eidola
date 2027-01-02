@@ -6,10 +6,12 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use eidola_common::items::Item;
+use eidola_common::items::{Content, Incomplete, Item, Phase, Role, TokenLengths};
 use eidola_engine_chat::json::{self, Json};
-use eidola_engine_chat::muse::{self, EncodeOptions, MusePrompt, ReasoningEffort};
-use eidola_engine_chat::{ChatFormat, Tokenizer};
+use eidola_engine_chat::muse::{
+    self, Begun, EncodeOptions, Finished, MusePrompt, OutputParser, Part, ReasoningEffort,
+};
+use eidola_engine_chat::{ChatFormat, PrefixedCallIds, StopCause, Tokenizer, ToolSchemas};
 use serde_json::Value;
 
 fn fixtures() -> PathBuf {
@@ -92,4 +94,237 @@ pub fn ids(prompt: &MusePrompt) -> Vec<u32> {
         .encode_runs_as_sampled(&prompt.prompt, &prompt.lengths, usize::MAX)
         .unwrap()
         .unwrap()
+}
+
+/// The ids of `text` as ordinary tokens, split where `picks` says: each token is the
+/// longest or the shortest there is, or one between.
+pub fn sampled(text: &str, picks: &[usize]) -> Vec<u32> {
+    let ordinary = |bytes: &[u8]| {
+        let id = tokenizer().encode(std::str::from_utf8(bytes).ok()?).ok()?;
+        (id.len() == 1 && !tokenizer().is_added(id[0])).then(|| id[0])
+    };
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let found: Vec<(usize, u32)> = rest
+            .char_indices()
+            .map(|(at, c)| at + c.len_utf8())
+            .take(12)
+            .filter_map(|end| Some((end, ordinary(&rest.as_bytes()[..end])?)))
+            .collect();
+        if found.is_empty() {
+            // A character of several tokens: as it is encoded.
+            let (own, after) = rest.split_at(first.len_utf8());
+            ids.extend(tokenizer().encode(own).unwrap());
+            rest = after;
+            continue;
+        }
+        let (end, id) = found[picks[ids.len() % picks.len()] % found.len()];
+        ids.push(id);
+        rest = &rest[end..];
+    }
+    ids
+}
+
+pub fn lengths(ids: &[u32]) -> Option<TokenLengths> {
+    TokenLengths::from_lengths(
+        ids.iter()
+            .map(|id| tokenizer().token_bytes(*id).unwrap().len()),
+    )
+}
+
+pub fn with_tokens(item: &Item, given: Option<TokenLengths>) -> Item {
+    let mut item = item.clone();
+    match &mut item {
+        Item::Message { tokens, .. }
+        | Item::Reasoning { tokens, .. }
+        | Item::FunctionCall { tokens, .. }
+        | Item::Unfinished { tokens, .. } => *tokens = given,
+        _ => {}
+    }
+    item
+}
+
+/// The ids of `text`, in which every control token's name is that token. The rest is
+/// encoded as it would be, or, with `picks`, each message's own text is [`sampled`] and
+/// only the headers are not.
+pub fn written(text: &str, picks: Option<&[usize]>) -> Vec<u32> {
+    let t = tokenizer();
+    let Some(picks) = picks else {
+        return t.encode(text).unwrap();
+    };
+    let message = t.token_to_id(muse::MESSAGE).unwrap();
+    let mut out: Vec<u32> = Vec::new();
+    let mut run = Vec::new();
+    let flush = |run: &mut Vec<u32>, out: &mut Vec<u32>| {
+        if out.last() == Some(&message) {
+            let text = t.decode(run, false).unwrap();
+            out.extend(sampled(&text, picks));
+        } else {
+            out.append(run);
+        }
+        run.clear();
+    };
+    for id in t.encode(text).unwrap() {
+        if t.is_added(id) {
+            flush(&mut run, &mut out);
+            out.push(id);
+        } else {
+            run.push(id);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// An answer as it is given out, the way a node puts its parts together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answer {
+    pub items: Vec<Item>,
+    pub reason: Option<eidola_engine_chat::FinishReason>,
+    /// How many ids had been read when the parser first said that it was severed.
+    pub severed: Option<usize>,
+    pub resumes: bool,
+    open: bool,
+}
+
+impl Answer {
+    /// One that goes on with `last`, the item its request continues.
+    pub fn continuing(last: Option<&Item>) -> Answer {
+        let item = last.filter(|item| item.status().is_some());
+        Answer {
+            open: item.is_some(),
+            items: item.cloned().into_iter().collect(),
+            ..Answer::default()
+        }
+    }
+
+    fn take(&mut self, parts: Vec<Part>) {
+        for part in parts {
+            let starts = !matches!(part, Part::Text(_) | Part::End(_));
+            assert_ne!(starts, self.open, "{part:?} after {:?}", self.items);
+            match part {
+                Part::Reasoning => self.items.push(Item::Reasoning {
+                    content: String::new(),
+                    status: None,
+                    tokens: None,
+                }),
+                Part::Message => self.items.push(Item::Message {
+                    role: Role::Assistant,
+                    content: Content::Text(String::new()),
+                    phase: None,
+                    status: None,
+                    tokens: None,
+                }),
+                Part::Text(more) => {
+                    assert!(!more.is_empty());
+                    match self.items.last_mut() {
+                        Some(
+                            Item::Reasoning { content: text, .. }
+                            | Item::Message {
+                                content: Content::Text(text),
+                                ..
+                            },
+                        ) => text.push_str(&more),
+                        other => panic!("text in {other:?}"),
+                    }
+                    continue;
+                }
+                Part::End(said) => {
+                    let Some(Item::Message { status, .. } | Item::Reasoning { status, .. }) =
+                        self.items.last_mut()
+                    else {
+                        panic!("no item ends");
+                    };
+                    *status = None;
+                    if let Some(Item::Message { phase, .. }) = self.items.last_mut() {
+                        assert!(said.is_some() && (phase.is_none() || *phase == said));
+                        *phase = said;
+                    } else {
+                        assert_eq!(said, None);
+                    }
+                    self.open = false;
+                    continue;
+                }
+                Part::Call(call) => {
+                    self.items.push(Item::FunctionCall {
+                        call_id: call.id,
+                        name: call.name,
+                        arguments: call.arguments,
+                        namespace: None,
+                        tokens: None,
+                    });
+                    continue;
+                }
+            }
+            self.open = true;
+        }
+    }
+}
+
+/// Reads `ids` by a parser that goes on from `prompt`, which is `last` at its end, and
+/// what it gives out put together.
+pub fn read(
+    prompt: &MusePrompt,
+    last: Option<&Item>,
+    tools: Option<&Json>,
+    ids: &[u32],
+    cause: StopCause,
+) -> Answer {
+    let t = tokenizer();
+    let begun = Begun::after(t, prompt, &self::ids(prompt));
+    let schemas: Option<ToolSchemas> = tools.map(|tools| muse::tool_schemas(Some(tools)).unwrap());
+    let calls = PrefixedCallIds(format!("call-{}-", self::ids(prompt).len()));
+    let mut parser = OutputParser::new(t, begun, schemas, calls).unwrap();
+    let mut answer = Answer::continuing(last);
+    for (at, &id) in ids.iter().enumerate() {
+        answer.take(parser.push_token(t, id).unwrap());
+        assert!(!parser.resumes_exactly(), "only an ending resumes");
+        assert!(parser.is_severed() || answer.severed.is_none());
+        if parser.is_severed() && answer.severed.is_none() {
+            answer.severed = Some(at + 1);
+        }
+    }
+    let in_text = answer.open;
+    let Finished {
+        parts,
+        reason,
+        unfinished,
+    } = parser.finish(cause);
+    answer.take(parts);
+    assert!(!answer.open);
+    answer.reason = Some(reason);
+    answer.resumes = parser.resumes_exactly();
+    let cut = cause == StopCause::MaxTokens;
+    assert_eq!(answer.resumes, cut && !parser.is_severed());
+    if cut && in_text {
+        assert_eq!(unfinished, None);
+        if let Some(Item::Message { status, .. } | Item::Reasoning { status, .. }) =
+            answer.items.last_mut()
+        {
+            *status = Some(Incomplete::Incomplete);
+        }
+    }
+    if let Some(content) = unfinished {
+        assert!(cut && (answer.resumes || !content.is_empty()));
+        answer.items.push(Item::Unfinished {
+            content,
+            tokens: None,
+        });
+    }
+    answer
+}
+
+/// An item's text, and for a message how it was said.
+pub fn said(item: &Item) -> (Option<Phase>, String) {
+    match item {
+        Item::Message { content, phase, .. } => (*phase, content.texts().collect()),
+        Item::Reasoning { content, .. } | Item::Unfinished { content, .. } => {
+            (None, content.clone())
+        }
+        Item::FunctionCall {
+            name, arguments, ..
+        } => (None, format!("{name}{arguments}")),
+        Item::FunctionCallOutput { .. } => (None, String::new()),
+    }
 }

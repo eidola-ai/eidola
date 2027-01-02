@@ -35,15 +35,19 @@
 //! # An answer that is continued
 //!
 //! The template always closes a message. Here a last item marked incomplete is left
-//! open: the prompt ends with its text, as the model wrote it.
+//! open: the prompt ends with its text, as the model wrote it. And an unfinished item is
+//! what the model wrote from the last end of a message on, its control tokens where
+//! [`controls`] finds an answer's own header in the text.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use eidola_common::items::{Content, Incomplete, Item, Phase, Role};
+use eidola_common::items::{Content, Incomplete, Item, Phase, Role, TokenLengths};
 use eidola_common::prompt_rules::py_strip;
 
-use super::{BEGIN_OF_TEXT, EOM, EOT, MESSAGE, START};
+use super::grammar::controls;
+use super::{ASSISTANT, BEGIN_OF_TEXT, EOM, EOT, MESSAGE, START};
+use crate::args::ToolSchemas;
 use crate::error::ChatError;
 use crate::json::{self, Json};
 use crate::prompt::{Prompt, Writer};
@@ -118,6 +122,24 @@ pub struct MusePrompt {
     /// The token lengths the items were sent with, for
     /// [`crate::Tokenizer::encode_runs_as_sampled`].
     pub lengths: RunLengths,
+    pub(super) ending: Ending,
+    /// Where each item's message starts, and where its own text does.
+    pub(super) items: Vec<(usize, usize)>,
+}
+
+/// What a prompt ends in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Ending {
+    /// The header of a new answer.
+    Turn,
+    /// A finished message.
+    Closed,
+    /// The text of an item that is continued, which starts at `start`: reasoning, or a
+    /// message that is `phase`.
+    Text { start: usize, phase: Option<Phase> },
+    /// An unfinished item's text, which starts at `start`; `first` where nothing of its
+    /// answer is before it.
+    Unfinished { start: usize, first: bool },
 }
 
 /// Renders `items` and the `tools` shown to the model, each a chat completion's
@@ -146,10 +168,13 @@ pub fn encode(
     out.text.own(EOT);
 
     let first = items.len() - rest.len();
+    out.items = vec![(0, 0); first];
     let following = following(rest);
     // The last call so far with each id.
     let mut calls: HashMap<&str, Cow<'_, str>> = HashMap::new();
     for (at, (item, next)) in rest.iter().zip(following).enumerate() {
+        let from = out.text.text.len();
+        out.items.push((from, from));
         if !is_rendered(item, next) {
             continue;
         }
@@ -164,13 +189,35 @@ pub fn encode(
             calls.insert(call_id, qualified(namespace.as_deref(), name));
         }
     }
-    if options.add_generation_prompt && !rest.last().is_some_and(is_incomplete) {
-        out.text.own(START);
-        out.text.own("assistant");
-    }
+    let start = out.items.last().map_or(0, |(_, text)| *text);
+    let ending = match rest.last() {
+        Some(Item::Unfinished { .. }) => Ending::Unfinished {
+            start,
+            first: !out.answered,
+        },
+        Some(item) if is_incomplete(item) => Ending::Text {
+            start,
+            phase: match item {
+                Item::Message { phase, .. } => Some(phase.unwrap_or(Phase::FinalAnswer)),
+                _ => None,
+            },
+        },
+        _ if options.add_generation_prompt => {
+            out.text.own(START);
+            out.text.own(ASSISTANT);
+            Ending::Turn
+        }
+        _ => Ending::Closed,
+    };
+    let prompt = out.text.finish();
     Ok(MusePrompt {
-        prompt: out.text.finish(),
+        prompt: match out.raw {
+            Some(from) => prompt.ending_in(from),
+            None => prompt,
+        },
         lengths: out.lengths,
+        ending,
+        items: out.items,
     })
 }
 
@@ -232,6 +279,11 @@ fn is_assistants(item: &Item) -> bool {
 struct Encoder {
     text: Writer,
     lengths: RunLengths,
+    /// Where the run an unfinished item's text begins in starts.
+    raw: Option<usize>,
+    /// The last message is the assistant's.
+    answered: bool,
+    items: Vec<(usize, usize)>,
 }
 
 impl Encoder {
@@ -240,14 +292,17 @@ impl Encoder {
         self.text.own(START);
         self.text.own(role);
         self.text.own(MESSAGE);
+        self.answered = false;
     }
 
     /// The header of an assistant's message to `recipient`.
     fn header_to(&mut self, recipient: &str) {
         self.text.own(START);
-        self.text.own("assistant to=");
+        self.text.own(ASSISTANT);
+        self.text.own(" to=");
         self.text.data(&one_line(recipient));
         self.text.own(MESSAGE);
+        self.answered = true;
     }
 
     fn content(&mut self, content: &Content) {
@@ -321,6 +376,7 @@ impl Encoder {
             Item::FunctionCallOutput { call_id, output } => {
                 // Under its call's name, or without one its id.
                 let name = calls.get(call_id.as_str()).map_or(call_id.as_str(), |n| n);
+                self.answered = false;
                 self.text.own(START);
                 self.text.own("tool ");
                 self.text.data(&one_line(name));
@@ -333,12 +389,17 @@ impl Encoder {
                 self.text.own("\n</tool_output>");
                 (start, EOT)
             }
-            Item::Unfinished { .. } => {
-                return Err(ChatError::InvalidInput(format!(
-                    "input[{index}]: an unfinished item is not rendered"
-                )));
+            Item::Unfinished { content, tokens } => {
+                if next.is_some() {
+                    return Err(ChatError::InvalidInput(format!(
+                        "input[{index}]: an unfinished item is the last"
+                    )));
+                }
+                self.unfinished(content, tokens.as_ref());
+                return Ok(());
             }
         };
+        self.items[index].1 = start;
         if self.text.text.len() > start
             && let Some(lengths) = item.tokens().and_then(|tokens| run_lengths(tokens.iter()))
         {
@@ -348,6 +409,35 @@ impl Encoder {
             self.text.own(end);
         }
         Ok(())
+    }
+
+    /// The unfinished `text`, whose control tokens are where [`controls`] has them. Each
+    /// of `tokens` is a token of it, a control token too.
+    fn unfinished(&mut self, text: &str, tokens: Option<&TokenLengths>) {
+        let first = !self.answered;
+        if first {
+            self.text.own(START);
+            self.text.own(ASSISTANT);
+        }
+        let at = self.text.text.len();
+        if let Some(last) = self.items.last_mut() {
+            last.1 = at;
+        }
+        // The prompt's own `assistant` and the text after it are one run.
+        let role = first.then_some(ASSISTANT.len());
+        self.raw = Some(at - role.unwrap_or(0));
+        if let Some(tokens) = tokens
+            && let Some(lengths) = run_lengths(role.into_iter().chain(tokens.iter()))
+        {
+            self.lengths.end_in(lengths);
+        }
+        let mut from = 0;
+        for control in controls(text, first) {
+            self.text.data(&text[from..control.start]);
+            self.text.own(&text[control.clone()]);
+            from = control.end;
+        }
+        self.text.data(&text[from..]);
     }
 
     /// A call, as the template's `render_atem` writes one.
@@ -598,6 +688,41 @@ fn says(schema: &Json) -> bool {
     }
 }
 
+/// The message a call with these `arguments` is written as, without its end; `None` where
+/// they are no JSON object.
+pub(super) fn call_message(name: &str, arguments: &str) -> Option<String> {
+    let arguments = call_arguments(arguments)?;
+    let mut out = Encoder::default();
+    out.header_to(name);
+    out.call(name, &arguments);
+    Some(out.text.text)
+}
+
+/// The tools a request declares, by the names the model calls them by: what
+/// [`super::OutputParser`] takes calls of.
+pub fn tool_schemas(tools: Option<&Json>) -> Result<ToolSchemas, ChatError> {
+    let mut functions = Vec::new();
+    let mut add = |name: Cow<'_, str>, tool: &Tool<'_>| {
+        let mut function = vec![("name".to_string(), Json::Str(name.into_owned()))];
+        if let Some(parameters) = tool.parameters {
+            function.push(("parameters".to_string(), parameters.clone()));
+        }
+        let function = ("function".to_string(), Json::Object(function));
+        functions.push(Json::Object(vec![function]));
+    };
+    for declared in &declared(tools)? {
+        match declared {
+            Declared::Tool { tool, .. } => add(Cow::Borrowed(tool.name), tool),
+            Declared::Namespace(namespace) => {
+                for tool in &namespace.tools {
+                    add(qualified(Some(namespace.name), tool.name), tool);
+                }
+            }
+        }
+    }
+    Ok(ToolSchemas::from_tools(&Json::Array(functions)))
+}
+
 /// The name the model calls a tool by.
 fn qualified<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
     match namespace {
@@ -637,7 +762,7 @@ fn one_line(name: &str) -> Cow<'_, str> {
 }
 
 /// The template's `esc_attr`, likewise.
-fn attribute(name: &str) -> String {
+pub(super) fn attribute(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         match c {

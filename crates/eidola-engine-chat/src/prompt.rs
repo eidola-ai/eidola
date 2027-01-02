@@ -18,7 +18,7 @@ use crate::json::{self, Json};
 pub struct Prompt {
     text: String,
     data: Vec<Range<usize>>,
-    /// Where the raw text of an unfinished call starts.
+    /// Where the raw text of an unfinished item starts.
     unfinished: Option<usize>,
 }
 
@@ -33,7 +33,7 @@ impl Prompt {
         }
     }
 
-    /// The prompt, which from byte `from` on is an unfinished call's raw text.
+    /// The prompt, which from byte `from` on is an unfinished item's raw text.
     pub(crate) fn ending_in(self, from: usize) -> Prompt {
         Prompt {
             unfinished: Some(from),
@@ -41,7 +41,7 @@ impl Prompt {
         }
     }
 
-    /// The range of an unfinished call's raw text, with which the prompt then ends.
+    /// The range of an unfinished item's raw text, with which the prompt then ends.
     pub(crate) fn raw(&self) -> Option<Range<usize>> {
         self.unfinished.map(|from| from..self.text.len())
     }
