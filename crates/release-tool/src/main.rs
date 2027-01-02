@@ -486,9 +486,26 @@ fn parse_owner_repo(url: &str) -> Result<String> {
     Ok(format!("{}/{}", parts[0], parts[1]))
 }
 
+/// The text of a JSON document this tool publishes or commits: indented, each
+/// object's members by name, whatever order they were put in, and a last
+/// newline.
+fn json_document(mut document: serde_json::Value) -> Result<String> {
+    document.sort_all_objects();
+    Ok(serde_json::to_string_pretty(&document)? + "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_documents_members_are_by_name() {
+        let document = serde_json::json!({"b": [{"d": 1, "c": 2}], "a": {"f": 1, "e": 2}});
+        let text = json_document(document).unwrap();
+        let order: String = text.chars().filter(char::is_ascii_alphabetic).collect();
+        assert_eq!(order, "aefbcd");
+        assert!(text.ends_with("}\n"));
+    }
 
     #[test]
     fn parse_ssh_url() {

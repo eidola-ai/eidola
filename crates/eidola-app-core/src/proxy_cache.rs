@@ -230,9 +230,10 @@ impl Generated {
     }
 }
 
-/// The JSON `arguments` are, written one way: without spaces, and a whole
-/// number without the fraction or exponent a caller that reads numbers as
-/// JavaScript does leaves off. `None` where they are no JSON.
+/// The JSON `arguments` are, written one way: without spaces, an object's
+/// members by name, since a caller may hold them in an order of its own, and a
+/// whole number without the fraction or exponent a caller that reads numbers
+/// as JavaScript does leaves off. `None` where they are no JSON.
 fn compact(arguments: &str) -> Option<String> {
     /// The largest whole number every integer below is one of, as a double.
     const EXACT: f64 = 9_007_199_254_740_992.0;
@@ -253,6 +254,7 @@ fn compact(arguments: &str) -> Option<String> {
     }
     let mut value: Value = serde_json::from_str(arguments).ok()?;
     whole(&mut value);
+    value.sort_all_objects();
     Some(value.to_string())
 }
 
@@ -762,7 +764,7 @@ mod tests {
             store.restore(&l, "w", &scope(), 1_001, &mut input);
             input
         };
-        let wrote = r#"{"path": "a.txt", "lines": [1, 2]}"#;
+        let wrote = r#"{"path": "a.txt", "lines": [1, 2], "in": [{"b": 1, "a": 2}]}"#;
         let point = ResumePoint {
             prompt_digest: [0; 32],
             message_count: 0,
@@ -771,10 +773,18 @@ mod tests {
         };
         let generated = Generated::of(&[], &call(wrote));
         store.note_answered(&l, id, Anchor { point, generated });
-        for same in [wrote, r#"{"path":"a.txt","lines":[1,2]}"#] {
+        for same in [
+            wrote,
+            r#"{"path":"a.txt","lines":[1,2],"in":[{"b":1,"a":2}]}"#,
+            r#"{"in":[{"a":2,"b":1}],"lines":[1,2],"path":"a.txt"}"#,
+        ] {
             assert_eq!(restored(same), call(wrote));
         }
-        for other in [r#"{"path":"b.txt","lines":[1,2]}"#, r#"{"path": "a.txt""#] {
+        for other in [
+            r#"{"path":"b.txt","lines":[1,2],"in":[{"b":1,"a":2}]}"#,
+            r#"{"path":"a.txt","lines":[2,1],"in":[{"b":1,"a":2}]}"#,
+            r#"{"path": "a.txt""#,
+        ] {
             assert_eq!(restored(other), call(other));
         }
         for (one, other, same) in [

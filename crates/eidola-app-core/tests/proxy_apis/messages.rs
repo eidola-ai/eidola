@@ -171,6 +171,13 @@ fn a_second_turn_declares_the_answer_before_it() {
         (r#"{"q":  "tides"}"#, json!({"q": "tides"}), true, false),
         // A later system message, which this format is given as the user's.
         (r#"{"q":  "tides"}"#, json!({"q": "tides"}), true, true),
+        // In an order of the caller's own.
+        (
+            r#"{"q": "tides", "in": {"b": 1, "a": 2}}"#,
+            json!({"in": {"a": 2, "b": 1}, "q": "tides"}),
+            true,
+            false,
+        ),
         // As JavaScript writes the same numbers.
         (
             r#"{"n": [1.0, 1e5, -2.50]}"#,

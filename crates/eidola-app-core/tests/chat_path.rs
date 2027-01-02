@@ -7434,6 +7434,25 @@ fn a_registered_tool_is_advertised_as_a_function_schema() {
     });
 }
 
+/// A tool the app offers is shown to the model as its schema is written, its
+/// members in that order, which is part of the prompt.
+#[test]
+fn a_registered_tools_key_order_reaches_the_model() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        with_echo_tool(&core);
+
+        core.runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect("chat succeeds");
+
+        let sent = String::from_utf8(mock.chat_raw_bodies().pop().unwrap()).unwrap();
+        let schema = r#""parameters":{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#;
+        assert!(sent.contains(schema), "{sent}");
+    });
+}
+
 /// The canonical two-round turn: round 1 asks for a tool, round 2
 /// answers. Pins the persisted rows — types, threading, content — and the
 /// exact shape of the follow-up request.

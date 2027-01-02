@@ -240,7 +240,7 @@ pub fn capture(args: CaptureArgs) -> Result<()> {
     let cert = read_cert(&cert_path)?;
     let fields = derived_fields(&args.attestant_id, &cert)?;
     let meta_path = bundle.join(META_FILE);
-    write_meta(&meta_path, &serde_json::Value::Object(fields.clone()))?;
+    write_meta(&meta_path, serde_json::Value::Object(fields.clone()))?;
 
     println!();
     println!("Wrote provenance bundle to {}", bundle.display());
@@ -313,7 +313,7 @@ pub fn enrich(args: EnrichArgs) -> Result<()> {
         for (k, v) in derived {
             merged.insert(k, v);
         }
-        write_meta(&meta_path, &serde_json::Value::Object(merged.clone()))?;
+        write_meta(&meta_path, serde_json::Value::Object(merged.clone()))?;
         println!("  ✓ {id}");
         print_summary(&merged);
         enriched += 1;
@@ -514,8 +514,8 @@ fn cert_spki_fingerprint(cert_pem: &Path) -> Result<(String, Option<String>)> {
     fingerprint_and_algorithm(&read_cert(cert_pem)?)
 }
 
-fn write_meta(path: &Path, meta: &serde_json::Value) -> Result<()> {
-    fs::write(path, format!("{}\n", serde_json::to_string_pretty(meta)?))
+fn write_meta(path: &Path, meta: serde_json::Value) -> Result<()> {
+    fs::write(path, crate::json_document(meta)?)
         .with_context(|| format!("writing {}", path.display()))
 }
 

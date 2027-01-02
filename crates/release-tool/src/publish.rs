@@ -185,7 +185,7 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(previous) = &release.fields.previous_release {
         release_json["previous_release"] = serde_json::to_value(previous)?;
     }
-    let release_json_bytes = serde_json::to_string_pretty(&release_json)? + "\n";
+    let release_json_bytes = crate::json_document(release_json)?;
 
     // ── checked as the clients checking this release will check it ─────
     let index = gate(release_json_bytes.as_bytes(), &release, pre_release)?;
