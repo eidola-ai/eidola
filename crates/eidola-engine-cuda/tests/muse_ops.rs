@@ -9,7 +9,7 @@
 //! - With `EIDOLA_MUSE_DIR` (the released checkpoint) and `EIDOLA_MUSE_STEPS` (a
 //!   safetensors file of the reference's states, `tests/muse_states.rs` of the CPU crate),
 //!   the released layers' products from the reference's own inputs; without them that test
-//!   says it is skipped.
+//!   says it is skipped, as does the one that needs the states alone.
 //!
 //! Measurements are printed as JSON lines beginning `{"muse":`.
 
@@ -40,7 +40,7 @@ use eidola_engine_model::attention::attend;
 use eidola_engine_model::muse::nvfp4::{Linear, Nvfp4Matrix, widen};
 use eidola_engine_model::tensor::Matrix;
 use muse_common::cases::{self, Rng, bits};
-use muse_common::{Rig, get, put};
+use muse_common::{HostRig, Rig, get, put};
 
 /// The GPU, every buffer put there kept until the test ends.
 struct GpuRig {
@@ -151,6 +151,32 @@ fn every_bf16_value_quantises_to_the_references_code() {
     let ties = cases::quant_sweep(&rig, &[0.001_953_125, 0.0123, 7.4e-4], -4..3);
     println!("{{\"muse\":\"quantiser sweep\",\"ties\":{ties},\"equal\":true}}");
     assert!(ties > 1000, "{ties}");
+}
+
+/// The two kernels for many rows beside their reference forms on the host, over values of
+/// any bits: NaNs and infinities among them, which the model crate's cases have none of.
+#[test]
+fn fused_kernels_equal_the_reference_forms() {
+    let Some(rig) = GpuRig::new() else { return };
+    let host = HostRig::new().expect("a C++ compiler");
+    cases::quant_forms(&rig, &host);
+    rig.clear();
+    cases::norms_forms(&rig, &host);
+    println!("{{\"muse\":\"forms\",\"equal\":true}}");
+}
+
+/// The same over the released model's states.
+#[test]
+fn fused_kernels_equal_the_reference_forms_on_real_states() {
+    let test = device::this_test();
+    let Some(file) = std::env::var_os("EIDOLA_MUSE_STEPS") else {
+        eprintln!("SKIPPED {test}: EIDOLA_MUSE_STEPS is not set");
+        return;
+    };
+    let Some(rig) = GpuRig::new() else { return };
+    let host = HostRig::new().expect("a C++ compiler");
+    cases::states_forms(&rig, &host, file.into());
+    println!("{{\"muse\":\"forms on real states\",\"equal\":true}}");
 }
 
 /// A product's operands on the device.

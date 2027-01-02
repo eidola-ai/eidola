@@ -82,6 +82,12 @@ impl HostRig {
 }
 
 impl HostRig {
+    /// The reference form of a kernel that has one, over the same operands.
+    pub fn run_reference(&self, l: &Launch) {
+        let name = format!("muse_host_{}_reference", l.name());
+        Self::call(&self.lib, &name, l.params().0, [0, 0, 1]);
+    }
+
     /// One of the scalar functions the kernels share, of a value's bits.
     pub fn scalar(&self, name: &str, x: u32) -> u32 {
         // SAFETY: the symbol has this signature.

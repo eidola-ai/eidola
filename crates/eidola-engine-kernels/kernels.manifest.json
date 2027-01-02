@@ -254,7 +254,7 @@
     },
     {
       "path": "csrc/kernels.json",
-      "sha256": "953841d76e539c807cc5cd16feb8ebdd0c8045af09e49bada47126a89e989c97"
+      "sha256": "9f690d2f60aaecb86a1fe7fdf7babd1e5b6ed386e3fbf3bee021cb3680de1238"
     },
     {
       "path": "csrc/kv_cipher.cu",
@@ -263,6 +263,14 @@
     {
       "path": "csrc/muse_abi.cuh",
       "sha256": "91e35e89ffea746a38b6580ec790a0b3a2b93acee84af05e77f14d581bcef9f2"
+    },
+    {
+      "path": "csrc/muse_fused.cu",
+      "sha256": "99cdad57f70eaaf2078a33f15bc6f9d264f488b82d602c9451fddb833bac048f"
+    },
+    {
+      "path": "csrc/muse_fused.cuh",
+      "sha256": "9d40f40f9f882d070e596b1f998f3fefa111f4b538413eb755bfdeaf2231d676"
     },
     {
       "path": "csrc/muse_numeric.cuh",
@@ -274,11 +282,11 @@
     },
     {
       "path": "csrc/muse_ops.cuh",
-      "sha256": "ec780fcb7ae3614c96e36c834e1ec27d668e54956b06184c44e88178dc2134ff"
+      "sha256": "639b6251ed9a43fb6d08415a316aff89e0e3e0a34ee13a53d53c7e72273fc2a6"
     },
     {
       "path": "csrc/muse_ops_div.cu",
-      "sha256": "4e0fb64a27c8f23d1a0d0336153fdc6d6266b5d7b497d19afc78c6b7cc1fce4f"
+      "sha256": "d5ae7b7ced988c19832e244d48115468ef860ec86388783f86d2b214ebe71ef8"
     },
     {
       "path": "csrc/qwen4_abi.cuh",
@@ -3807,6 +3815,105 @@
       "grid_sass": {}
     },
     {
+      "name": "muse_fused",
+      "arch": "sm_100a",
+      "source": "csrc/muse_fused.cu",
+      "profile": "exact",
+      "file": "cubin/muse_fused.sm_100a.cubin",
+      "sha256": "6c21787f44f7a15446fe4bfacaa1c8511aeb01289cc3cd517e8e33090d18cb37",
+      "size": 59728,
+      "entries": [
+        {
+          "symbol": "eidola_muse_norms",
+          "demangled": "eidola_muse_norms",
+          "meta": "eidola_muse_norms_meta"
+        },
+        {
+          "symbol": "eidola_muse_quant",
+          "demangled": "eidola_muse_quant",
+          "meta": "eidola_muse_quant_meta"
+        }
+      ],
+      "meta": [
+        "eidola_muse_norms_meta",
+        "eidola_muse_quant_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {},
+      "float_ops": {
+        "ptx_fma": 192,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 442,
+        "sass_fma": 247
+      }
+    },
+    {
+      "name": "muse_fused",
+      "arch": "sm_100f",
+      "source": "csrc/muse_fused.cu",
+      "profile": "exact",
+      "file": "cubin/muse_fused.sm_100f.cubin",
+      "sha256": "c321d53da5e20734ab7d9232997337fae773094bd1f1f973663a69be9fd3e743",
+      "size": 59728,
+      "entries": [
+        {
+          "symbol": "eidola_muse_norms",
+          "demangled": "eidola_muse_norms",
+          "meta": "eidola_muse_norms_meta"
+        },
+        {
+          "symbol": "eidola_muse_quant",
+          "demangled": "eidola_muse_quant",
+          "meta": "eidola_muse_quant_meta"
+        }
+      ],
+      "meta": [
+        "eidola_muse_norms_meta",
+        "eidola_muse_quant_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {},
+      "float_ops": {
+        "ptx_fma": 192,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 442,
+        "sass_fma": 247
+      }
+    },
+    {
+      "name": "muse_fused",
+      "arch": "sm_103a",
+      "source": "csrc/muse_fused.cu",
+      "profile": "exact",
+      "file": "cubin/muse_fused.sm_103a.cubin",
+      "sha256": "6c47d1e8e1281e5c5a4ed2ece9327cddda8c14f796c0ffde6643468237e49d97",
+      "size": 59728,
+      "entries": [
+        {
+          "symbol": "eidola_muse_norms",
+          "demangled": "eidola_muse_norms",
+          "meta": "eidola_muse_norms_meta"
+        },
+        {
+          "symbol": "eidola_muse_quant",
+          "demangled": "eidola_muse_quant",
+          "meta": "eidola_muse_quant_meta"
+        }
+      ],
+      "meta": [
+        "eidola_muse_norms_meta",
+        "eidola_muse_quant_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {},
+      "float_ops": {
+        "ptx_fma": 192,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 442,
+        "sass_fma": 247
+      }
+    },
+    {
       "name": "muse_ops",
       "arch": "sm_100a",
       "source": "csrc/muse_ops.cu",
@@ -3965,8 +4072,8 @@
       "source": "csrc/muse_ops_div.cu",
       "profile": "exact",
       "file": "cubin/muse_ops_div.sm_100a.cubin",
-      "sha256": "71ad4a1f0b5c34f10b45481acdf944e3833813f5d1dfa4bd3746d4a7e63ebc47",
-      "size": 239536,
+      "sha256": "f010250686570e68b32586f259970316cb213b1dd487bee6d4437a9b8de66405",
+      "size": 186848,
       "entries": [
         {
           "symbol": "eidola_muse_attn",
@@ -3989,19 +4096,9 @@
           "meta": "eidola_muse_heads_meta"
         },
         {
-          "symbol": "eidola_muse_norms",
-          "demangled": "eidola_muse_norms",
-          "meta": "eidola_muse_norms_meta"
-        },
-        {
           "symbol": "eidola_muse_path",
           "demangled": "eidola_muse_path",
           "meta": "eidola_muse_path_meta"
-        },
-        {
-          "symbol": "eidola_muse_quant",
-          "demangled": "eidola_muse_quant",
-          "meta": "eidola_muse_quant_meta"
         }
       ],
       "meta": [
@@ -4009,17 +4106,15 @@
         "eidola_muse_cap_meta",
         "eidola_muse_gate_meta",
         "eidola_muse_heads_meta",
-        "eidola_muse_norms_meta",
-        "eidola_muse_path_meta",
-        "eidola_muse_quant_meta"
+        "eidola_muse_path_meta"
       ],
       "mma_sass": {},
       "grid_sass": {},
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2064,
-        "sass_fma": 772
+        "ptx_rounded": 1496,
+        "sass_fma": 629
       }
     },
     {
@@ -4028,8 +4123,8 @@
       "source": "csrc/muse_ops_div.cu",
       "profile": "exact",
       "file": "cubin/muse_ops_div.sm_100f.cubin",
-      "sha256": "172c9b6b7d8bfdc3a087d5edb27df991a3c6a09ca33fd2f3b7abf8b8114d2955",
-      "size": 239536,
+      "sha256": "48f465a3c8e1b34a5f3c30a558bdd4b482430f816c2b6110e14a643905397a7b",
+      "size": 186848,
       "entries": [
         {
           "symbol": "eidola_muse_attn",
@@ -4052,19 +4147,9 @@
           "meta": "eidola_muse_heads_meta"
         },
         {
-          "symbol": "eidola_muse_norms",
-          "demangled": "eidola_muse_norms",
-          "meta": "eidola_muse_norms_meta"
-        },
-        {
           "symbol": "eidola_muse_path",
           "demangled": "eidola_muse_path",
           "meta": "eidola_muse_path_meta"
-        },
-        {
-          "symbol": "eidola_muse_quant",
-          "demangled": "eidola_muse_quant",
-          "meta": "eidola_muse_quant_meta"
         }
       ],
       "meta": [
@@ -4072,17 +4157,15 @@
         "eidola_muse_cap_meta",
         "eidola_muse_gate_meta",
         "eidola_muse_heads_meta",
-        "eidola_muse_norms_meta",
-        "eidola_muse_path_meta",
-        "eidola_muse_quant_meta"
+        "eidola_muse_path_meta"
       ],
       "mma_sass": {},
       "grid_sass": {},
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2064,
-        "sass_fma": 772
+        "ptx_rounded": 1496,
+        "sass_fma": 629
       }
     },
     {
@@ -4091,8 +4174,8 @@
       "source": "csrc/muse_ops_div.cu",
       "profile": "exact",
       "file": "cubin/muse_ops_div.sm_103a.cubin",
-      "sha256": "4d4eda25573fb2de350cb19914e133a3b07f3fa09868aacc145faf1aecd36bd1",
-      "size": 321632,
+      "sha256": "226f1f85750c93c52a11098b99e2e76209b2d74991321c06cc9eaabb92091145",
+      "size": 268944,
       "entries": [
         {
           "symbol": "eidola_muse_attn",
@@ -4115,19 +4198,9 @@
           "meta": "eidola_muse_heads_meta"
         },
         {
-          "symbol": "eidola_muse_norms",
-          "demangled": "eidola_muse_norms",
-          "meta": "eidola_muse_norms_meta"
-        },
-        {
           "symbol": "eidola_muse_path",
           "demangled": "eidola_muse_path",
           "meta": "eidola_muse_path_meta"
-        },
-        {
-          "symbol": "eidola_muse_quant",
-          "demangled": "eidola_muse_quant",
-          "meta": "eidola_muse_quant_meta"
         }
       ],
       "meta": [
@@ -4135,17 +4208,15 @@
         "eidola_muse_cap_meta",
         "eidola_muse_gate_meta",
         "eidola_muse_heads_meta",
-        "eidola_muse_norms_meta",
-        "eidola_muse_path_meta",
-        "eidola_muse_quant_meta"
+        "eidola_muse_path_meta"
       ],
       "mma_sass": {},
       "grid_sass": {},
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 2064,
-        "sass_fma": 772
+        "ptx_rounded": 1496,
+        "sass_fma": 629
       }
     },
     {
@@ -8260,6 +8331,16 @@
       ]
     },
     {
+      "name": "muse_fused",
+      "file": "fatbin/muse_fused.fatbin",
+      "sha256": "a62e69423e3189f286924aff2daac79bc608f4e254d23f2122ba0e57f9858a9e",
+      "size": 119688,
+      "archs": [
+        "sm_100a",
+        "sm_103a"
+      ]
+    },
+    {
       "name": "muse_ops",
       "file": "fatbin/muse_ops.fatbin",
       "sha256": "761a3a40d380fe6f8256c2c39f99bfda2d9dccde7bed42d894daa95f2df393fc",
@@ -8272,8 +8353,8 @@
     {
       "name": "muse_ops_div",
       "file": "fatbin/muse_ops_div.fatbin",
-      "sha256": "ce81d1512b3409e765beecbf879c618f00c5eab1cfb3e5289505da13d3127722",
-      "size": 561400,
+      "sha256": "33dd672ba169395f37803fca2061cb31016b5d99c628da35b4425c2275bd2f0e",
+      "size": 456024,
       "archs": [
         "sm_100a",
         "sm_103a"

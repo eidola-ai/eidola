@@ -180,9 +180,9 @@ fn sass_uses_the_intended_tensor_core_path() {
 /// A profile that turns contraction off is held to it: every cubin built under
 /// one records its floating-point operations, its PTX holds no fused
 /// multiply-add and no multiply, add or subtract left for ptxas to fuse, and
-/// no other cubin carries the record; the one image built so that writes its
-/// fused multiply-adds out (Qwen4's fast recurrence) holds those and still no
-/// operation left to fuse. The numerics probe without division is
+/// no other cubin carries the record; the two images built so that write their
+/// fused multiply-adds out (Qwen4's fast recurrence and Muse's kernels for many
+/// rows) hold those and still no operation left to fuse. The numerics probe without division is
 /// what shows ptxas fuses none itself: hundreds of rounded operations (the
 /// exponential's Horner steps, the pinned dots, the rotations) and not one
 /// fused multiply-add in its SASS; the full probe's are its divisions'.
@@ -203,7 +203,7 @@ fn exact_profiles_fuse_no_multiply_add() {
             continue;
         };
         assert!(unfused, "{} {}", cubin.name, cubin.arch);
-        if cubin.name == FUSED_RECURRENCE {
+        if [FUSED_RECURRENCE, MUSE_FUSED].contains(&cubin.name.as_str()) {
             assert!(ops.ptx_fma > 0, "{}", cubin.arch);
         } else {
             assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
@@ -1176,9 +1176,7 @@ fn muse_kernels_fuse_nothing() {
                 "eidola_muse_cap",
                 "eidola_muse_gate",
                 "eidola_muse_heads",
-                "eidola_muse_norms",
                 "eidola_muse_path",
-                "eidola_muse_quant",
             ],
         ),
     ];
@@ -1194,6 +1192,31 @@ fn muse_kernels_fuse_nothing() {
             symbols.sort_unstable();
             assert_eq!(symbols, entries, "{name} {arch}");
         }
+    }
+}
+
+/// Muse's quantiser and joined norms.
+const MUSE_FUSED: &str = "muse_fused";
+
+/// The two kernels fuse what their source writes and nothing else, and are alone in their
+/// image.
+#[test]
+fn the_fused_muse_kernels_fuse_what_they_write() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin(MUSE_FUSED, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float_ops");
+        assert!(ops.ptx_fma > 0, "{arch}");
+        assert_eq!(ops.ptx_unrounded, 0, "{arch}");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            ["eidola_muse_norms", "eidola_muse_quant"],
+            "{arch}"
+        );
     }
 }
 

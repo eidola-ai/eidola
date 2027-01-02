@@ -13,19 +13,21 @@ use crate::module::{Kernel, KernelDir, KernelModule};
 use crate::qwen::kernels::attention_grid;
 use crate::{CudaError, Gpu, Result};
 
-/// The images, one per set of entries: those that divide, and the rest.
-pub const IMAGES: [(&str, &[&str]); 2] = [
+/// The images, one per set of entries: those that divide, those written with fused
+/// multiply-adds, and the rest.
+pub const IMAGES: [(&str, &[&str]); 3] = [
     ("muse_ops", &["conv", "top", "scores", "lin4", "lin16"]),
-    (
-        "muse_ops_div",
-        &["quant", "gate", "norms", "heads", "attn", "cap", "path"],
-    ),
+    ("muse_ops_div", &["gate", "heads", "attn", "cap", "path"]),
+    ("muse_fused", &["quant", "norms"]),
 ];
 
 /// Threads a block of every kernel here has.
 const THREADS: u32 = 256;
 /// Heads a block takes, a warp each.
 const HEADS: u32 = THREADS / 32;
+/// The most rows the joined norms take one a block: a B200's 148 processors hold eight of
+/// its blocks each (28 KB of shared memory a block, of 227). Past them, two a block.
+const NORMS_APART: u32 = 148 * 8;
 /// The driver's grid limits.
 const MAX_X: u64 = 0x7fff_ffff;
 const MAX_Y: u32 = 65_535;
@@ -166,7 +168,8 @@ impl Launch<'_> {
                     ensure(aligned(&[p.codes], 8) && p.scales != 0, "norms: outputs")?;
                     ensure(input_scale(p.gain, p.back), "norms: input scale")?;
                 }
-                items(p.rows.into(), 1)
+                // The kernel reads the rows a block takes from the grid.
+                items(p.rows.into(), if p.rows > NORMS_APART { 2 } else { 1 })
             }
             Launch::Heads(p) => {
                 ensure(aligned(&[p.x, p.out], 8) && p.heads > 0, "heads: null")?;
