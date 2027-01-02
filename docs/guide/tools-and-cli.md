@@ -113,6 +113,7 @@ The first line reads the key without showing it or leaving it in your shell's hi
 | --- | --- | --- |
 | Codex | `eidola launch codex` | Codex 0.180.0 or newer |
 | OpenCode | `eidola launch opencode` | OpenCode 2.x |
+| pi | `eidola launch pi` | pi 1.12.0 or newer |
 
 **Codex** needs no OpenAI login. Launched sessions use a Codex folder of their own, so your `~/.codex` is neither read nor changed:
 
@@ -121,6 +122,13 @@ The first line reads the key without showing it or leaving it in your shell's hi
 - The folder is `eidola-launch/codex`, beside Eidola's own data folder (in `~/Library/Application Support` on macOS). It holds those sessions' conversations. Delete it to remove them.
 
 Web search, viewing image files, plugins, analytics and the update check are off. Codex still fetches a public announcement file from GitHub when its terminal interface opens, which tells GitHub your IP address and nothing about the session. It warns that it has no metadata for the model, and uses at most 272,000 tokens of a larger context window. Its `/model` list names OpenAI's models, which the proxy does not offer: to change models, launch again. With `--prompt`, Codex must be in a Git repository, and can only read files there until you have answered its trust question for that project in the terminal interface.
+
+**pi** uses your own settings, extensions and logins from `~/.pi`, which Eidola does not change. The model is added for the session by a small extension that Eidola keeps in `eidola-launch/pi`, beside its own data folder:
+
+- Launched conversations are kept in that folder too, so your ordinary pi does not list them. pi continues a conversation whose model it cannot find with your default model, which would send it to that model's provider. Delete the folder to remove them.
+- `/model` also lists the models of your own providers. Choosing one sends the conversation there.
+- The model answers at its own default reasoning effort. pi shows no thinking levels for it.
+- pi's startup requests to `pi.dev`, and its download of the `fd` and `rg` search tools, are off. Install those two yourself if you do not have them.
 
 ### Requests a hosted model cannot answer
 

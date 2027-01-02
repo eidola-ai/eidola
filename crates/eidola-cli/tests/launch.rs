@@ -271,6 +271,7 @@ fn an_agent_that_cannot_be_started_is_named_before_the_key_is_sent() {
     for (agent, old, oldest) in [
         ("codex", "codex-cli 0.179.9", "0.180.0"),
         ("opencode", "1.18.0", "2.0.0"),
+        ("pi", "1.11.9", "1.12.0"),
     ] {
         let home = tempfile::tempdir().unwrap();
         let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
@@ -333,8 +334,9 @@ printf '%s\n' "$CODEX_HOME" "token=$CODEX_ACCESS_TOKEN" "api=$CODEX_API_KEY" "st
 test "$EIDOLA_PROXY_KEY" = test-only-credential || exit 9
 exit 37"#;
 
-/// The arguments and then the other lines [`CODEX`] printed.
-fn started_codex(out: Output) -> (Vec<String>, Vec<String>) {
+/// The arguments and then the other lines a stand-in that is like [`CODEX`]
+/// printed.
+fn started(out: Output) -> (Vec<String>, Vec<String>) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(37), "{stderr}");
     let text = String::from_utf8(out.stdout).unwrap();
@@ -389,7 +391,7 @@ fn codex_is_configured_by_its_arguments_in_a_home_of_its_own() {
     .flat_map(|setting| ["-c", setting])
     .collect::<Vec<_>>();
 
-    let (args, rest) = started_codex(launch().output().unwrap());
+    let (args, rest) = started(launch().output().unwrap());
     assert_eq!(args, settings);
     let used = Path::new(&rest[0]);
     assert!(used.ends_with("eidola-launch/codex") && used.starts_with(home.path()));
@@ -402,7 +404,7 @@ fn codex_is_configured_by_its_arguments_in_a_home_of_its_own() {
 
     // A second launch finds the home there. A prompt is one argument, and
     // never an option or a subcommand.
-    let (args, _) = started_codex(launch().args(["--prompt=--yolo now"]).output().unwrap());
+    let (args, _) = started(launch().args(["--prompt=--yolo now"]).output().unwrap());
     assert_eq!(args[0], "exec");
     assert_eq!(args[1..args.len() - 2], settings);
     assert_eq!(args[args.len() - 2..], ["--", "--yolo now"]);
@@ -426,11 +428,115 @@ fn codex_is_not_told_a_context_window_the_proxy_does_not_know() {
     let out = launch_agent("codex", home.path(), proxy.address)
         .output()
         .unwrap();
-    let (args, _) = started_codex(out);
+    let (args, _) = started(out);
     assert!(
         !args.iter().any(|arg| arg.contains("context_window")),
         "{args:?}"
     );
+}
+
+/// What a stand-in for pi prints of how it was started.
+const PI: &str = r#"printf '%s\n' "$#" "$@"
+printf '%s\n' "$EIDOLA_LAUNCH_PI" "offline=$PI_OFFLINE" "dir=$PI_CODING_AGENT_DIR"
+test "$EIDOLA_PROXY_KEY" = test-only-credential || exit 9
+exit 37"#;
+
+#[test]
+fn pi_is_given_its_provider_by_an_extension_and_its_own_conversations() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "pi", "1.12.0", PI);
+    let own = home.path().join(".pi");
+    std::fs::create_dir(&own).unwrap();
+    let known = proxy(
+        "200 OK",
+        "",
+        r#"{"id":"fixture@mock","context_length":262144,"max_output_tokens":65536}"#,
+    );
+    let launch = |proxy: &Proxy, prompt: &[&str]| {
+        let out = launch_agent("pi", home.path(), proxy.address)
+            .env("PI_CODING_AGENT_DIR", "theirs")
+            .args(prompt)
+            .output()
+            .unwrap();
+        started(out)
+    };
+    let (args, rest) = launch(&known, &[]);
+    let extension = Path::new(&args[1]);
+    let folder = extension.parent().unwrap();
+    assert!(
+        extension.ends_with("eidola-launch/pi/eidola.ts") && extension.starts_with(home.path())
+    );
+    let options = [
+        "--extension",
+        &args[1],
+        "--session-dir",
+        &format!("{}/sessions", folder.display()),
+        "--provider",
+        "eidola-launch",
+        "--model",
+        "fixture@mock",
+    ];
+    assert_eq!(args, options);
+    // The user's own settings are used.
+    assert_eq!(rest[1..], ["offline=1", "dir=theirs"]);
+    let given: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
+    let model = |context: u64, output: u64, sent: bool| {
+        serde_json::json!([{
+            "id": "fixture@mock",
+            "name": "fixture@mock",
+            "input": ["text"],
+            "reasoning": false,
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": context,
+            "maxTokens": output,
+            "compat": {
+                "supportsMaxOutputTokens": sent,
+                "supportsLongCacheRetention": false
+            }
+        }])
+    };
+    assert_eq!(
+        given,
+        serde_json::json!({ "provider": "eidola-launch", "config": {
+            "name": "Eidola",
+            "baseUrl": format!("http://{}/v1", known.address),
+            "apiKey": "$EIDOLA_PROXY_KEY",
+            "api": "openai-responses",
+            "models": model(262_144, 65_536, true)
+        } })
+    );
+
+    // The extension is written again if it is not what this launcher gives,
+    // is the same for every session, and holds nothing of one.
+    let written = std::fs::read_to_string(extension).unwrap();
+    assert!(written.contains("registerProvider"));
+    for of_a_session in ["fixture", "127.0.0.1", KEY] {
+        assert!(!written.contains(of_a_session), "{written}");
+    }
+    std::fs::write(extension, "an older one").unwrap();
+    let unknown = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    let (_, rest) = launch(&unknown, &[]);
+    let given: serde_json::Value = serde_json::from_str(&rest[0]).unwrap();
+    // An assumed limit is not sent with a request.
+    assert_eq!(given["config"]["models"], model(128_000, 16_384, false));
+    assert_eq!(std::fs::read_to_string(extension).unwrap(), written);
+    assert_eq!(folder.read_dir().unwrap().count(), 1);
+    assert_eq!(
+        folder.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // A prompt is never an option or the name of a file to attach.
+    for (prompt, given) in [
+        ("one argument", "one argument"),
+        ("--yolo now", "--yolo now"),
+        ("@README.md is wrong", " @README.md is wrong"),
+    ] {
+        let (args, _) = launch(&known, &[&format!("--prompt={prompt}")]);
+        assert_eq!(args[..options.len()], options);
+        assert_eq!(args[options.len()..], ["--print", "--", given]);
+    }
+    assert_eq!(own.read_dir().unwrap().count(), 0);
 }
 
 /// An HTTP proxy the environment names is not given the agent's requests, and
@@ -439,7 +545,7 @@ fn codex_is_not_told_a_context_window_the_proxy_does_not_know() {
 fn an_agent_reaches_the_proxy_directly() {
     let home = tempfile::tempdir().unwrap();
     let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
-    for agent in ["codex", "opencode"] {
+    for agent in ["codex", "opencode", "pi"] {
         install(
             home.path(),
             agent,

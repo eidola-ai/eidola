@@ -9,11 +9,14 @@
 mod codex;
 mod lookup;
 mod opencode;
+mod pi;
 mod program;
 
 use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use clap::{Args, ValueEnum};
@@ -27,6 +30,7 @@ const KEY: &str = "EIDOLA_PROXY_KEY";
 enum Agent {
     Codex,
     Opencode,
+    Pi,
 }
 
 #[derive(Args)]
@@ -82,6 +86,7 @@ impl Launch {
         let mut agent = match self.agent {
             Agent::Codex => codex::program()?,
             Agent::Opencode => opencode::program()?,
+            Agent::Pi => pi::program()?,
         };
         let session = Session {
             address: self.address,
@@ -92,12 +97,28 @@ impl Launch {
         match self.agent {
             Agent::Codex => codex::configure(&mut agent, &session),
             Agent::Opencode => opencode::configure(&mut agent, &session),
+            Agent::Pi => pi::configure(&mut agent, &session)?,
         }
         reach_directly(&mut agent, self.address);
         let error = agent.exec();
         let name = agent.get_program().to_string_lossy();
         Err(format!("could not execute {name}: {error}"))
     }
+}
+
+/// The launcher's own folder for `agent`, made if it is not there. It is beside
+/// Eidola's data and not in it: no profile need be on this machine.
+fn own_folder(agent: &str) -> Result<PathBuf, String> {
+    let folder = eidola_app_core::config::default_data_dir()
+        .ok_or("could not determine the data directory for this account")?
+        .with_file_name("eidola-launch")
+        .join(agent);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|e| format!("could not create {}: {e}", folder.display()))?;
+    Ok(folder)
 }
 
 /// Have the agent connect to the proxy itself, whatever HTTP proxy its
