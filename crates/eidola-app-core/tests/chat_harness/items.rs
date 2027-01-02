@@ -162,7 +162,7 @@ impl Script {
                 continue;
             }
             let mut started = json!({"type": item["type"]});
-            for member in ["call_id", "name", "namespace"] {
+            for member in ["call_id", "name", "namespace", "phase"] {
                 if let Some(value) = item.get(member) {
                     started[member] = value.clone();
                 }

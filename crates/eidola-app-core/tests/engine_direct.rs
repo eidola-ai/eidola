@@ -181,6 +181,13 @@ const DEEPSEEK: DevModel = DevModel {
     build: node_fixture::ensure_deepseek_dev_model,
 };
 
+/// One that says what each of its messages is.
+const MUSE: DevModel = DevModel {
+    tag: "muse-dev",
+    architecture: "MuseGlimmer15Dense30B",
+    build: node_fixture::ensure_muse_dev_model,
+};
+
 /// The real node, serving a dev model under its weights hash, in process.
 struct RealNode {
     hash: &'static str,
@@ -201,6 +208,19 @@ const NODE_TOKEN: &str = "direct-engine-test-token";
 /// as its direct engine and trusts the shim's launch identity.
 fn served(
     model: &DevModel,
+) -> (
+    AppCore,
+    RealNode,
+    tinfoil_shim_mock::RunningShim,
+    tempfile::TempDir,
+) {
+    served_by(model, real_node)
+}
+
+/// [`served`], by the node that `start` gives for the model's directory and weights.
+fn served_by(
+    model: &DevModel,
+    start: impl FnOnce(&AppCore, &std::path::Path, &'static str) -> RealNode,
 ) -> (
     AppCore,
     RealNode,
@@ -241,7 +261,7 @@ fn served(
     };
     let dir = tempfile::tempdir().expect("tempdir");
     let core = core_for_shim(&dir, catalog, rows);
-    let node = real_node(&core, &weights, hash);
+    let node = start(&core, &weights, hash);
     let shim = shim(&core, &node.base_url, 0x31, 0x42);
     point_at(&core, &shim, NODE_TOKEN);
     let added = core
@@ -253,7 +273,7 @@ fn served(
 }
 
 fn real_node(core: &AppCore, dir: &std::path::Path, hash: &'static str) -> RealNode {
-    use eidola_server_engine::config::{Config, ExecutorKind, WeightsStorage, env};
+    use eidola_server_engine::config::{Config, env};
     let map: std::collections::HashMap<&str, String> = std::collections::HashMap::from([
         (env::MODEL_ID, hash.to_string()),
         (env::WEIGHTS_DIR, dir.display().to_string()),
@@ -276,14 +296,23 @@ fn real_node(core: &AppCore, dir: &std::path::Path, hash: &'static str) -> RealN
         (env::KV_HOST_BYTES, "0".into()),
     ]);
     let config = Config::from_lookup(|k| map.get(k).cloned()).expect("a valid node config");
-    let model = eidola_server_engine::model::LoadedModel::load(
+    let model = Arc::new(loaded(dir, hash));
+    let node = eidola_server_engine::start(config, model).expect("start the node");
+    serving(core, node, hash)
+}
+
+fn loaded(dir: &std::path::Path, hash: &str) -> eidola_server_engine::model::LoadedModel {
+    use eidola_server_engine::config::{ExecutorKind, WeightsStorage};
+    eidola_server_engine::model::LoadedModel::load(
         dir,
         hash,
         WeightsStorage::DevWritable,
         ExecutorKind::Cpu,
     )
-    .expect("load the dev model");
-    let node = eidola_server_engine::start(config, Arc::new(model)).expect("start the node");
+    .expect("load the dev model")
+}
+
+fn serving(core: &AppCore, node: eidola_server_engine::Node, hash: &'static str) -> RealNode {
     let listener = core
         .runtime()
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -426,4 +455,194 @@ fn the_real_node_continues_its_own_answer() {
     assert_eq!(last["status"], "incomplete", "{body}");
     assert!(!last["content"].as_str().unwrap().is_empty(), "{body}");
     assert!(whole.output_tokens.is_some_and(|n| n > 0), "{whole:?}");
+}
+
+/// The mock executor, saying the next of these ids at each step, and its last again
+/// past their end.
+struct Scripted(
+    eidola_engine::mock::MockExecutor,
+    Arc<std::sync::Mutex<Vec<u32>>>,
+);
+
+impl eidola_engine::executor::Executor for Scripted {
+    fn spec(&self) -> &eidola_engine::spec::ModelSpec {
+        self.0.spec()
+    }
+
+    fn execute(
+        &mut self,
+        step: &eidola_engine::executor::StepInput,
+    ) -> Result<eidola_engine::executor::StepOutput, eidola_engine::executor::ExecutorError> {
+        let mut out = self.0.execute(step)?;
+        let mut script = self.1.lock().unwrap();
+        for row in 0..out.num_tokens.len() {
+            let at = row * out.stride as usize;
+            for token in &mut out.tokens[at..at + out.num_tokens[row] as usize] {
+                *token = if script.len() > 1 {
+                    script.remove(0)
+                } else {
+                    script[0]
+                };
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A node that serves [`MUSE`]'s pipeline over a model that says the ids of its script.
+fn scripted_muse(
+    core: &AppCore,
+    dir: &std::path::Path,
+    hash: &'static str,
+    script: &Arc<std::sync::Mutex<Vec<u32>>>,
+) -> RealNode {
+    use eidola_engine::engine::SchedulerConfig;
+    use eidola_engine::mock::{Geometry, MockConfig, MockExecutor, mimo_like_spec};
+    use eidola_server_engine::model::Codec;
+    use eidola_server_engine::{auth, drain, http, telemetry, worker};
+    let model = Arc::new(loaded(dir, hash));
+    let Codec::Muse(tokenizer) = model.codec() else {
+        panic!("not Muse");
+    };
+    let geometry = Geometry::default()
+        .vocab(tokenizer.vocab_size() as u32)
+        .block_size(16);
+    let mut spec = mimo_like_spec(geometry.num_blocks(128), 128, 128);
+    spec.max_model_len = 1024;
+    let config = SchedulerConfig {
+        max_seqs: 4,
+        max_prefill_chunk: 256,
+        max_batched_tokens: 256,
+        eos_token_ids: tokenizer.eos_token_ids().to_vec(),
+        speculative: false,
+        ..SchedulerConfig::default()
+    };
+    let (stops, engine_stopped) = tokio::sync::oneshot::channel();
+    let said = script.clone();
+    let engine = worker::spawn(
+        move || {
+            Ok(Scripted(
+                MockExecutor::new(spec, MockConfig::default()),
+                said,
+            ))
+        },
+        config,
+        std::time::Duration::from_secs(60),
+        stops,
+    )
+    .expect("start the scripted engine");
+    let admission = worker::Admission::new(8);
+    let preparing = Arc::new(tokio::sync::Semaphore::new(4));
+    let checks = Arc::new(tokio::sync::Semaphore::new(4));
+    let drain = drain::Drain::new(admission.clone(), drain::DrainConfig::DEFAULT);
+    let state = Arc::new(http::AppState {
+        model_id: hash.into(),
+        executor: "cpu",
+        device: None,
+        max_model_len: 1024,
+        model,
+        token: auth::CallerTokens::new(NODE_TOKEN.into(), "GATEWAY_TOKEN").unwrap(),
+        salts: eidola_engine::secret::SaltDeriver::new(),
+        engine: engine.clone(),
+        admission: admission.clone(),
+        preparing: preparing.clone(),
+        checks: checks.clone(),
+        drain: drain.clone(),
+        body_read_deadline: http::BODY_READ_DEADLINE,
+        overloaded: Default::default(),
+        failed: Default::default(),
+        streams_failed: Default::default(),
+    });
+    let node = eidola_server_engine::Node {
+        telemetry: telemetry::Source::new(&state),
+        router: http::router(state),
+        engine,
+        admission,
+        preparing,
+        checks,
+        drain,
+        weights_hash: hash.into(),
+        engine_stopped,
+    };
+    serving(core, node, hash)
+}
+
+/// **Muse's answer, cut in what it says on the way, goes on as the message it was**: the
+/// node says so as the message starts, the app keeps it in the space and sends it back,
+/// and the model ends that message and writes its answer. Its participant is set not to
+/// reason, which the model cannot do and its node refuses: it is asked for its least.
+#[test]
+fn muses_answer_cut_on_the_way_goes_on_in_its_phase() {
+    let script = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (core, node, _shim, _dir) = served_by(&MUSE, |core, dir, hash| {
+        let model = loaded(dir, hash);
+        let eidola_server_engine::model::Codec::Muse(tokenizer) = model.codec() else {
+            panic!("not Muse");
+        };
+        let ids = tokenizer
+            .encode(
+                " to=commentary<|message|>I will look at the tables, and at \
+                 those of the harbour.<|eom|><|start|>assistant to=user<|message|>\
+                 High at noon.<|eot|>",
+            )
+            .unwrap();
+        assert!((17..32).contains(&ids.len()), "two answers: {}", ids.len());
+        *script.lock().unwrap() = ids;
+        scripted_muse(core, dir, hash, &script)
+    });
+    let rt = core.runtime();
+    let rest = script.lock().unwrap().split_off(16);
+    let question = rt
+        .block_on(core.post_reply("When is high tide?".into(), None, None))
+        .expect("post");
+    let space = question.space_id;
+    let agent = rt
+        .block_on(core.add_space_participant(
+            space.clone(),
+            eidola_app_core::NewParticipant {
+                label: "Ada".into(),
+                model_ref: Some(format!("{}@{ENGINE_ID}", MUSE.tag)),
+                system_prompt: None,
+                notify_policy: "explicit".into(),
+                reasoning_effort: Some(eidola_app_core::ReasoningEffort::None),
+            },
+        ))
+        .expect("an agent")
+        .id;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cut = rt
+        .block_on(core.respond_stream_as(space, agent, question.action_id, tx))
+        .expect("the node answers");
+    assert!(cut.truncated && cut.continuable, "{cut:?}");
+    assert!(cut.content.starts_with("I will look"), "{cut:?}");
+
+    *script.lock().unwrap() = rest;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let whole = rt
+        .block_on(core.continue_stream(cut.response_action_id.unwrap(), tx))
+        .expect("the same node goes on with it");
+    assert!(!whole.truncated, "{whole:?}");
+    assert_eq!(
+        whole.content,
+        "I will look at the tables, and at those of the harbour.High at noon."
+    );
+    let rows = rt.block_on(core.list_requests(10, 0)).expect("the Record");
+    let sent: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| row.path == chat_harness::items::PATH)
+        .map(|row| {
+            assert_eq!(row.response_status, Some(200));
+            let detail = rt.block_on(core.request_detail(row.id.clone())).unwrap();
+            serde_json::from_slice(&detail.unwrap().request_body.expect("a body")).unwrap()
+        })
+        .collect();
+    assert_eq!(sent.len(), 2);
+    for body in &sent {
+        assert_eq!(body["model"], node.hash);
+        assert_eq!(body["reasoning_effort"], "low", "{body}");
+    }
+    let last = sent[0]["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["phase"], "commentary", "{last}");
+    assert_eq!(last["status"], "incomplete", "{last}");
+    assert_eq!(last["content"], cut.content, "{last}");
 }

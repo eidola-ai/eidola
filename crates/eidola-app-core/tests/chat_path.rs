@@ -12501,6 +12501,48 @@ fn a_lost_answer_goes_on_from_its_last_text() {
     }
 }
 
+/// **A message said on the way to the answer is sent back as that** where its
+/// stream was lost before it ended, so that the model goes on with the message it
+/// was writing. The one after it is the answer's own.
+#[test]
+fn a_message_whose_stream_is_lost_is_sent_back_in_its_phase() {
+    use chat_harness::items::Cut;
+    let phased = |text: &str, phase: &str| {
+        let mut item = said(text);
+        item["phase"] = phase.into();
+        item
+    };
+    for (at, arrived) in [
+        (HALF_TEXT, "Let me "),
+        (ALL_TEXT, "Let me look at"),
+        (TEXT_DONE, "Let me look at"),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = losing(
+                vec![
+                    items_answer(vec![phased("Let me look at", "commentary")]),
+                    items_answer(vec![
+                        phased(" the tables. ", "commentary"),
+                        phased("High at noon.", "final_answer"),
+                    ]),
+                ],
+                &[(at, Cut::Abort)],
+                MockConfig::default(),
+            );
+            let (result, content, _) = ladder_turn(&core, "When is high tide?");
+            let result = result.expect("an answer");
+            let whole = format!("{arrived} the tables. High at noon.");
+            assert_eq!(result.content, whole);
+            assert_eq!(content, whole);
+            let mut sent = begun_message(arrived);
+            sent["phase"] = "commentary".into();
+            assert_eq!(last_sent(&mock)[1], sent);
+            assert_eq!(spends(&mock), 2);
+            assert_settled(&core);
+        });
+    }
+}
+
 /// **What a lost answer generated is estimated from its text**, and not taken
 /// for its whole ceiling: the next request asks for what is left of the
 /// model's limit, and never for more than is left of its window.
@@ -13969,6 +14011,50 @@ fn a_participants_reasoning_is_sent_to_a_model_whose_prompt_format_is_known() {
         assert!(bodies[0].get("reasoning_effort").is_none(), "none set");
         assert_eq!(bodies[1]["reasoning_effort"], "low");
         assert!(bodies[2].get("reasoning_effort").is_none(), "the default");
+    });
+}
+
+/// **A participant set not to reason, whose model always does, asks it for the
+/// least it has**: its gateway refuses `none`. In a continuation of its reasoning
+/// too, which is then asked for as it was begun.
+#[test]
+fn a_model_that_always_reasons_is_asked_for_its_least_in_place_of_none() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ContinueAfterLength {
+                cut: Cut::Reasoning,
+                again: false,
+            },
+            declared_architecture: Some("MuseGlimmer15Dense30B"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let space = core
+            .runtime()
+            .block_on(core.post_reply("Set up.".into(), None, None))
+            .expect("post")
+            .space_id;
+        let agent = add_model_agent(&core, &space, "Ada", "explicit");
+        let none = eidola_app_core::ReasoningEffort::None;
+        set_reasoning(&core, &space, &agent, Some(none));
+        core.runtime()
+            .block_on(answer_as(&core, &space, &agent, "How do tides work?"));
+        let cut = core
+            .runtime()
+            .block_on(core.get_space_tree(space.clone()))
+            .expect("tree")
+            .pop()
+            .expect("the cut-off answer")
+            .action_id;
+        core.runtime()
+            .block_on(core.continue_answer(cut))
+            .expect("continued");
+        let bodies = mock.chat_bodies();
+        assert!(bodies.len() >= 2, "{bodies:?}");
+        for body in &bodies {
+            assert_eq!(body["reasoning_effort"], "low", "{body}");
+        }
+        assert_eq!(mock.hold_mismatches(), 0);
     });
 }
 
