@@ -3843,6 +3843,9 @@ impl Inner {
                 let database = self.files.open_database(&self.data_dir).await?;
                 self.forget_other_domains_cache_keys(&database).await;
                 self.sweep_pristine_spaces(&database).await;
+                #[cfg(feature = "desktop")]
+                local_models::sweep_partial_downloads(&local_models::models_dir(&self.data_dir))
+                    .await;
                 if let Ok(conn) = db::connect(&database).await {
                     self.refresh_registry(&conn).await;
                 }

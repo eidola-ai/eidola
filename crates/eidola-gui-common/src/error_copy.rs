@@ -288,6 +288,20 @@ fn local_model_parts(failure: &LocalModelFailure, tag: &str) -> ErrorCopy {
         F::DownloadStalled { seconds } => {
             plain(msg_in::backends_local_failure_stalled(tag, *seconds as i64))
         }
+        F::DownloadPartRefused { file_name, status } => plain(
+            msg_in::backends_local_failure_part_refused(tag, status.to_string(), file_name.clone()),
+        ),
+        F::DownloadPartWrong { file_name } => plain(msg_in::backends_local_failure_part_wrong(
+            tag,
+            file_name.clone(),
+        )),
+        F::DownloadTooLarge { needed, available } => {
+            plain(msg_in::backends_local_failure_disk_space(
+                tag,
+                rules::bytes(tag, *needed, ByteUnits::Decimal),
+                rules::bytes(tag, *available, ByteUnits::Decimal),
+            ))
+        }
         F::DownloadNotSaved { detail, .. } => {
             detailed(msg_in::backends_local_failure_save(tag), detail)
         }

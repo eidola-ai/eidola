@@ -123,18 +123,24 @@ impl Drop for Adding {
     }
 }
 
-/// The row a finished download adds: the store's file, its hash as it
-/// streamed, and the name its header gives.
+/// The row a finished download adds: the store's file at `locator` (a split
+/// model's first part, its others beside it), its hash as it streamed, and the
+/// name its header gives.
 pub(super) async fn add_downloaded_row(
     conn: &turso::Connection,
     dir: &Path,
-    file_name: &str,
+    locator: &str,
     slug: &str,
     entry: &DownloadEntry,
     sha256: String,
 ) -> Result<(), AppError> {
-    let path = dir.join(file_name);
-    let parts = vec![path.clone()];
+    let spec = LocalModelSpec {
+        source: LocalModelSource::Download,
+        root: Some(dir.display().to_string()),
+        locator: locator.to_string(),
+    };
+    let parts =
+        detect::expected_parts(&spec).map_err(|message| AppError::LocalModel { message })?;
     let (stat, name) = tokio::task::spawn_blocking(move || {
         let stat = detect::stat(&parts);
         let name = crate::local_models::gguf::read_file(&parts[0])
@@ -155,11 +161,7 @@ pub(super) async fn add_downloaded_row(
         &LocalModelRow {
             slug: slug.to_string(),
             display_name: name.unwrap_or_else(|| entry.display_name.clone()),
-            spec: LocalModelSpec {
-                source: LocalModelSource::Download,
-                root: Some(dir.display().to_string()),
-                locator: file_name.to_string(),
-            },
+            spec,
             accepted: Observation { stat, sha256 },
             seen: None,
             source_url: Some(entry.source_url.clone()),

@@ -16,6 +16,9 @@ pub(crate) const MAGIC: &[u8; 4] = b"GGUF";
 
 /// How much of a header the reader may consume.
 const MAX_HEADER_BYTES: u64 = 4 << 20;
+/// How much of a header [`read_split`] may consume: a split set's keys are
+/// written last, after the vocabulary.
+const MAX_SPLIT_HEADER_BYTES: u64 = 128 << 20;
 /// How many metadata keys it may walk.
 const MAX_KEYS: u64 = 256;
 /// The longest string it will hold.
@@ -69,27 +72,7 @@ pub(crate) fn read_file(path: &std::path::Path) -> Option<GgufInfo> {
 /// magic, an unknown version); a header cut short or past the bounds above
 /// answers what it had read by then.
 pub(crate) fn read_info(reader: impl Read) -> io::Result<GgufInfo> {
-    let mut r = Bounded {
-        inner: reader,
-        left: MAX_HEADER_BYTES,
-    };
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not a GGUF file",
-        ));
-    }
-    let version = r.u32()?;
-    if !(2..=3).contains(&version) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported GGUF version {version}"),
-        ));
-    }
-    let _tensors = r.u64()?;
-    let keys = r.u64()?;
+    let (mut r, keys) = Bounded::open(reader, MAX_HEADER_BYTES)?;
     let mut info = GgufInfo::default();
     for _ in 0..keys.min(MAX_KEYS) {
         let Ok(key) = r.string() else { break };
@@ -119,6 +102,32 @@ pub(crate) fn read_info(reader: impl Read) -> io::Result<GgufInfo> {
         }
     }
     Ok(info)
+}
+
+/// Which part of a split set the file at `path` says it is: its number, from
+/// 1, and how many there are. `None` where it cannot be read, is not GGUF, or
+/// says neither.
+pub(crate) fn read_split(path: &std::path::Path) -> Option<(u64, u64)> {
+    let file = std::fs::File::open(path).ok()?;
+    split_of(io::BufReader::new(file)).ok()?
+}
+
+fn split_of(reader: impl Read) -> io::Result<Option<(u64, u64)>> {
+    let (mut r, keys) = Bounded::open(reader, MAX_SPLIT_HEADER_BYTES)?;
+    let (mut number, mut count) = (None, None);
+    for _ in 0..keys {
+        let key = r.string()?;
+        let kind = r.u32()?;
+        match key.as_str() {
+            "split.no" => number = r.number(kind)?,
+            "split.count" => count = r.number(kind)?,
+            _ => r.skip_value(kind)?,
+        }
+        if let (Some(number), Some(count)) = (number, count) {
+            return Ok(Some((number.saturating_add(1), count)));
+        }
+    }
+    Ok(None)
 }
 
 const U8: u32 = 0;
@@ -198,6 +207,30 @@ impl<R: Read> Read for Bounded<R> {
 }
 
 impl<R: Read> Bounded<R> {
+    /// The reader past a GGUF file's fixed head, and how many metadata keys
+    /// follow.
+    fn open(inner: R, left: u64) -> io::Result<(Self, u64)> {
+        let mut r = Bounded { inner, left };
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a GGUF file",
+            ));
+        }
+        let version = r.u32()?;
+        if !(2..=3).contains(&version) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported GGUF version {version}"),
+            ));
+        }
+        let _tensors = r.u64()?;
+        let keys = r.u64()?;
+        Ok((r, keys))
+    }
+
     fn u32(&mut self) -> io::Result<u32> {
         let mut b = [0u8; 4];
         self.read_exact(&mut b)?;
@@ -421,6 +454,30 @@ mod tests {
             read_info(&bytes[..]).unwrap().architecture.as_deref(),
             Some("llama")
         );
+    }
+
+    /// A splitter writes a part's keys after the vocabulary, and a later
+    /// part carries nothing else.
+    #[test]
+    fn a_split_part_says_which_it_is() {
+        use TestValue::{Str, Strings, U32};
+        let of = |entries: &[(&str, TestValue)]| split_of(&header_for_test(entries)[..]).unwrap();
+        assert_eq!(
+            of(&[
+                ("general.architecture", Str("llama")),
+                ("tokenizer.ggml.tokens", Strings(&["x", "yy"])),
+                ("split.no", U32(0)),
+                ("split.count", U32(3)),
+            ]),
+            Some((1, 3))
+        );
+        assert_eq!(
+            of(&[("split.count", U32(3)), ("split.no", U32(2))]),
+            Some((3, 3))
+        );
+        assert_eq!(of(&[("split.no", U32(2))]), None);
+        assert_eq!(of(&[("general.architecture", Str("llama"))]), None);
+        assert!(split_of(&b"<html>"[..]).is_err());
     }
 
     /// Arrays nested as deep as the byte bound allows end the walk instead
