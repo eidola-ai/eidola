@@ -56,9 +56,9 @@ pub fn chunkings<D: MuseDevice + 'static>(make: &dyn Fn() -> D, path: Path, k: u
 pub fn hits_and_pressure<D: MuseDevice + 'static>(make: &dyn Fn() -> D, path: Path, k: u32) -> u64 {
     let _guard = super::memlock_guard();
     let mut rungs = 0;
-    for host_blocks in [0, 96] {
+    for (host_blocks, window_host_blocks) in [(0, 0), (96, 72)] {
         let mut cfg = config(44 + 2 * k, 40 + 2 * k, k);
-        cfg.host_blocks = host_blocks;
+        (cfg.host_blocks, cfg.window_host_blocks) = (host_blocks, window_host_blocks);
         let mut h = Harness::new(make(), cfg, path, 5);
         let mut rng = TestRng(7);
         let shared = rng.tokens(22, VOCAB);
@@ -172,7 +172,8 @@ pub fn stepped<D: MuseDevice + 'static>(make: &dyn Fn() -> D, path: Path) -> u64
     let _guard = super::memlock_guard();
     let steps = DraftSteps::parse("7:2-4,3:6-9,0").expect("steps");
     let mut cfg = config(40, 40, steps.widest());
-    (cfg.host_blocks, cfg.draft_steps) = (128, Some(steps));
+    (cfg.host_blocks, cfg.window_host_blocks) = (128, 96);
+    cfg.draft_steps = Some(steps);
     let mut h = Harness::new(make(), cfg, path, 7);
     let mut rng = TestRng(44);
     let (mut id, mut changes, mut last) = (0, 0, 7);

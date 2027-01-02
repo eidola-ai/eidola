@@ -520,6 +520,41 @@ mod tests {
         }
     }
 
+    /// The largest step a node is sized for, 128 sequences of a million positions that
+    /// fill 2,048 rows, has tables within what the shared sizing counts for them: the
+    /// fixed one's and the eager one's, each grown to a power of two beside the one it
+    /// replaces.
+    #[test]
+    fn the_largest_steps_tables_are_within_the_sizings_bound() {
+        use eidola_common::engine_deployment::SHARED_WINDOWS_TABLE_BYTES;
+        let (seats, rows, len) = (128, 16, 1 << 20);
+        let mut t = Table::default();
+        for (kind, pages) in [
+            (AttentionKind::Full, len / 128),
+            (AttentionKind::Sliding { window: WINDOW }, len / 128),
+            // The drafter's, whose rows see what the sliding layers' do.
+            (AttentionKind::Sliding { window: WINDOW }, len / 128),
+        ] {
+            let g = AttnGeometry {
+                page_size: 128,
+                partial_rows: u32::MAX,
+                ..geometry((kind, None))
+            };
+            let requests = (0..seats)
+                .map(|i| g.request(i * rows, rows, len - rows, len, |p| 1 + i * pages + p))
+                .collect();
+            let a = AttnRows {
+                requests,
+                ..AttnRows::default()
+            };
+            let _ = t.attention(&a, &g, None).expect("a table");
+        }
+        let words = t.0.len();
+        assert!(words > (seats * len / 128) as usize, "every page is listed");
+        let grown = 4 * words.next_power_of_two() as u64;
+        assert!(3 * grown < SHARED_WINDOWS_TABLE_BYTES, "{words} words");
+    }
+
     /// Requests of `(rows, first position)` each, every one with pages of its own.
     fn requests(g: &AttnGeometry, of: &[(u32, u32)]) -> Vec<AttnRequest> {
         let mut q = 0;

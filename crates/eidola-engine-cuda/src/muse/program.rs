@@ -85,7 +85,7 @@ pub(super) struct Scratch {
     pub draft: Option<DraftScratch>,
     held: Vec<Alloc>,
     /// Every query head's sink, `-inf`: the model has none.
-    pub sink: Alloc,
+    sink: Option<Alloc>,
 }
 
 impl Scratch {
@@ -98,12 +98,58 @@ impl Scratch {
         caps: Caps,
     ) -> Result<Scratch> {
         let mut held = Vec::new();
-        let mut get = |bytes: usize| -> Result<u64> {
-            let a = Alloc::new(dev, bytes)?;
-            let at = a.addr;
-            held.push(a);
-            Ok(at)
-        };
+        let mut scratch = Self::lay(
+            &mut |bytes| {
+                let a = Alloc::new(dev, bytes)?;
+                let at = a.addr;
+                held.push(a);
+                Ok(at)
+            },
+            d,
+            drafter,
+            n,
+            caps,
+        )?;
+        scratch.held = held;
+        let heads = Self::widest_heads(d, drafter);
+        let sink = Alloc::new(dev, heads * 4)?;
+        let none: Vec<u8> = (0..heads)
+            .flat_map(|_| f32::NEG_INFINITY.to_le_bytes())
+            .collect();
+        // SAFETY: the allocation above, of as many bytes.
+        unsafe { dev.upload(sink.addr, &none)? };
+        scratch.sink = Some(sink);
+        Ok(scratch)
+    }
+
+    /// The bytes [`Self::new`] allocates for a step's rows, and the sinks'.
+    pub fn bytes(d: &Dims, drafter: Option<&DraftDims>, n: u32, caps: Caps) -> Result<u64> {
+        let mut sum = Self::widest_heads(d, drafter) as u64 * 4;
+        Self::lay(
+            &mut |bytes| {
+                sum += bytes.max(8) as u64;
+                Ok(0)
+            },
+            d,
+            drafter,
+            n,
+            caps,
+        )?;
+        Ok(sum)
+    }
+
+    fn widest_heads(d: &Dims, drafter: Option<&DraftDims>) -> usize {
+        d.q_heads.max(drafter.map_or(0, |d| d.q_heads)) as usize
+    }
+
+    /// Each buffer where `get` puts it, holding nothing.
+    fn lay(
+        get: &mut dyn FnMut(usize) -> Result<u64>,
+        d: &Dims,
+        drafter: Option<&DraftDims>,
+        n: u32,
+        caps: Caps,
+    ) -> Result<Scratch> {
         let of = |w: u32| w as usize;
         let t = caps.rows;
         // The drafter's rows run in the same buffers.
@@ -116,14 +162,8 @@ impl Scratch {
         let kw = widest(d.kv_width(), |d| d.kv_heads * HEAD_DIM);
         let quantised = d.hidden.max(d.inner);
         let heads = (HEAD_ROWS as usize).min(caps.head_rows());
-        let heads_wide = qw / of(HEAD_DIM);
+        let heads_wide = Self::widest_heads(d, drafter);
         let partials = caps.partial_rows * heads_wide;
-        let sink = Alloc::new(dev, heads_wide * 4)?;
-        let none: Vec<u8> = (0..heads_wide)
-            .flat_map(|_| f32::NEG_INFINITY.to_le_bytes())
-            .collect();
-        // SAFETY: the allocation above, of as many bytes.
-        unsafe { dev.upload(sink.addr, &none)? };
         Ok(Scratch {
             caps,
             h: get(t * hidden * 2)?,
@@ -146,11 +186,16 @@ impl Scratch {
             scores: get(t * heads_wide * caps.keys * 4)?,
             readback: get((1 + caps.heads + caps.lanes * caps.width) * 4)?,
             draft: drafter
-                .map(|d| DraftScratch::new(&mut get, (d, n32(hidden)), t, (caps.lanes, caps.width)))
+                .map(|d| DraftScratch::new(get, (d, n32(hidden)), t, (caps.lanes, caps.width)))
                 .transpose()?,
-            held,
-            sink,
+            held: Vec::new(),
+            sink: None,
         })
+    }
+
+    /// The address of the heads' sinks.
+    pub fn sink(&self) -> u64 {
+        self.sink.as_ref().map_or(0, |a| a.addr)
     }
 
     /// Everything a step's rows leave data in.
@@ -611,7 +656,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
                 num_kv_heads: g.kv_heads,
                 page_size: g.page_size,
                 window_left: g.window_left(),
-                sink: s.sink.addr,
+                sink: s.sink(),
             },
             num_qo_heads: of.q_heads,
             q: s.q,

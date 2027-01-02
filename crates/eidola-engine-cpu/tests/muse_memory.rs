@@ -57,7 +57,7 @@ fn the_host_tier_round_trips_every_group() {
     let g = SamplingParams::greedy();
     for rig in rigs() {
         let mut cfg = exec_config(30, 22);
-        cfg.host_blocks = 64;
+        (cfg.host_blocks, cfg.window_host_blocks) = (64, 48);
         let mut h = rig.harness(cfg, chunked(16));
         let mut rng = TestRng(3);
         let first = rng.tokens(33, VOCAB);
@@ -111,7 +111,7 @@ fn a_randomized_workload_keeps_every_invariant() {
         let rig = &rigs[seed as usize];
         let mut cfg = exec_config(40 + seed as u32 * 4, 20 + seed as u32 * 2);
         if seed % 4 >= 2 {
-            cfg.host_blocks = 48;
+            (cfg.host_blocks, cfg.window_host_blocks) = (48, 40);
         }
         let mut h = rig.harness(cfg, chunked(1 + seed as u32 * 3));
         let mut rng = TestRng(seed + 1000);

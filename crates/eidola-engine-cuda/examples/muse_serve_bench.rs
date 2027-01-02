@@ -441,6 +441,7 @@ fn serve<D: MuseDevice>(o: &Options, dev: D, mut levels: Vec<Level>) -> Res<()> 
         num_blocks: blocks,
         window_blocks: o.number("window-blocks", blocks)?,
         host_blocks: 0,
+        window_host_blocks: 0,
         num_state_slots: seats,
         max_model_len: max_len,
         buckets,

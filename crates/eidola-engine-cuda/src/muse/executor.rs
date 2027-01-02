@@ -30,7 +30,9 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, DraftSteps, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK,
 };
-use eidola_engine_model::muse::{LayerKind, MuseDrafter, MuseModel, WeightFormat};
+use eidola_engine_model::muse::{
+    DrafterConfig, LayerKind, MuseConfig, MuseDrafter, MuseModel, WeightFormat,
+};
 
 use super::HEAD_DIM;
 use super::abi::PathSeq;
@@ -81,8 +83,11 @@ pub struct MuseCudaExecutorConfig {
     /// Physical blocks of the sliding group, and of the drafter's when drafting, including
     /// the null block 0.
     pub window_blocks: u32,
-    /// Host-tier blocks per group, including the null block 0; 0 for none.
+    /// Host-tier blocks of the global group, including the null block 0; 0 for none.
     pub host_blocks: u32,
+    /// Host-tier blocks of the sliding group, and of the drafter's when drafting, including
+    /// the null block 0; 0 for none.
+    pub window_host_blocks: u32,
     pub num_state_slots: u32,
     pub max_model_len: u32,
     pub buckets: Vec<Bucket>,
@@ -125,6 +130,41 @@ struct Dims {
 }
 
 impl Dims {
+    fn of(c: &MuseConfig) -> Result<Dims> {
+        let a = &c.attention;
+        let of = |x: usize| narrow(x, "a model dimension");
+        let mut layers = [0u32; 2];
+        let layer_kv = (c.layers.iter())
+            .map(|l| {
+                let g = match l.kind {
+                    LayerKind::Global => GLOBAL,
+                    LayerKind::Sliding => SLIDING,
+                };
+                layers[g] += 1;
+                (g, layers[g] - 1)
+            })
+            .collect();
+        Ok(Dims {
+            hidden: of(c.hidden_size)?,
+            inner: of(c.intermediate_size)?,
+            vocab: of(c.vocab_size)?,
+            q_heads: of(a.num_q_heads)?,
+            kv_heads: of(a.num_kv_heads)?,
+            eps: c.rms_norm_eps,
+            post_eps: c.post_norm_eps,
+            qk_scale: c.qk_scale,
+            scale: a.softmax_scale,
+            output_multiplier: c.output_multiplier,
+            logit_cap: c.logit_cap,
+            layer_kv,
+        })
+    }
+
+    /// Layers whose KV is in group `g`.
+    fn layers_in(&self, g: usize) -> usize {
+        self.layer_kv.iter().filter(|(of, _)| *of == g).count()
+    }
+
     fn q_width(&self) -> u32 {
         self.q_heads * HEAD_DIM
     }
@@ -228,6 +268,27 @@ impl Row {
 
 // ---- construction ----
 
+/// Device bytes of a step's working memory for the configuration, which needs no device:
+/// what [`MuseCudaExecutor::new`] allocates beside the weights, the KV pools and the steps'
+/// tables. `drafter` is read if the configuration drafts.
+pub fn scratch_bytes(
+    model: &MuseConfig,
+    drafter: Option<&DrafterConfig>,
+    cfg: &MuseCudaExecutorConfig,
+    profile: QwenProfile,
+) -> Result<u64> {
+    let window = narrow(model.attention.window, "the window")?;
+    let drafter = (drafter.filter(|_| cfg.draft_tokens > 0))
+        .map(|d| DraftDims::of(d, model, cfg.sampleable_vocab_size))
+        .transpose()?;
+    Scratch::bytes(
+        &Dims::of(model)?,
+        drafter.as_ref(),
+        cfg.sampleable_vocab_size,
+        capacities(cfg, window, profile),
+    )
+}
+
 impl<D: MuseDevice> MuseCudaExecutor<D> {
     /// An executor over `model` on `dev`, and over `drafter` if the configuration drafts.
     /// Refuses a configuration the kernels cannot run.
@@ -244,36 +305,13 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
             return Err(refuse(format!("{k} drafts a step without a block of them")));
         }
         let draft_dims = drafter
-            .map(|d| DraftDims::of(d, model, cfg.sampleable_vocab_size))
+            .map(|d| DraftDims::of(d.config(), model.config(), cfg.sampleable_vocab_size))
             .transpose()?;
         let c = model.config();
         let a = &c.attention;
         let of = |x: usize| narrow(x, "a model dimension");
-        let mut layers = [0u32; 2];
-        let layer_kv = (c.layers.iter())
-            .map(|l| {
-                let g = match l.kind {
-                    LayerKind::Global => GLOBAL,
-                    LayerKind::Sliding => SLIDING,
-                };
-                layers[g] += 1;
-                (g, layers[g] - 1)
-            })
-            .collect();
-        let dims = Dims {
-            hidden: of(c.hidden_size)?,
-            inner: of(c.intermediate_size)?,
-            vocab: of(c.vocab_size)?,
-            q_heads: of(a.num_q_heads)?,
-            kv_heads: of(a.num_kv_heads)?,
-            eps: c.rms_norm_eps,
-            post_eps: c.post_norm_eps,
-            qk_scale: c.qk_scale,
-            scale: a.softmax_scale,
-            output_multiplier: c.output_multiplier,
-            logit_cap: c.logit_cap,
-            layer_kv,
-        };
+        let dims = Dims::of(c)?;
+        let layers = [GLOBAL, SLIDING].map(|g| n32(dims.layers_in(g)));
         let window = of(a.window)?;
         if let Some(keys) = cfg.window_split
             && (keys == 0
@@ -286,7 +324,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
             )));
         }
         let a_kv_heads = dims.kv_heads;
-        let group = |name: String, attention, layers: u32, blocks: u32| KvGroupSpec {
+        let group = |name: String, attention, layers: u32| KvGroupSpec {
             name,
             role: KvRole::Target,
             attention,
@@ -294,26 +332,22 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
             num_kv_heads: a_kv_heads,
             head_dim_qk: HEAD_DIM,
             head_dim_v: HEAD_DIM,
-            num_blocks: blocks,
-            host_blocks: cfg.host_blocks,
+            num_blocks: match attention {
+                AttentionKind::Full => cfg.num_blocks,
+                AttentionKind::Sliding { .. } => cfg.window_blocks,
+            },
+            host_blocks: match attention {
+                AttentionKind::Full => cfg.host_blocks,
+                AttentionKind::Sliding { .. } => cfg.window_host_blocks,
+            },
             ratio: 1,
             device: 0,
             coverage: Coverage::All,
         };
         let sliding = AttentionKind::Sliding { window };
         let mut kv_groups = vec![
-            group(
-                "global".into(),
-                AttentionKind::Full,
-                layers[GLOBAL],
-                cfg.num_blocks,
-            ),
-            group(
-                format!("sliding-{window}"),
-                sliding,
-                layers[SLIDING],
-                cfg.window_blocks,
-            ),
+            group("global".into(), AttentionKind::Full, layers[GLOBAL]),
+            group(format!("sliding-{window}"), sliding, layers[SLIDING]),
         ];
         if let Some(d) = drafter {
             let d = d.config();
@@ -323,7 +357,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
             kv_groups.push(KvGroupSpec {
                 role: KvRole::Drafter,
                 num_kv_heads: of(d.attention.num_kv_heads)?,
-                ..group("drafter".into(), kind, of_layers, cfg.window_blocks)
+                ..group("drafter".into(), kind, of_layers)
             });
         }
         let spec = ModelSpec {
@@ -344,7 +378,7 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
         // A draft block runs up to 15 positions past the sequence.
         let positions = cfg.max_model_len + BLOCK_ROWS;
         let weights = DevWeights::load(&dev, model, drafter, positions)?;
-        let caps = Self::capacities(&cfg, window, dev.profile());
+        let caps = capacities(&cfg, window, dev.profile());
         let (mut kv, mut geometry) = (Vec::new(), Vec::new());
         for (i, g) in spec.kv_groups.iter().enumerate() {
             let plane = cfg.block_size * g.num_kv_heads * HEAD_DIM;
@@ -409,41 +443,6 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
         };
         ex.prepare_rungs(graphs == CudaGraphs::On)?;
         Ok(ex)
-    }
-
-    /// What the scratch holds: the largest bucket's tokens, its rows' logits, and with
-    /// drafting a block a row.
-    fn capacities(cfg: &MuseCudaExecutorConfig, window: u32, profile: QwenProfile) -> Caps {
-        let most = |f: fn(&Bucket) -> u32| cfg.buckets.iter().map(f).max().unwrap_or(1) as usize;
-        let (seqs, tokens) = (most(|b| b.max_seqs), most(|b| b.max_tokens));
-        let fast = profile == QwenProfile::Fast;
-        let mut chunks = cfg.max_model_len.div_ceil(SPLIT_KEYS);
-        if let Some(keys) = cfg.window_split {
-            chunks = chunks.max(most_window_chunks(window, keys));
-        }
-        let chunks = chunks as usize;
-        let width = cfg.draft_tokens as usize;
-        let lanes = if width > 0 { seqs } else { 0 };
-        // A row's drafts are tokens of its step.
-        let heads = (seqs * (1 + width)).min(tokens).max(seqs);
-        Caps {
-            rows: tokens.max(seqs).max(lanes * BLOCK_ROWS as usize),
-            heads,
-            lanes,
-            width,
-            // A decode rung's rows at the longest position go in one pass; a prefill's
-            // in as many as they need.
-            partial_rows: if fast {
-                (heads * chunks).max(MIN_PARTIAL_ROWS)
-            } else {
-                0
-            },
-            keys: if fast {
-                0
-            } else {
-                cfg.max_model_len as usize + lanes.min(1) * BLOCK_ROWS as usize
-            },
-        }
     }
 
     /// Lays out every rung and, with graphs on, captures each: run directly over an
@@ -514,6 +513,16 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
         self.steps
     }
 
+    /// Device bytes of every KV pool, pad blocks included.
+    pub fn pool_bytes(&self) -> u64 {
+        self.pools.kv.iter().map(|p| p.data.bytes as u64).sum()
+    }
+
+    /// Device bytes of the weights and the rotation tables.
+    pub fn weight_bytes(&self) -> u64 {
+        self.weights.bytes as u64
+    }
+
     /// Steps run by each path so far.
     pub fn decode_stats(&self) -> DecodeStats {
         self.stats
@@ -554,6 +563,41 @@ impl<D: MuseDevice> MuseCudaExecutor<D> {
 
 /// Partial rows the fast profile's scratch holds at least.
 const MIN_PARTIAL_ROWS: usize = 16_384;
+
+/// What the scratch holds: the largest bucket's tokens, its rows' logits, and with
+/// drafting a block a row.
+fn capacities(cfg: &MuseCudaExecutorConfig, window: u32, profile: QwenProfile) -> Caps {
+    let most = |f: fn(&Bucket) -> u32| cfg.buckets.iter().map(f).max().unwrap_or(1) as usize;
+    let (seqs, tokens) = (most(|b| b.max_seqs), most(|b| b.max_tokens));
+    let fast = profile == QwenProfile::Fast;
+    let mut chunks = cfg.max_model_len.div_ceil(SPLIT_KEYS);
+    if let Some(keys) = cfg.window_split {
+        chunks = chunks.max(most_window_chunks(window, keys));
+    }
+    let chunks = chunks as usize;
+    let width = cfg.draft_tokens as usize;
+    let lanes = if width > 0 { seqs } else { 0 };
+    // A row's drafts are tokens of its step.
+    let heads = (seqs * (1 + width)).min(tokens).max(seqs);
+    Caps {
+        rows: tokens.max(seqs).max(lanes * BLOCK_ROWS as usize),
+        heads,
+        lanes,
+        width,
+        // A decode rung's rows at the longest position go in one pass; a prefill's
+        // in as many as they need.
+        partial_rows: if fast {
+            (heads * chunks).max(MIN_PARTIAL_ROWS)
+        } else {
+            0
+        },
+        keys: if fast {
+            0
+        } else {
+            cfg.max_model_len as usize + lanes.min(1) * BLOCK_ROWS as usize
+        },
+    }
+}
 
 // ---- a step ----
 
