@@ -363,8 +363,7 @@ fn a_given_replay_is_the_sampled_ids() {
                     .continued
             })
             .count();
-        let continues = model.codec().format().continues_messages();
-        assert_eq!(cuts > 10, continues, "{}: {cuts} cuts continue", dev.id);
+        assert!(cuts > 10, "{}: {cuts} cuts continue", dev.id);
         eprintln!(
             "{}: {cuts} cuts continue, {with_lengths} with lengths, {kept} kept, of {}",
             dev.id,

@@ -33,9 +33,20 @@
 //! `</think>` is minijinja's: content whose parts spell `</think>` only across
 //! a boundary between two of them takes another branch marked than plain, and
 //! the render is refused rather than told apart wrongly.
+//!
+//! # Continuing an answer that was cut off
+//!
+//! The template trims an assistant message and closes it, so it cannot write
+//! one that is to go on. [`ChatTemplate::render_continued`] gives the template
+//! only the messages before it, with the generation prompt, which is the prompt
+//! the answer was given to; then it writes what the model wrote after that, its
+//! whitespace included: the reasoning, and for an answer the `</think>` and the
+//! content. Nothing the template does to an earlier answer happens to it.
 
+use std::ops::Range;
 use std::path::Path;
 
+use eidola_common::engine_protocol::ContinueField;
 use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, Error as JinjaError, ErrorKind, State};
 
@@ -105,6 +116,11 @@ impl TemplateKind {
 
 const TEMPLATE_NAME: &str = "chat_template";
 
+const THINK_END: &str = "</think>";
+
+/// What the generation prompt writes after `<think>\n` with thinking off.
+const CLOSED_THINKING: &str = "\n</think>\n\n";
+
 /// `transformers`' `{% generation %}` tags, and what they become.
 const GENERATION_TAGS: [(&str, &str); 2] = [
     ("{%- generation %}", "{%- if true %}"),
@@ -133,6 +149,15 @@ pub struct RenderOptions {
     /// the template accepts `xhigh` (its default), `medium` and `low`, and
     /// raises on anything else.
     pub reasoning_effort: Option<String>,
+}
+
+/// A prompt that ends inside an answer ([`ChatTemplate::render_continued`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinuedPrompt {
+    pub prompt: Prompt,
+    /// Where in the prompt's text that of the field continued is, to the end: what
+    /// [`crate::OutputConfig::continuing_after`] is given as `existing`.
+    pub field: Range<usize>,
 }
 
 /// A pinned Qwen chat template, ready to render.
@@ -232,6 +257,92 @@ impl ChatTemplate {
         input: &ChatInput,
         options: &RenderOptions,
     ) -> Result<Prompt, ChatError> {
+        self.render_conversation(input.messages.clone(), input.tools.as_ref(), options)
+    }
+
+    /// Renders the prompt that goes on with the last message, an assistant's
+    /// that was cut off: the prompt it answered, then the message as the model
+    /// wrote it, left open at the end of `field` (module docs). The output that
+    /// follows is parsed with [`crate::OutputConfig::continuing_after`].
+    ///
+    /// It is the cut request's prompt and output where `options` are that
+    /// request's (`add_generation_prompt` is not read) and the message's texts
+    /// are those the parser gave out. The generation prompt closes the thinking
+    /// where `options` turn it off; it is left open all the same for a message
+    /// that has reasoning, or whose reasoning is continued.
+    ///
+    /// Refused: a last message that is not an assistant's, has tool calls, or
+    /// has no `field`; and continuing the reasoning of a message that has
+    /// content, or with `enable_thinking` `false`.
+    pub fn render_continued(
+        &self,
+        input: &ChatInput,
+        options: &RenderOptions,
+        field: ContinueField,
+    ) -> Result<ContinuedPrompt, ChatError> {
+        let Json::Array(messages) = &input.messages else {
+            return Err(ChatError::InvalidInput("messages must be an array".into()));
+        };
+        let Some((last, before)) = messages.split_last() else {
+            return Err(ChatError::InvalidInput("messages must not be empty".into()));
+        };
+        let (reasoning, content) = continued_texts(last, before.len(), field)?;
+        let reasons = field == ContinueField::ReasoningContent;
+        if reasons && options.enable_thinking == Some(false) {
+            return Err(ChatError::InvalidInput(
+                "a continuation of the reasoning cannot turn thinking off".into(),
+            ));
+        }
+        let options = RenderOptions {
+            add_generation_prompt: true,
+            ..options.clone()
+        };
+        let mut prompt =
+            self.render_conversation(Json::Array(before.to_vec()), input.tools.as_ref(), &options)?;
+        let thinks = self.kind.thinks(options.enable_thinking);
+        let open = thinks || reasons || !reasoning.is_empty();
+        if open && !thinks {
+            let Some(header) = prompt.text().strip_suffix(CLOSED_THINKING) else {
+                return Err(ChatError::Template(
+                    "the generation prompt does not close the thinking".into(),
+                ));
+            };
+            let header = header.len();
+            prompt.truncate(header);
+        }
+
+        let mut data = prompt.data_spans().to_vec();
+        let mut text = prompt.into_text();
+        let mut write = |text: &mut String, piece: &str| {
+            if !piece.is_empty() {
+                data.push(text.len()..text.len() + piece.len());
+                text.push_str(piece);
+            }
+        };
+        let mut from = text.len();
+        write(&mut text, reasoning);
+        if !reasons {
+            if open {
+                text.push_str(THINK_END);
+            }
+            from = text.len();
+            for part in content {
+                write(&mut text, part);
+            }
+        }
+        let end = text.len();
+        Ok(ContinuedPrompt {
+            prompt: Prompt::from_parts(text, data),
+            field: from..end,
+        })
+    }
+
+    fn render_conversation(
+        &self,
+        mut messages: Json,
+        tools: Option<&Json>,
+        options: &RenderOptions,
+    ) -> Result<Prompt, ChatError> {
         if self.kind == TemplateKind::Qwen3_5 {
             for (set, name) in [
                 (options.preserve_thinking.is_some(), "preserve_thinking"),
@@ -244,11 +355,10 @@ impl ChatTemplate {
                 }
             }
         }
-        let mut messages = input.messages.clone();
         decode_tool_call_arguments(&mut messages)?;
-        validate_for(self.kind, &messages, input.tools.as_ref())?;
+        validate_for(self.kind, &messages, tools)?;
         let mut source_jsons = vec![&messages];
-        if let Some(tools) = input.tools.as_ref() {
+        if let Some(tools) = tools {
             source_jsons.push(tools);
         }
         let mut source_texts = Vec::new();
@@ -256,10 +366,10 @@ impl ChatTemplate {
             source_texts.push(effort);
         }
         jinja::render_prompt(&source_jsons, &source_texts, |marks| match marks {
-            None => self.render_messages(&messages, input.tools.as_ref(), options, None),
+            None => self.render_messages(&messages, tools, options, None),
             Some(marks) => self.render_messages(
                 &marked_messages(&messages, marks),
-                input.tools.as_ref(),
+                tools,
                 options,
                 Some(marks),
             ),
@@ -302,6 +412,56 @@ impl ChatTemplate {
         template
             .render(Value::from_pairs(context))
             .map_err(|e| ChatError::Template(format!("{e:#}")))
+    }
+}
+
+/// The reasoning and the content's parts of `message`, the conversation's at
+/// `index` and its last, whose `field` a continuation extends.
+fn continued_texts(
+    message: &Json,
+    index: usize,
+    field: ContinueField,
+) -> Result<(&str, Vec<&str>), ChatError> {
+    let refuse = |why: &str| {
+        Err(ChatError::InvalidInput(format!(
+            "messages[{index}] cannot be continued: {why}"
+        )))
+    };
+    if message.get("role").and_then(Json::as_str) != Some("assistant") {
+        return refuse("it is not an assistant's");
+    }
+    match message.get("tool_calls") {
+        None | Some(Json::Null) => {}
+        Some(Json::Array(calls)) if calls.is_empty() => {}
+        Some(_) => return refuse("it has tool calls"),
+    }
+    let reasoning = match message.get("reasoning_content") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(text)) => Some(text.as_str()),
+        Some(_) => return refuse("its reasoning_content is not a string"),
+    };
+    let content = match message.get("content") {
+        None | Some(Json::Null) => None,
+        Some(content) => {
+            validate_content(content, &format!("messages[{index}].content"))?;
+            Some(match content {
+                Json::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Json::as_str))
+                    .collect(),
+                content => content.as_str().into_iter().collect::<Vec<_>>(),
+            })
+        }
+    };
+    match field {
+        ContinueField::Content if content.is_none() => refuse("it has no content"),
+        ContinueField::ReasoningContent if reasoning.is_none() => refuse("it has no reasoning"),
+        ContinueField::ReasoningContent
+            if content.iter().flatten().any(|part| !part.is_empty()) =>
+        {
+            refuse("its reasoning is over: it has content")
+        }
+        _ => Ok((reasoning.unwrap_or(""), content.unwrap_or_default())),
     }
 }
 

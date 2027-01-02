@@ -26,6 +26,9 @@
 use std::ops::Range;
 
 use eidola_common::engine_protocol::ContinueField;
+use unicode_normalization_alignments::{
+    IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfc_quick,
+};
 
 use crate::args::ToolSchemas;
 use crate::deepseek::IMAGE_PLACEHOLDER;
@@ -90,13 +93,24 @@ pub struct OutputConfig {
 /// The format the output is written in, and for the formats that continue a
 /// message, the final message's field the prompt ended inside
 /// ([`crate::mimo::RenderOptions::continue_final_message`],
-/// [`crate::deepseek::EncodeOptions::continue_final_message`]): the output starts
+/// [`crate::deepseek::EncodeOptions::continue_final_message`],
+/// [`crate::qwen::ChatTemplate::render_continued`]): the output starts
 /// there, inside the reasoning or in the answer. `None` for a new assistant turn.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Format {
     Mimo { continuing: Option<ContinueField> },
     DeepSeek { continuing: Option<Continued> },
-    Qwen,
+    Qwen { continuing: Option<QwenContinued> },
+}
+
+/// The field a Qwen3.8 or Qwen3.5 output continues.
+#[derive(Clone, Debug)]
+struct QwenContinued {
+    field: ContinueField,
+    /// The end of the field's text already in the prompt, as far back as what
+    /// follows could still compose with ([`composable_tail`]); `None` if that text
+    /// is not in NFC.
+    tail: Option<String>,
 }
 
 /// The field a DeepSeek-V4.1 output continues.
@@ -134,19 +148,19 @@ impl OutputConfig {
 
     /// The configuration for a Qwen3.8 response to a prompt rendered with
     /// [`crate::qwen::RenderOptions::enable_thinking`] as `enable_thinking`;
-    /// `tools` are the request's, from [`ToolSchemas::from_tools`]. A Qwen3.8
-    /// response is never continuable ([`OutputParser::resumes_exactly`]).
+    /// `tools` are the request's, from [`ToolSchemas::from_tools`].
     pub fn qwen3_8(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
-        OutputConfig::of(Format::Qwen, enable_thinking != Some(false), tools)
+        let format = Format::Qwen { continuing: None };
+        OutputConfig::of(format, enable_thinking != Some(false), tools)
     }
 
     /// The configuration for a Qwen3.5 response to a prompt rendered with
     /// [`crate::qwen::RenderOptions::enable_thinking`] as `enable_thinking`:
     /// Qwen3.8's markup and parsers, the output in the reasoning only when the
-    /// prompt opened it (`Some(true)`; Qwen3.5 does not think by default). A
-    /// Qwen3.5 response is never continuable.
+    /// prompt opened it (`Some(true)`; Qwen3.5 does not think by default).
     pub fn qwen3_5(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
-        OutputConfig::of(Format::Qwen, enable_thinking == Some(true), tools)
+        let format = Format::Qwen { continuing: None };
+        OutputConfig::of(format, enable_thinking == Some(true), tools)
     }
 
     /// The same configuration for the output of a prompt rendered with
@@ -166,12 +180,12 @@ impl OutputConfig {
     /// `continue_final_message` set to `field`, with `existing` as the text of
     /// that field already in the prompt. For DeepSeek-V4.1, output that
     /// completes the image placeholder across the boundary from `existing` is
-    /// not offered as continuable.
+    /// not offered as continuable; for Qwen3.8 and Qwen3.5, nor is output that
+    /// composes with the end of `existing` under NFC.
     ///
     /// # Panics
     ///
-    /// For a `field` that is not a [`ContinueField`]'s name, or a format that
-    /// continues no message (the Qwen formats).
+    /// For a `field` that is not a [`ContinueField`]'s name.
     pub fn continuing_after(mut self, field: &'static str, existing: &str) -> OutputConfig {
         let field = [ContinueField::Content, ContinueField::ReasoningContent]
             .into_iter()
@@ -190,7 +204,12 @@ impl OutputConfig {
                     image_prefix,
                 });
             }
-            Format::Qwen => panic!("a Qwen prompt continues no message"),
+            Format::Qwen { continuing } => {
+                *continuing = Some(QwenContinued {
+                    field,
+                    tail: is_nfc(existing.chars()).then(|| composable_tail(existing).to_string()),
+                });
+            }
         }
         self
     }
@@ -325,18 +344,20 @@ struct Continuation {
     /// sent back: how much of one the continued field's text in the prompt ends with
     /// ([`Continued::image_prefix`]; 0 for a new turn).
     image_prefix: Option<usize>,
+    /// For Qwen3.8 and Qwen3.5, whose tokenizers put a prompt's text in NFC: the
+    /// end of the continued field's text in the prompt ([`QwenContinued::tail`];
+    /// empty for a new turn).
+    nfc_after: Option<String>,
 }
 
 impl Continuation {
     /// `None` for an output that no continuation could resume, whatever it holds.
-    fn of(format: Format, thinking: bool) -> Option<Continuation> {
-        // Only MiMo-V2.6's template and DeepSeek-V4.1's encoder render a continued
-        // final message as the text the model generated; Qwen3.8's and Qwen3.5's
-        // templates trim the reasoning and the answer they continue. A new MiMo
-        // turn's output opens its reasoning with `<think>`; DeepSeek's prompt has
-        // already written it.
+    fn of(format: &Format, thinking: bool) -> Option<Continuation> {
+        // A new MiMo turn's output opens its reasoning with `<think>`; the other
+        // formats' prompts have already written it.
+        let mut nfc_after = None;
         let (field, new_turn, image_prefix) = match format {
-            Format::Mimo { continuing } => (continuing, "<think>", None),
+            Format::Mimo { continuing } => (*continuing, "<think>", None),
             Format::DeepSeek { continuing } => {
                 let image_prefix = continuing.map_or(0, |c| c.image_prefix);
                 if image_prefix >= IMAGE_PLACEHOLDER.len() {
@@ -344,7 +365,13 @@ impl Continuation {
                 }
                 (continuing.map(|c| c.field), "", Some(image_prefix))
             }
-            Format::Qwen => return None,
+            Format::Qwen { continuing } => {
+                nfc_after = Some(match continuing {
+                    Some(continued) => continued.tail.clone()?,
+                    None => String::new(),
+                });
+                (continuing.as_ref().map(|c| c.field), "", None)
+            }
         };
         Some(Continuation {
             raw: String::new(),
@@ -356,7 +383,22 @@ impl Continuation {
                 Some(ContinueField::Content) => None,
             },
             image_prefix,
+            nfc_after,
         })
+    }
+
+    /// Whether the texts given out come back as the bytes they are, where the
+    /// tokenizer puts a prompt's text in NFC.
+    fn keeps_its_bytes(&self) -> bool {
+        let Some(tail) = &self.nfc_after else {
+            return true;
+        };
+        // The continued field, where there is one, and the other.
+        let (first, other) = match self.open {
+            Some(_) => (&self.reasoning, &self.content),
+            None => (&self.content, &self.reasoning),
+        };
+        is_nfc(tail.chars().chain(first.chars())) && is_nfc(other.chars())
     }
 
     /// Adds what was fed in and given out; false once the text given out can no
@@ -431,9 +473,8 @@ pub struct OutputParser {
     tools: Option<Tools>,
     tool_calls_emitted: bool,
     /// What the continuation verdict compares, kept only while it can still come
-    /// out true: `None` for a format that continues no message, and from the first
-    /// tool call, lossy character, ending inside a possible delimiter, or DeepSeek
-    /// image placeholder (each final).
+    /// out true: `None` from the first tool call, lossy character, ending inside a
+    /// possible delimiter, or DeepSeek image placeholder (each final).
     continuation: Option<Continuation>,
 }
 
@@ -453,13 +494,18 @@ impl OutputParser {
             format,
         } = config;
         let think = |parser: ReasoningParser| Reasoning::Think(parser.with_tools(tools.is_some()));
-        let reasoning = match format {
+        let reasoning = match &format {
             Format::Mimo {
                 continuing: Some(field),
             } => think(ReasoningParser::resuming(
-                field == ContinueField::ReasoningContent,
+                *field == ContinueField::ReasoningContent,
             )),
-            Format::Mimo { continuing: None } | Format::Qwen => {
+            Format::Qwen {
+                continuing: Some(QwenContinued { field, .. }),
+            } => think(ReasoningParser::resuming(
+                *field == ContinueField::ReasoningContent,
+            )),
+            Format::Mimo { continuing: None } | Format::Qwen { continuing: None } => {
                 think(ReasoningParser::new(thinking))
             }
             Format::DeepSeek { continuing } => {
@@ -471,15 +517,15 @@ impl OutputParser {
         OutputParser {
             detok: Detokenizer::new(true),
             reasoning,
-            tools: tools.map(|schemas| match format {
+            tools: tools.map(|schemas| match &format {
                 Format::Mimo { .. } => Tools::Xml(ToolCallParser::new(schemas, ids)),
-                Format::Qwen => {
+                Format::Qwen { .. } => {
                     Tools::Xml(ToolCallParser::in_markup(Markup::Newlines, schemas, ids))
                 }
                 Format::DeepSeek { .. } => Tools::DeepSeek(DsmlParser::new(schemas, ids)),
             }),
             tool_calls_emitted: false,
-            continuation: Continuation::of(format, thinking),
+            continuation: Continuation::of(&format, thinking),
         }
     }
 
@@ -494,21 +540,24 @@ impl OutputParser {
     /// **Whether this response can be continued from what it gave out**, read
     /// after [`Self::finish`]: true exactly when the reasoning and content it
     /// emitted, sent back as a continued final message (the answer once there
-    /// is any, the reasoning before), make the template (MiMo-V2.6) or encoder
-    /// (DeepSeek-V4.1) render precisely the text the model generated after the
+    /// is any, the reasoning before), make the template (MiMo-V2.6), the encoder
+    /// (DeepSeek-V4.1) or [`crate::qwen::ChatTemplate::render_continued`]
+    /// (Qwen3.8, Qwen3.5) render precisely the text the model generated after the
     /// prompt — nothing dropped, nothing added. A tool call, a tool-call block
     /// begun (past one the parser no longer reads as a resumed one would), a
     /// token skipped by `push_token`, lossy UTF-8 anywhere (invalid bytes
     /// mid-stream or a final character left incomplete), nothing given out at
-    /// all, a repeated or missing `<think>` (MiMo; DeepSeek's prompt writes the
-    /// opening one), reasoning ended by a tool-call block instead of
-    /// `</think>`, a `</think>` with no answer after it, an ending inside a
-    /// possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`: text byte-exact, but a
-    /// resumed parser would not know it is mid-delimiter), DeepSeek reasoning or
-    /// content that spells its image placeholder (its encoder refuses that text
-    /// in the message sent back, however the model wrote it), or a splitter in
-    /// another mode than a resumed one starts in (still at the start, right
-    /// after a lone `<think>`) each make it false — so a resumed parse of the
+    /// all, a repeated or (MiMo's, which no prompt writes) missing `<think>`,
+    /// except DeepSeek's repeated one, which is text; reasoning ended by a
+    /// tool-call block instead of `</think>`, a `</think>` with no answer after
+    /// it, an ending inside a possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`:
+    /// text byte-exact, but a resumed parser would not know it is mid-delimiter),
+    /// DeepSeek reasoning or content that spells its image placeholder (its
+    /// encoder refuses that text in the message sent back, however the model wrote
+    /// it), Qwen3.8 or Qwen3.5 text that is not in NFC (their tokenizers compose a
+    /// prompt's), or a splitter in another mode than a resumed one starts in
+    /// (still at the start, right after a lone `<think>`) each make it false — so
+    /// a resumed parse of the
     /// rest splits exactly as an uninterrupted one would.
     pub fn resumes_exactly(&self) -> bool {
         self.renders_back(|_| true)
@@ -542,6 +591,7 @@ impl OutputParser {
         self.continuation.as_ref().is_some_and(|kept| {
             kept.rendered(&self.reasoning)
                 .is_some_and(|(text, own)| text == kept.raw && tags(&own))
+                && kept.keeps_its_bytes()
         })
     }
 
@@ -642,6 +692,24 @@ impl OutputParser {
     }
 }
 
+/// Whether NFC leaves `text` as it is.
+fn is_nfc(text: impl Iterator<Item = char> + Clone) -> bool {
+    match is_nfc_quick(text.clone()) {
+        IsNormalized::Yes => true,
+        IsNormalized::No => false,
+        IsNormalized::Maybe => text.clone().nfc().map(|(c, _)| c).eq(text),
+    }
+}
+
+/// The end of `text` that NFC could still change by what is written after it: from
+/// the last character that composes with nothing before it.
+fn composable_tail(text: &str) -> &str {
+    let at = text.char_indices().rev().find(|&(_, c)| {
+        canonical_combining_class(c) == 0 && is_nfc_quick(std::iter::once(c)) == IsNormalized::Yes
+    });
+    &text[at.map_or(0, |(at, _)| at)..]
+}
+
 /// Whether a continued field's emitted `text`, `before` bytes of which were already
 /// checked, completes DeepSeek's image placeholder from the `prefix` bytes of it left
 /// at the end of the continued prompt.
@@ -706,8 +774,7 @@ mod tests {
     }
 
     /// The texts the continuation verdict compares are kept only while it can still
-    /// be true: never for a format whose responses are never continuable, and not
-    /// past MiMo's or DeepSeek's first tool call; the verdict is unchanged.
+    /// be true: not past the first tool call; the verdict is unchanged.
     #[test]
     fn output_is_kept_only_while_a_continuation_could_resume_it() {
         let long = "word ".repeat(10_000);
@@ -715,13 +782,27 @@ mod tests {
             OutputConfig::qwen3_8(None, None),
             OutputConfig::qwen3_5(Some(true), None),
         ] {
-            let mut p = OutputParser::new(config, PrefixedCallIds("call_".into()));
-            let (d, _) = run(
-                &mut p,
-                &["<think>", &long, "</think>", &long],
-                StopCause::MaxTokens,
+            let weather = ToolSchemas::from_tools(
+                &json::parse(r#"[{"type":"function","function":{"name":"get_weather"}}]"#).unwrap(),
             );
-            assert!(d.reasoning_content.len() + d.content.len() >= 2 * long.len());
+            let with_tools = OutputConfig {
+                tools: Some(weather),
+                ..config.clone()
+            };
+            let mut p = OutputParser::new(config, PrefixedCallIds("call_".into()));
+            run(&mut p, &[&long, "</think>", &long], StopCause::MaxTokens);
+            assert!(kept(&p) >= 4 * long.len());
+            assert!(p.resumes_exactly());
+
+            let mut p = OutputParser::new(with_tools, PrefixedCallIds("call_".into()));
+            p.push_text(&long);
+            assert!(kept(&p) >= 2 * long.len());
+            p.push_text(
+                "</think>\n\n<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+            );
+            assert_eq!(kept(&p), 0);
+            p.push_text(&long);
+            p.finish(StopCause::MaxTokens);
             assert_eq!(kept(&p), 0);
             assert!(!p.resumes_exactly());
         }
@@ -1268,6 +1349,30 @@ mod tests {
         let text = "<tool_call><function=x></function></tool_call>";
         let (d, reason) = run(&mut p, &[text], StopCause::EndOfSequence);
         assert_eq!((d.content.as_str(), reason), (text, FinishReason::Stop));
+    }
+
+    /// What NFC can still change at the end of a text starts at its last character
+    /// that nothing before it composes with: the text before that, whatever follows,
+    /// is settled.
+    #[test]
+    fn a_composable_tail_is_all_that_later_text_can_change() {
+        for (text, tail) in [
+            ("", ""),
+            ("plain", "n"),
+            ("cafe", "e"),
+            ("caf\u{e9}", "\u{e9}"),
+            ("q\u{323}", "q\u{323}"),
+            ("x\u{1100}", "\u{1100}"),
+            ("\u{301}", "\u{301}"),
+        ] {
+            assert_eq!(composable_tail(text), tail, "{text:?}");
+            for next in ["a", "\u{301}", "\u{323}", "\u{1161}", "\u{11a8}"] {
+                let settled = &text[..text.len() - tail.len()];
+                let changed: String = format!("{tail}{next}").nfc().map(|(c, _)| c).collect();
+                let whole: String = format!("{text}{next}").nfc().map(|(c, _)| c).collect();
+                assert_eq!(format!("{settled}{changed}"), whole, "{text:?} + {next:?}");
+            }
+        }
     }
 
     proptest::proptest! {
