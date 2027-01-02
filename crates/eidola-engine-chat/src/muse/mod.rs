@@ -29,14 +29,30 @@
 //! start of the next prompt, which sends the answer back as items
 //! (`tests/muse_encoding.rs`). Another effort, other tools or another first system
 //! message change the first message, and then nothing past its beginning is shared.
+//!
+//! # Output
+//!
+//! [`OutputParser`] reads an answer's ids, and [`Answered`] finds the token lengths it is
+//! sent back with. One that was cut off goes on from any token: in a text from its item,
+//! left open, and elsewhere from an unfinished item's raw text, in which [`controls`]
+//! says which control tokens were the model's. [`Begun`] tells the next answer's parser
+//! where its prompt ended.
 
 pub mod encoding;
+mod grammar;
+pub mod output;
+pub mod replay;
 
-pub use encoding::{EncodeOptions, MusePrompt, ReasoningEffort, encode};
+pub use encoding::{EncodeOptions, MusePrompt, ReasoningEffort, Tools, encode, tool_schemas};
+pub use grammar::controls;
+pub use output::{Begun, Finished, OutputParser, Part};
+pub use replay::Answered;
 
 pub const BEGIN_OF_TEXT: &str = "<|begin_of_text|>";
 /// Opens a message's header.
 pub const START: &str = "<|start|>";
+/// The role of what the model writes, which a recipient follows.
+const ASSISTANT: &str = "assistant";
 /// Ends a message's header.
 pub const MESSAGE: &str = "<|message|>";
 /// Ends a message after which the turn goes on.

@@ -18,7 +18,7 @@
 //!
 //! # Raw text
 //!
-//! A prompt that ends in the raw text of an unfinished call has one list of lengths for
+//! A prompt that ends in the raw text of an unfinished item has one list of lengths for
 //! all of it, its added tokens included, each as long as its name. Where no added token
 //! comes between it and the message's text, its first run is the end of that text's, and
 //! that text's lengths cover the run: its own begin with its first added token.
@@ -236,25 +236,35 @@ impl<'m> Walk<'m> {
 /// The token lengths of a prompt's runs, each by the byte of the prompt its run starts
 /// at, ascending: for a format whose encoder knows where it wrote each text.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct RunLengths(Vec<(usize, Lengths)>);
+pub struct RunLengths {
+    runs: Vec<(usize, Lengths)>,
+    /// Of the raw text the prompt ends in, its added tokens included.
+    unfinished: Option<Lengths>,
+}
 
 impl RunLengths {
     /// The lengths of the run at `start`, which is after every one before it.
     pub(crate) fn push(&mut self, start: usize, lengths: Lengths) {
-        debug_assert!(self.0.last().is_none_or(|(last, _)| *last < start));
-        self.0.push((start, lengths));
+        debug_assert!(self.runs.last().is_none_or(|(last, _)| *last < start));
+        self.runs.push((start, lengths));
+    }
+
+    /// The lengths of the raw text the prompt ends in.
+    pub(crate) fn end_in(&mut self, lengths: Lengths) {
+        self.unfinished = Some(lengths);
     }
 
     fn get(&self, start: usize) -> Option<&[u8]> {
-        let at = self.0.binary_search_by_key(&start, |(start, _)| *start);
-        at.ok().map(|at| self.0[at].1.as_slice())
+        let at = self.runs.binary_search_by_key(&start, |(start, _)| *start);
+        at.ok().map(|at| self.runs[at].1.as_slice())
     }
 }
 
 /// As [`TurnLengths`]': only how many there are is printed.
 impl std::fmt::Debug for RunLengths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RunLengths(<{}>)", self.0.len())
+        let given = self.runs.len() + usize::from(self.unfinished.is_some());
+        write!(f, "RunLengths(<{given}>)")
     }
 }
 
@@ -286,6 +296,14 @@ struct Raw<'a> {
 }
 
 impl<'a> Raw<'a> {
+    fn new(text: Range<usize>, lengths: Option<&'a [u8]>) -> Raw<'a> {
+        Raw {
+            text,
+            left: lengths,
+            begun: false,
+        }
+    }
+
     /// The lengths of the next piece, at `at`, if they end where it does.
     fn take(&mut self, at: &Range<usize>) -> Option<&'a [u8]> {
         let left = self.left.take()?;
@@ -323,19 +341,20 @@ impl<'a> Given<'a> {
                 walk: Walk::new(marks),
                 turns,
             },
-            raw: raw.map(|text| Raw {
-                text,
-                left: turns.last().and_then(|turn| turn.get(Slot::Unfinished)),
-                begun: false,
+            raw: raw.map(|text| {
+                Raw::new(
+                    text,
+                    turns.last().and_then(|turn| turn.get(Slot::Unfinished)),
+                )
             }),
         })
     }
 
-    /// `None` where no run has any.
-    pub(crate) fn of_runs(runs: &'a RunLengths) -> Option<Given<'a>> {
-        (!runs.0.is_empty()).then_some(Given {
+    /// For a prompt whose `raw` is an unfinished item's. `None` where nothing has any.
+    pub(crate) fn of_runs(runs: &'a RunLengths, raw: Option<Range<usize>>) -> Option<Given<'a>> {
+        (*runs != RunLengths::default()).then(|| Given {
             of: Of::Runs(runs),
-            raw: None,
+            raw: raw.map(|text| Raw::new(text, runs.unfinished.as_deref())),
         })
     }
 

@@ -9,7 +9,7 @@ use eidola_engine_chat::json;
 use eidola_engine_chat::muse::{self, EncodeOptions, MESSAGE, START};
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use support::{corpus, ids, tokenizer};
+use support::{corpus, ids, lengths, sampled, tokenizer, with_tokens};
 
 fn items(items: Value) -> Vec<Item> {
     serde_json::from_value(items).unwrap()
@@ -183,7 +183,8 @@ fn what_it_does_not_render_is_refused() {
             json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": arguments});
         assert!(refused(json!([call]), None).contains("input[0].arguments"));
     }
-    let unfinished = json!([{"type": "unfinished", "content": " to=se"}]);
+    let question = json!({"type": "message", "role": "user", "content": "q"});
+    let unfinished = json!([{"type": "unfinished", "content": " to=se"}, question]);
     assert!(refused(unfinished, None).contains("input[0]"));
     for (tools, at) in [
         (r#"{}"#, "tools"),
@@ -201,57 +202,22 @@ fn what_it_does_not_render_is_refused() {
             r#"[{"function": {"name": "f"}, "namespace": {"name": "n", "description": 1}}]"#,
             "tools[0].namespace",
         ),
+        // Two tools the model would call by one name.
+        (
+            r#"[{"function": {"name": "n.f"}}, {"function": {"name": "f"}, "namespace": "n"}]"#,
+            "tools[1]",
+        ),
+        (
+            r#"[{"function": {"name": "b.f"}, "namespace": "a"}, {"function": {"name": "f"}, "namespace": "a.b"}]"#,
+            "tools[1]",
+        ),
     ] {
         assert!(refused(json!([]), Some(tools)).contains(at), "{tools}");
     }
-}
-
-/// The ids of `text` as ordinary tokens, split where `picks` says: each token is the
-/// longest or the shortest there is, or one between.
-fn sampled(text: &str, picks: &[usize]) -> Vec<u32> {
-    let ordinary = |bytes: &[u8]| {
-        let id = tokenizer().encode(std::str::from_utf8(bytes).ok()?).ok()?;
-        (id.len() == 1 && !tokenizer().is_added(id[0])).then(|| id[0])
-    };
-    let mut ids = Vec::new();
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        let found: Vec<(usize, u32)> = rest
-            .char_indices()
-            .map(|(at, c)| at + c.len_utf8())
-            .take(12)
-            .filter_map(|end| Some((end, ordinary(&rest.as_bytes()[..end])?)))
-            .collect();
-        if found.is_empty() {
-            // A character of several tokens: as it is encoded.
-            let (own, after) = rest.split_at(first.len_utf8());
-            ids.extend(tokenizer().encode(own).unwrap());
-            rest = after;
-            continue;
-        }
-        let (end, id) = found[picks[ids.len() % picks.len()] % found.len()];
-        ids.push(id);
-        rest = &rest[end..];
-    }
-    ids
-}
-
-fn lengths(ids: &[u32]) -> Option<TokenLengths> {
-    TokenLengths::from_lengths(
-        ids.iter()
-            .map(|id| tokenizer().token_bytes(*id).unwrap().len()),
-    )
-}
-
-fn with_tokens(item: &Item, given: Option<TokenLengths>) -> Item {
-    let mut item = item.clone();
-    match &mut item {
-        Item::Message { tokens, .. }
-        | Item::Reasoning { tokens, .. }
-        | Item::FunctionCall { tokens, .. } => *tokens = given,
-        _ => {}
-    }
-    item
+    // One tool declared twice is called as itself.
+    let twice = r#"[{"function": {"name": "f"}, "namespace": "n"}, {"function": {"name": "f"}, "namespace": "n"}]"#;
+    let twice = json::parse(twice).unwrap();
+    assert!(muse::encode(&[], Some(&twice), &EncodeOptions::default()).is_ok());
 }
 
 proptest! {

@@ -269,6 +269,13 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["© Eidola, Inc. and contributors", "© 2026 Meta Platforms, Inc."]
 SPDX-License-Identifier = "AGPL-3.0-only AND Apache-2.0"
 
+# Test fixtures generated from vLLM's Muse output parsers.
+[[annotations]]
+path = ["crates/eidola-engine-chat/tests/fixtures/muse/vllm_parser_cases.json"]
+precedence = "closest"
+SPDX-FileCopyrightText = ["© Eidola, Inc. and contributors", "Copyright contributors to the vLLM project"]
+SPDX-License-Identifier = "AGPL-3.0-only AND Apache-2.0"
+
 # Verbatim config.json files from the Muse Glimmer 1.5 30B model releases (Hugging
 # Face meta-models/Muse-Glimmer-1.5-30B*, declared Apache-2.0), kept as test data.
 [[annotations]]

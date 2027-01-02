@@ -1,8 +1,7 @@
 //! Chat layer of the inference engine: tokenizer, prompt rendering, and
 //! streaming reasoning / tool-call output parsing, for each model architecture
 //! the engine serves: MiMo-V2.6 (Flash and Pro), DeepSeek-V4.1, Qwen3.8 and
-//! Qwen3.5 ([`ChatFormat`]), and Qwen4 ([`qwen4`]); and the prompts of Muse Glimmer
-//! 1.5 ([`muse`]).
+//! Qwen3.5 ([`ChatFormat`]), Qwen4 ([`qwen4`]) and Muse Glimmer 1.5 ([`muse`]).
 //!
 //! A MiMo request flows through it in this order:
 //!
@@ -45,7 +44,8 @@
 //!
 //! A Muse Glimmer 1.5 prompt is [`muse::encode`]'s, from the request's items instead of
 //! a [`ChatInput`], and a [`Tokenizer`] loaded with [`Tokenizer::for_format`] encodes it
-//! ([`Tokenizer::encode_runs_as_sampled`]).
+//! ([`Tokenizer::encode_runs_as_sampled`]). Its output is read as ids by
+//! [`muse::OutputParser`].
 
 pub mod args;
 #[cfg(test)]

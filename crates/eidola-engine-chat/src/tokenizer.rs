@@ -395,7 +395,7 @@ impl Tokenizer {
         limit: usize,
     ) -> Result<Option<Vec<u32>>, ChatError> {
         let encoder = self.ids.as_ref().ok_or_else(unpinned)?;
-        let given = Given::of_runs(lengths);
+        let given = Given::of_runs(lengths, prompt.raw());
         encoder.encode(self, prompt.text(), prompt.data_spans(), limit, given)
     }
 
