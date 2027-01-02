@@ -9,7 +9,9 @@
 //! template.
 //!
 //! An empty reasoning item, and an empty message before a call, are left out, as the
-//! template leaves them out. The last item is not where it is to be continued.
+//! template leaves them out, and the prompt is the same as without them: what comes after
+//! an item is the next one that is not left out. The last item is not where it is to be
+//! continued.
 //!
 //! # Where this is not the template
 //!
@@ -36,6 +38,7 @@
 //! open: the prompt ends with its text, as the model wrote it.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use eidola_common::items::{Content, Incomplete, Item, Phase, Role};
 use eidola_common::prompt_rules::py_strip;
@@ -143,8 +146,23 @@ pub fn encode(
     out.text.own(EOT);
 
     let first = items.len() - rest.len();
-    for (at, item) in rest.iter().enumerate() {
-        out.item(item, rest.get(at + 1), &rest[..at], first + at)?;
+    let following = following(rest);
+    // The last call so far with each id.
+    let mut calls: HashMap<&str, Cow<'_, str>> = HashMap::new();
+    for (at, (item, next)) in rest.iter().zip(following).enumerate() {
+        if !is_rendered(item, next) {
+            continue;
+        }
+        out.item(item, next, &calls, first + at)?;
+        if let Item::FunctionCall {
+            call_id,
+            name,
+            namespace,
+            ..
+        } = item
+        {
+            calls.insert(call_id, qualified(namespace.as_deref(), name));
+        }
     }
     if options.add_generation_prompt && !rest.last().is_some_and(is_incomplete) {
         out.text.own(START);
@@ -158,6 +176,47 @@ pub fn encode(
 
 fn is_incomplete(item: &Item) -> bool {
     item.status() == Some(Incomplete::Incomplete)
+}
+
+/// Whether the prompt has a message for `item`, where `next` is the first item after it
+/// that has one: not for reasoning that is empty, nor for an empty message before a call,
+/// unless it is the answer. An item to be continued has one, whatever it holds.
+fn is_rendered(item: &Item, next: Option<&Item>) -> bool {
+    match item {
+        _ if is_incomplete(item) => true,
+        Item::Reasoning { content, .. } => !content.is_empty(),
+        Item::Message {
+            role: Role::Assistant,
+            content,
+            phase,
+            ..
+        } => {
+            *phase == Some(Phase::FinalAnswer)
+                || !matches!(next, Some(Item::FunctionCall { .. }))
+                || content.texts().any(|text| !text.is_empty())
+        }
+        _ => true,
+    }
+}
+
+/// For each of `items`, the first after it that the prompt has a message for: what
+/// decides how its own message is written. In one pass from the end, however many are
+/// left out.
+fn following(items: &[Item]) -> Vec<Option<&Item>> {
+    let mut next = None;
+    let mut out: Vec<Option<&Item>> = items
+        .iter()
+        .rev()
+        .map(|item| {
+            let after = next;
+            if is_rendered(item, after) {
+                next = Some(item);
+            }
+            after
+        })
+        .collect();
+    out.reverse();
+    out
 }
 
 /// Whether the assistant says `item`.
@@ -197,13 +256,13 @@ impl Encoder {
         }
     }
 
-    /// `items[index]` of the request, `next` the item after it and `before` the ones
-    /// before it.
+    /// `input[index]` of the request, which [`is_rendered`] before `next`, and the names
+    /// of the `calls` before it by their ids.
     fn item(
         &mut self,
         item: &Item,
         next: Option<&Item>,
-        before: &[Item],
+        calls: &HashMap<&str, Cow<'_, str>>,
         index: usize,
     ) -> Result<(), ChatError> {
         let goes_on = next.is_some_and(is_assistants);
@@ -217,10 +276,6 @@ impl Encoder {
                 phase,
                 ..
             } => {
-                let empty = content.texts().all(str::is_empty);
-                if empty && calls_next && *phase != Some(Phase::FinalAnswer) {
-                    return Ok(());
-                }
                 let (recipient, end) = match phase {
                     Some(Phase::Commentary) => ("commentary", EOM),
                     None if calls_next => ("commentary", EOM),
@@ -241,9 +296,6 @@ impl Encoder {
                 (start, EOT)
             }
             Item::Reasoning { content, .. } => {
-                if content.is_empty() && !open {
-                    return Ok(());
-                }
                 self.header_to("self");
                 let start = self.text.text.len();
                 self.text.data(content);
@@ -267,14 +319,15 @@ impl Encoder {
                 (start, if goes_on { EOM } else { EOT })
             }
             Item::FunctionCallOutput { call_id, output } => {
-                let name = name_of_call(before, call_id);
+                // Under its call's name, or without one its id.
+                let name = calls.get(call_id.as_str()).map_or(call_id.as_str(), |n| n);
                 self.text.own(START);
                 self.text.own("tool ");
-                self.text.data(&one_line(&name));
+                self.text.data(&one_line(name));
                 self.text.own(MESSAGE);
                 let start = self.text.text.len();
                 self.text.own("<tool_output name=\"");
-                self.text.data(&attribute(&name));
+                self.text.data(&attribute(name));
                 self.text.own("\">\n");
                 self.content(output);
                 self.text.own("\n</tool_output>");
@@ -551,23 +604,6 @@ fn qualified<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
         None | Some("") => Cow::Borrowed(name),
         Some(namespace) => Cow::Owned(format!("{namespace}.{name}")),
     }
-}
-
-/// The name an output goes under: its call's, or without one its id.
-fn name_of_call<'a>(before: &'a [Item], id: &'a str) -> Cow<'a, str> {
-    before
-        .iter()
-        .rev()
-        .find_map(|item| match item {
-            Item::FunctionCall {
-                call_id,
-                name,
-                namespace,
-                ..
-            } if call_id == id => Some(qualified(namespace.as_deref(), name)),
-            _ => None,
-        })
-        .unwrap_or(Cow::Borrowed(id))
 }
 
 /// A call's arguments; nothing at all is none.

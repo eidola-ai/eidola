@@ -91,10 +91,27 @@ def call_message(call):
     return {"id": call["call_id"], "function": {"name": name, "arguments": arguments}}
 
 
+def without_omitted(items):
+    """The items that have a message: the template is given none for reasoning that is
+    empty, nor for an empty message before a call."""
+    kept = []
+    for item in reversed(items):
+        following = kept[-1]["type"] if kept else None
+        if item["type"] == "reasoning" and not item["content"]:
+            continue
+        if item["type"] == "message" and item["role"] == "assistant":
+            silent = not text_of(item["content"]) and item.get("phase") != "final_answer"
+            if silent and following == "function_call":
+                continue
+        kept.append(item)
+    return kept[::-1]
+
+
 def one_by_one(items):
     """A chat message for each item, but that a message with no phase is the same
     message as the call after it, which is what tells the template it is commentary."""
     messages = []
+    items = without_omitted(items)
     for at, item in enumerate(items):
         following = items[at + 1] if at + 1 < len(items) else {}
         calls_next = following.get("type") == "function_call"
@@ -103,8 +120,6 @@ def one_by_one(items):
             messages.append({"role": item["role"], "content": item["content"]})
         elif kind == "message":
             phase = item.get("phase")
-            if not text_of(item["content"]) and calls_next and phase != "final_answer":
-                continue
             if phase is None and calls_next:
                 messages.append({"role": "assistant", "content": item["content"], "joins": True})
                 continue
@@ -113,8 +128,7 @@ def one_by_one(items):
                 {"role": "assistant", "content": item["content"], "recipient": recipient}
             )
         elif kind == "reasoning":
-            if item["content"]:
-                messages.append({"role": "assistant", "reasoning_content": item["content"]})
+            messages.append({"role": "assistant", "reasoning_content": item["content"]})
         elif kind == "function_call":
             call = call_message(item)
             if messages and messages[-1].pop("joins", False):
@@ -442,6 +456,22 @@ def cases():
     yield "nothing said before a call", [q, said(""), lisbon, gave("c1", "a")], None, None
     yield "nothing thought", [q, thought(""), said("A.", "final_answer"), user("Ok")], None, None
     yield "nothing answered", [q, said("", "final_answer"), user("Ok")], None, None
+    got = gave("c1", "a")
+    nothing = {
+        "reasoning": [thought("")],
+        "a message": [said("")],
+        "commentary": [said("", "commentary")],
+        "reasoning twice": [thought(""), thought("")],
+        "reasoning and a message": [thought(""), said("")],
+        "a message and reasoning": [said(""), thought("")],
+    }
+    for name, empty in nothing.items():
+        yield f"empty {name} between a call and another", [q, lisbon, *empty, porto, got], None, None
+        yield f"empty {name} between a message and a call", [q, said("A."), *empty, lisbon, got], None, None
+        yield f"empty {name} before a call", [q, *empty, lisbon, got], None, None
+        yield f"empty {name} at the end", [q, lisbon, *empty], None, None
+        yield f"empty {name} after a message at the end", [q, said("A."), *empty], None, None
+        yield f"empty {name} between a call and its output", [q, lisbon, *empty, got], None, None
     yield "a call with no output", [q, lisbon, user("Never mind")], [WEATHER], None
     yield "an output with no call", [q, gave("lost", "x")], None, None
     yield "only thought", [q, thought("Hm."), user("And?")], None, None

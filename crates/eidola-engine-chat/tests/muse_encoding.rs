@@ -111,6 +111,37 @@ fn a_later_call_renames_no_output() {
     assert!(rest.contains("<|start|>tool g<|message|><tool_output name=\"g\">"));
 }
 
+/// However many items in a row are left out, the prompt is the one without them, and the
+/// work follows their number: looking ahead from each would not end here.
+#[test]
+fn a_long_run_of_omitted_items_costs_its_length() {
+    let mut given = items(json!([
+        {"type": "message", "role": "user", "content": "q"},
+        {"type": "message", "role": "assistant", "content": "Looking."},
+        {"type": "reasoning", "content": ""},
+        {"type": "message", "role": "assistant", "content": ""},
+        {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"},
+        {"type": "reasoning", "content": ""},
+        {"type": "function_call_output", "call_id": "c", "output": "x"},
+    ]));
+    let omitted = given[2..4].to_vec();
+    given.splice(2..4, omitted.into_iter().cycle().take(400_000));
+    let after = given.len() - 2;
+    given.splice(after..after + 1, vec![given[after].clone(); 200_000]);
+    assert!(given.len() > 600_000);
+    let plain: Vec<Item> = given
+        .iter()
+        .filter(|item| match item {
+            Item::Reasoning { .. } => false,
+            Item::Message { content, .. } => content.texts().any(|text| !text.is_empty()),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    assert_eq!(plain.len(), 4);
+    assert_eq!(text(&given), text(&plain));
+}
+
 /// An item that is to be continued is left open, one with no text yet included.
 #[test]
 fn a_cut_item_is_left_open() {
