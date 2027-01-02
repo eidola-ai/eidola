@@ -73,6 +73,37 @@ fn every_draft_width_emits_the_same() {
     }
 }
 
+/// A width that follows the load: the reference's values at every width and change, and
+/// the replies and logits of plain decoding.
+#[test]
+fn a_width_that_follows_the_load_changes_no_reply() {
+    let Some(lib) = library() else { return };
+    scenarios::stepped(&|| exact(&lib), EAGER);
+    let n = scenarios::stepped(&|| planning_fast(&lib), REPLAY);
+    assert!(n > 20, "{n} steps ran a rung");
+    for path in [EAGER, DIRECT] {
+        invariance::stepped(&|| exact(&lib), path);
+    }
+    invariance::stepped(&|| planning_fast(&lib), REPLAY);
+}
+
+/// Only the widths the steps name have rungs, each for as many rows as run at it.
+#[test]
+fn every_step_has_its_rungs() {
+    use muse_exec::pair::{config, executor};
+    let Some(lib) = library() else { return };
+    let rungs = |steps: Option<&str>| {
+        let mut cfg = config(64, 64, 7);
+        cfg.draft_steps = steps.map(|s| eidola_engine::spec::DraftSteps::parse(s).expect("steps"));
+        executor(planning_fast(&lib), cfg, REPLAY).rungs()
+    };
+    let of = |w, rows: &[u32]| rows.iter().map(|&r| (w, r)).collect::<Vec<_>>();
+    let whole = [1, 2, 4, 8, 16, 32];
+    assert_eq!(rungs(None), [of(0, &whole), of(7, &whole)].concat());
+    let stepped = [of(7, &whole[..3]), of(3, &whole[..5]), of(0, &whole)].concat();
+    assert_eq!(rungs(Some("7:2-4,3:6-9,0")), stepped);
+}
+
 #[test]
 fn drafts_wrong_at_any_depth_change_only_the_step_count() {
     let Some(lib) = library() else { return };

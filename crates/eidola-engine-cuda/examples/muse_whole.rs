@@ -193,6 +193,7 @@ fn config(o: &Options, l: &Loaded, exact: bool) -> Res<MuseCudaExecutorConfig> {
         max_model_len,
         buckets: vec![bucket(1, tokens), bucket(seqs, tokens)],
         draft_tokens: if l.drafter.is_some() { DRAFTS } else { 0 },
+        draft_steps: None,
         sampleable_vocab_size: n32(l.model.config().vocab_size),
         window_split: match o.number("window-split", 0)? {
             0 => None,

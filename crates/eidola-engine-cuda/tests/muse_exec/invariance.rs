@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use eidola_engine::engine::{CacheScope, Engine};
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, StepInput, StepOutput};
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::spec::ModelSpec;
+use eidola_engine::spec::{DraftSteps, ModelSpec};
 use eidola_engine_cuda::muse::abi::PathSeq;
-use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseDevice};
+use eidola_engine_cuda::muse::{MuseCudaExecutor, MuseCudaExecutorConfig, MuseDevice};
 
 use super::Path;
 use super::pair::{TestRng, VOCAB, bits, config, executor, keyed, params, request, sched};
@@ -123,6 +123,12 @@ impl<D: MuseDevice> Run<D> {
             cfg.num_blocks = 2048;
             cfg.max_model_len = 2048;
         }
+        Self::over(dev, path, cfg, chunk, asks)
+    }
+
+    /// [`Run::new`] over an executor of `cfg`.
+    pub fn over(dev: D, path: Path, cfg: MuseCudaExecutorConfig, chunk: u32, asks: &[Ask]) -> Self {
+        let k = cfg.draft_tokens;
         let texts = asks.iter().map(|a| a.1.clone()).collect();
         let rec = Recorder::new(executor(dev, cfg, path), bits, texts);
         Run {
@@ -344,6 +350,91 @@ pub fn widths<D: MuseDevice>(make: &dyn Fn() -> D, path: Path, widths: &[u32]) {
         let r = Run::all(make(), path, k, 7, &asks);
         assert_eq!(r.outputs, first.outputs, "{path:?}: {k} drafts");
         assert!(agree("another width", first.book(), r.book()) >= 6 * 20);
+    }
+}
+
+/// A load that crosses the draft steps both ways, twice over, in pools too small for it with
+/// a host tier behind them, and then a next turn of its conversations: every reply, and
+/// every logit it is chosen from, is the undrafted one's. At least 20 replies were made at
+/// more than one width, and rungs ran steps of every width.
+pub fn stepped<D: MuseDevice>(make: &dyn Fn() -> D, path: Path) {
+    let _guard = super::memlock_guard();
+    let steps = DraftSteps::parse("7:2-4,3:6-9,0").expect("steps");
+    let mut rng = TestRng(610);
+    let asks: Vec<Ask> = (0..36)
+        .map(|id| {
+            let n = 3 + rng.below(30);
+            (id, rng.tokens(n, VOCAB), params(id), 12 + id % 9, Some(id))
+        })
+        .collect();
+    let plain = Run::all(make(), path, 0, 7, &asks);
+    // Each conversation goes on after its first reply.
+    let next: Vec<Ask> = (asks.iter().take(8))
+        .map(|(id, prompt, p, max, key)| {
+            let more = TestRng(u64::from(900 + id)).tokens(5, VOCAB);
+            let turn = [&prompt[..], &plain.outputs[id], &more].concat();
+            (100 + id, turn, *p, *max, *key)
+        })
+        .collect();
+    let plain_next = Run::all(make(), path, 0, 64, &next);
+
+    let mut cfg = config(50, 50, steps.widest());
+    (cfg.host_blocks, cfg.draft_steps) = (160, Some(steps.clone()));
+    let all = [&asks[..], &next[..]].concat();
+    let mut r = Run::over(make(), path, cfg, 7, &all);
+    let (mut waiting, mut of) = (all.iter(), HashMap::<u32, Vec<u32>>::new());
+    let (mut by_width, mut changes, mut last) = (HashMap::<u32, u64>::new(), 0, 7);
+    let mut begun = 0;
+    for turn in 0..10_000 {
+        // The next turns only once every first one has ended.
+        let most = [2, 7, 14, 5, 1][turn / 9 % 5];
+        while begun < all.len()
+            && r.eng.unfinished() < most
+            && (begun != asks.len() || r.eng.unfinished() == 0)
+        {
+            r.ask(waiting.next().expect("one more").clone());
+            begun += 1;
+        }
+        let (rungs, drafted) = (r.rung_steps(), r.eng.stats().drafted);
+        r.step();
+        let width = r.eng.draft_width();
+        // A step that ran short of KV drafted nothing, whatever its width.
+        let drew = match r.eng.stats().drafted > drafted {
+            true => width,
+            false => 0,
+        };
+        changes += u32::from(width != last);
+        last = width;
+        *by_width.entry(drew).or_default() += r.rung_steps() - rungs;
+        for (id, out) in &r.outputs {
+            if !out.is_empty() && !r.cached.contains_key(id) {
+                let seen = of.entry(*id).or_default();
+                if !seen.contains(&width) {
+                    seen.push(width);
+                }
+            }
+        }
+        if begun == all.len() && r.eng.unfinished() == 0 {
+            break;
+        }
+    }
+    r.finish();
+    for (id, want) in plain.outputs.iter().chain(&plain_next.outputs) {
+        assert_eq!(&r.outputs[id], want, "{path:?}: request {id}");
+    }
+    assert!(agree("across steps", plain.book(), r.book()) > 300);
+    agree("after a hit", plain_next.book(), r.book());
+    let crossed = of.values().filter(|w| w.len() > 1).count();
+    assert!(
+        changes >= 4 && crossed >= 20,
+        "{changes} changes, {crossed} replies"
+    );
+    assert!(r.eng.stats().preemptions > 0, "nothing was preempted");
+    assert!(next.iter().any(|a| r.cached[&a.0] > 0), "no next turn hit");
+    if path.decode != eidola_engine_cuda::muse::executor::DecodePath::Eager {
+        for w in [0, 3, 7] {
+            assert!(by_width.get(&w) > Some(&5), "rungs by width: {by_width:?}");
+        }
     }
 }
 

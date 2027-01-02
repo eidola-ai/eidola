@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use eidola_engine::executor::{Executor, ExecutorError, Slot, StepInput, StepOutput};
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::spec::{AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec};
+use eidola_engine::spec::{
+    AttentionKind, Bucket, Coverage, DraftSteps, KvGroupSpec, KvRole, ModelSpec,
+};
 use eidola_engine_model::Matrix;
 use eidola_engine_model::muse::weights::AttentionWeights;
 use eidola_engine_model::muse::{DraftBlock, LayerKind, MuseDrafter, MuseModel};
@@ -58,6 +60,9 @@ pub struct MuseCpuExecutorConfig {
     /// Drafted tokens per speculative step, fewer than the rows of the drafter's block; 0
     /// disables drafting and the drafter's KV group.
     pub draft_tokens: u32,
+    /// The widths drafting steps through with the load, `draft_tokens` the first; none for
+    /// that one always.
+    pub draft_steps: Option<DraftSteps>,
     /// Token ids the model may emit (the tokenizer's vocabulary); the head's rows past it
     /// take no part in sampling. It comes from the tokenizer, never from the weights.
     pub sampleable_vocab_size: u32,
@@ -255,7 +260,7 @@ impl MuseCpuExecutor {
             max_model_len: cfg.max_model_len,
             kv_groups,
             max_draft_tokens: cfg.draft_tokens,
-            draft_steps: None,
+            draft_steps: cfg.draft_steps.clone(),
             num_state_slots: cfg.num_state_slots,
             buckets: cfg.buckets.clone(),
             window_chain: None,

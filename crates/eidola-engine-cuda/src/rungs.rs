@@ -3,7 +3,7 @@
 //! the token its padding rows embed.
 
 pub use eidola_common::engine_deployment::CudaGraphs;
-use eidola_engine::spec::Bucket;
+use eidola_engine::spec::{Bucket, DraftSteps};
 
 /// How the executor runs a decode step that fits a rung. Serving uses
 /// `Replay` with graphs on and `Eager` with them off; the other choices are
@@ -65,6 +65,23 @@ pub fn draft_ladders(buckets: &[Bucket], depths: u32) -> Vec<(u32, Vec<u32>)> {
         .collect()
 }
 
+/// The ladders of an executor whose draft width steps with the load: each width's own, up
+/// to the smallest rung that holds the most sequences that run at it, and the whole one for
+/// no drafts, which any step that ran short of KV has.
+pub fn stepped_ladders(buckets: &[Bucket], steps: &DraftSteps) -> Vec<(u32, Vec<u32>)> {
+    let mut ladders: Vec<(u32, Vec<u32>)> = (steps.widths().filter(|(w, _)| *w > 0))
+        .map(|(width, most)| {
+            let mut ladder = draft_ladder(buckets, width);
+            if let Some(last) = most.and_then(|m| rung_for(&ladder, m as usize)) {
+                ladder.truncate(last + 1);
+            }
+            (width, ladder)
+        })
+        .collect();
+    ladders.push((0, draft_ladder(buckets, 0)));
+    ladders
+}
+
 /// Steps by how they ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodeStats {
@@ -105,6 +122,29 @@ mod tests {
         );
         assert_eq!(draft_ladder(&[bucket(1, 1)], 0), vec![1]);
         assert_eq!(draft_ladder(&[], 0), Vec::<u32>::new());
+    }
+
+    /// A rung for every number of rows that runs at a width, and none past it.
+    #[test]
+    fn stepped_ladders_reach_as_many_rows_as_run_at_each_width() {
+        let steps = DraftSteps::parse("7:6-9,3:48-64,0").unwrap();
+        let of = |seats| stepped_ladders(&[bucket(8, 2048), bucket(seats, 2048)], &steps);
+        assert_eq!(
+            of(256),
+            vec![
+                (7, vec![1, 2, 4, 8, 16]),
+                (3, vec![1, 2, 4, 8, 16, 32, 64]),
+                (0, vec![1, 2, 4, 8, 16, 32, 64, 128, 256]),
+            ]
+        );
+        // Fewer seats than a width's most: its whole ladder.
+        assert_eq!(of(48)[1], (3, vec![1, 2, 4, 8, 16, 32, 48]));
+        // The narrowest width may draft; no drafts has its ladder still.
+        let drafts = DraftSteps::parse("3:4-8,1").unwrap();
+        let widths: Vec<_> = (stepped_ladders(&[bucket(16, 256)], &drafts).into_iter())
+            .map(|(w, l)| (w, *l.last().unwrap()))
+            .collect();
+        assert_eq!(widths, [(3, 8), (1, 16), (0, 16)]);
     }
 
     /// Every row count up to the capacity has a rung: the smallest that

@@ -2,8 +2,8 @@
 //! width. The exact profile equals the CPU reference executor step for step
 //! (`muse_exec::scenarios`), eagerly and replaying its graphs. Both profiles are
 //! reproducible between calls (`muse_exec::invariance`: alone and beside others, every
-//! chunking and draft width, decoded and prefilled, after a hit and fresh, past the split of the global
-//! layers' keys) and across the eager path, the rungs and their graphs. How far the fast
+//! chunking and draft width, a width that follows the load, decoded and prefilled, after a
+//! hit and fresh, past the split of the global layers' keys) and across the eager path, the rungs and their graphs. How far the fast
 //! profile's logits are from the exact one's is printed. Skipped, saying why, without a
 //! device or `EIDOLA_ENGINE_KERNELS_DIR`.
 
@@ -38,6 +38,8 @@ fn muse_tiny_exact_graphs_equal_the_reference() {
         let n = scenarios::all(&make, REPLAY, k);
         assert!(n > 100, "{n} steps replayed a rung");
     }
+    let n = scenarios::stepped(&make, REPLAY);
+    assert!(n > 20, "{n} steps replayed a rung");
 }
 
 #[test]
@@ -59,6 +61,8 @@ fn muse_tiny_fast_is_reproducible() {
     }
     invariance::widths(&make, REPLAY, &[0, 1, 2, 7, 15]);
     invariance::widths(&make, REPLAY.split(), &[0, 1, 2, 7, 15]);
+    invariance::stepped(&make, EAGER);
+    invariance::stepped(&make, REPLAY);
 }
 
 #[test]
