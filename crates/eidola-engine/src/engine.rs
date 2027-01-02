@@ -93,8 +93,9 @@ pub struct Request {
     pub generated_spans: Vec<Range<u32>>,
     /// The length of the prompt, one this prompt begins with, that a later request is
     /// expected to go on from instead of from this one: where the prompt's first content
-    /// no later turn repeats begins (the reasoning of a tool loop's earlier rounds). The
-    /// prefix cache keeps that boundary as long as this request's own. 0 if later requests
+    /// no later turn repeats begins (the reasoning of a tool loop's earlier rounds), or the
+    /// prompt that asked for the answer this one continues. The prefix cache keeps that
+    /// boundary as long as this request's own. 0 if later requests
     /// go on from this prompt. A wrong report can only cost prefix-cache hits.
     pub resumed_prompt_tokens: u32,
 }

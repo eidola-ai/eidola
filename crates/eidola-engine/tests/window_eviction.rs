@@ -371,6 +371,29 @@ fn a_wrong_resume_point_costs_only_its_own_lineage() {
     }
 }
 
+/// However many times an answer is continued, its conversation keeps three points: of the
+/// prompt that asked for it, which every continuation names, and the last continuation's two.
+#[test]
+fn a_continued_answer_keeps_three_points() {
+    for shape in SHAPES {
+        let mut h = Harness::new(layout(shape, 1024, 256), schedule(), MockConfig::default());
+        let first = TestRng(5).tokens(600, VOCAB);
+        let mut answered = first.clone();
+        for id in 0..7 {
+            let mut req = request(id, answered.clone(), greedy(), OUT + 1, keyed(1));
+            req.resumed_prompt_tokens = if id > 0 { first.len() as u32 } else { 0 };
+            h.submit(req);
+            h.run();
+            answered.extend(&h.outputs[&id]);
+            let points = h.eng.kv().current_points();
+            assert_eq!(points as u64, 2 + id.min(1), "{shape}: {id} continuations");
+        }
+        let next = [&first[..], &TestRng(6).tokens(40, VOCAB)].concat();
+        let cached = ask(&mut h, 60, &next, 1);
+        assert_eq!(cached, (first.len() as u32 - 1) / BS * BS, "{shape}");
+    }
+}
+
 /// Runs one request alone and returns how much of its prompt was cached, its answer held
 /// to the reference.
 fn ask(h: &mut Harness, id: u64, prompt: &[u32], key: usize) -> u32 {

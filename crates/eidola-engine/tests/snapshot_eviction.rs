@@ -52,7 +52,8 @@ fn layout(shape: &str, buffers: u32, host: u32) -> ModelSpec {
 
 /// State buffers that hold what `idle` conversations resume from (a next turn's point and a
 /// retry's) and what `running` ones need at once: those two while the next prompt is
-/// computed, and the two states it leaves. A tool loop's first prompt (`held`) is one more.
+/// computed, and the two states it leaves. The prompt a tool loop began with, or a continued
+/// answer's (`held`), is one more.
 fn floor(idle: u32, running: u32, held: u32) -> u32 {
     1 + idle * (2 + held) + running * (4 + held)
 }
@@ -209,6 +210,45 @@ fn a_tool_loop_keeps_the_prompt_its_next_turn_resumes_from() {
             h.run();
             let refused = h.finished[&60] == FinishReason::CachedPrefixMissing;
             assert_eq!(refused, !said, "{shape}");
+        }
+    }
+}
+
+/// However many times an answer is continued, its conversation keeps three snapshots: of the
+/// prompt that asked for it, which every continuation names, and the last continuation's two.
+/// In a pool of that many the others take neither of those a client goes on from: the next
+/// turn of the whole answer, or of that prompt. Unnamed, each continuation leaves one more.
+#[test]
+fn a_continued_answer_keeps_three_snapshots() {
+    for shape in SHAPES {
+        for (named, whole) in [(true, true), (true, false), (false, true)] {
+            let mut h = harness(layout(shape, floor(3, 1, 1), 0));
+            let first = TestRng(7).tokens(300, VOCAB);
+            let mut answered = first.clone();
+            for id in 0..7 {
+                let mut req = request(id, answered.clone(), greedy(), OUT + 1, keyed(0));
+                if named && id > 0 {
+                    req.resumed_prompt_tokens = first.len() as u32;
+                }
+                h.submit(req);
+                h.run();
+                h.flush();
+                answered.extend(&h.outputs[&id]);
+                let points = h.eng.kv().current_points();
+                let want = if named { id.min(1) } else { id };
+                assert_eq!(points as u64, 2 + want, "{shape}: {id} continuations");
+            }
+            if !named {
+                continue;
+            }
+            for key in 1..4 {
+                talk(&mut h, 100 * key as u64, key, 6);
+            }
+            assert!(h.eng.kv().stripped_states() > 0, "{shape}: pressure");
+            let from = if whole { &answered } else { &first };
+            let next = [&from[..], &TestRng(30).tokens(40, VOCAB)].concat();
+            let cached = ask(&mut h, 60, &next, OUT, 0);
+            assert_eq!(cached, resumable(from), "{shape}, whole {whole}");
         }
     }
 }

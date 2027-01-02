@@ -322,8 +322,8 @@ pub fn last_turn<C: Codec>(codec: &C, prompt: &[u32]) -> Option<usize> {
 ///
 /// The header is the one `prompt` itself ends with, or, where it continues an answer and so
 /// ends inside one, the tokens that open the assistant's turn and then `continued`: what the
-/// format's template writes after them for an answer that reasons. Read from the ids, which
-/// no text can spell a turn's in. `None` if there is no such message, or it opens no turn of
+/// format's template wrote after them for that answer, which depends on whether it was to
+/// reason. Read from the ids, which no text can spell a turn's in. `None` if there is no such message, or it opens no turn of
 /// its own.
 pub fn asked_by<C: Codec>(
     codec: &C,

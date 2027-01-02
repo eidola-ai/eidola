@@ -41,7 +41,8 @@
 //!   conversation resumes;
 //! - **held**: the boundary its request says a later one will resume from
 //!   ([`KvManager::hold_point`]), where that lies behind its own points: a turn after a
-//!   tool loop goes back to the prompt the loop began with.
+//!   tool loop goes back to the prompt the loop began with, and one after a continued
+//!   answer may go back to the prompt that asked for it.
 //!
 //! The held point's window is usually cached already and only kept. The branch and
 //! regeneration windows, and a held one computed again, are attached as soon as the
@@ -183,12 +184,15 @@
 //!   buffer if there is one, and never in place of another host snapshot. After them the
 //!   least recently used idle snapshot is demoted to the host tier (when it is ciphertext
 //!   with nothing queued) or taken back from its entry and zeroed; the entry stays, its
-//!   point no longer a hit. So a pool of two buffers for each idle conversation and four
-//!   for each running one (one more where a request names a fourth point), past the pad,
-//!   keeps every conversation's snapshots however long the others go on. Within either
-//!   kind, snapshots are ordered by when they were last attached, resumed from or
-//!   released by the sequence that left them, then by retention point: branch first,
-//!   continuation next, regeneration (where a client's declared prefix rests) last. A
+//!   point no longer a hit. So a pool of two buffers for each idle conversation (its last
+//!   request's regeneration and continuation points) and four for each running one, and
+//!   one more for either where its last request named a point to hold, past the pad,
+//!   keeps every conversation's snapshots however long the others go on. An answer
+//!   continued again and again needs no more than that as long as each continuation names
+//!   the same point; one that names none gives up nothing behind it, and adds one.
+//!   Within either kind, snapshots are ordered by when they were last attached, resumed
+//!   from or released by the sequence that left them, then by retention point: branch
+//!   first, continuation next, regeneration (where a client's declared prefix rests) last. A
 //!   snapshot a waiting request's hit would resume from is *awaited* ([`KvManager::await_snapshot`])
 //!   and reclaimed after every other: under a backlog the snapshot a queued request will
 //!   resume from is the least recently used of all, and taking it turns that request's
