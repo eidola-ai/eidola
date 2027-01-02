@@ -29,6 +29,8 @@ Across the entire serving path, identity is enforced structurally:
 
 **What it does not pin:** identical token-by-token output across different software or hardware. The weights hash pins *the model files*; the inference engine's code and compiled kernels are pinned separately by each [engine deployment's measurement](architecture.md#pinning-and-attestation). Loading the same verified weights in another engine will produce outputs that agree in substance, though differences in floating-point execution and sampling mean they won't match to the exact token.
 
+Some models are served with a second, much smaller model, a *drafter*, that guesses the next few tokens so answers arrive sooner. The model itself checks every guess and keeps only those it would have produced, so a drafter changes how fast an answer comes and not what it says. Its files have a hash of their own, computed the same way, which is pinned by the engine deployment's measurement and not by the model's weights hash.
+
 ## How the hash is computed
 
 The weights hash is deliberately simple to compute without Eidola's code:
