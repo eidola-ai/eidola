@@ -86,10 +86,10 @@ pub mod output;
 pub mod tokenizer;
 
 pub use encoding::{
-    EncodeOptions, Qwen4Prompt, ReasoningEffort, Segment, SpannedIds, encode, normalize_tools,
-    tool_schemas,
+    EncodeOptions, Qwen4Prompt, ReasoningEffort, Segment, SpannedIds, encode, encode_unfinished,
+    normalize_tools, tool_schemas,
 };
-pub use output::{OutputParser, ParsedResponse, parse_response_ids};
+pub use output::{OutputParser, ParsedResponse, call_start, parse_response_ids};
 pub use tokenizer::Qwen4Tokenizer;
 
 pub const IM_START: &str = "<|im_start|>";

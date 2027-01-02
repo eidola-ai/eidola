@@ -47,6 +47,14 @@
 //! and degrades to a string otherwise, so `arguments` is always valid JSON. A
 //! block with a repeated parameter name is not calls.
 //!
+//! # A block cut off
+//!
+//! The calls of a block come out together when it closes, so an output cut off in one
+//! is continued from the raw text of the whole block, the blank line before it included
+//! ([`DsmlParser::cut`]). [`call_controls`] says where such a text has its control
+//! tokens. A block that the encoder writes otherwise from the calls read out of it, a
+//! second block, and one of no calls are past continuing.
+//!
 //! Both parsers give the same result for any split of the text into chunks,
 //! scan linearly, and cannot panic.
 //!
@@ -54,7 +62,9 @@
 //! parameter name containing `" string="true">`, cannot be represented.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
+use super::encoding::written_as;
 use super::{
     CALLS_CLOSE, CALLS_OPEN, CALLS_SEPARATOR, INVOKE_CLOSE, INVOKE_OPEN, PARAMETER_CLOSE,
     PARAMETER_OPEN, THINK_END,
@@ -63,7 +73,103 @@ use crate::args::ToolSchemas;
 use crate::json;
 use crate::pysem::{is_py_space, py_strip};
 use crate::reasoning::{ReasoningDelta, ReasoningExtent};
-use crate::tool_call::{CallIdSource, ParsedToolCalls, ToolCall, ToolCallDelta, partial_suffix};
+use crate::tool_call::{
+    CallBlock, CallIdSource, ParsedToolCalls, ToolCall, ToolCallDelta, partial_suffix,
+};
+
+/// The one control token of a calls block, which every tag of it has.
+const DSML: &str = "｜DSML｜";
+
+/// Where the raw text of an unfinished calls block has its control tokens: in the tags
+/// the format writes there, in the order it writes them, from the start of `raw` on, the
+/// last of them perhaps cut short by its end. In a name, a parameter's name or a value
+/// it is text, and so is everything from where `raw` leaves the format. The first closing
+/// tag of a block ends it, as [`parse_complete`] reads one, though a name or a value
+/// spell it.
+pub fn call_controls(raw: &str) -> Vec<Range<usize>> {
+    let start = if raw.starts_with(CALLS_SEPARATOR) {
+        CALLS_SEPARATOR.len()
+    } else {
+        0
+    };
+    let end = raw.find(CALLS_CLOSE).map(|at| at + CALLS_CLOSE.len());
+    let mut tags = Tags {
+        text: &raw[..end.unwrap_or(raw.len())],
+        at: start,
+        controls: Vec::new(),
+    };
+    // Ends where a tag is missing or cut short.
+    let _ = tags.block();
+    tags.controls
+}
+
+/// Reads the tags of a raw calls block in order.
+struct Tags<'a> {
+    text: &'a str,
+    at: usize,
+    controls: Vec<Range<usize>>,
+}
+
+impl Tags<'_> {
+    fn block(&mut self) -> Option<()> {
+        const INVOKE: &str = "<｜DSML｜ invoke name=\"";
+        const PARAMETER: &str = "<｜DSML｜ parameter name=\"";
+        self.tag(&[CALLS_OPEN])?;
+        loop {
+            self.space();
+            if self.tag(&[INVOKE, CALLS_CLOSE])? == CALLS_CLOSE {
+                return None;
+            }
+            let name = self.until(&[PARAMETER_OPEN, INVOKE_CLOSE])?;
+            if !name.trim_end_matches(is_py_space).ends_with("\">") {
+                return None;
+            }
+            loop {
+                self.space();
+                if self.tag(&[PARAMETER, INVOKE_CLOSE])? == INVOKE_CLOSE {
+                    break;
+                }
+                let value = self.until(&[PARAMETER_CLOSE])?;
+                if !["\" string=\"true\">", "\" string=\"false\">"]
+                    .iter()
+                    .any(|marker| value.contains(marker))
+                {
+                    return None;
+                }
+                self.tag(&[PARAMETER_CLOSE])?;
+            }
+        }
+    }
+
+    fn space(&mut self) {
+        self.at = self.text.len() - skip_space(&self.text[self.at..]).len();
+    }
+
+    /// The one of `tags` that comes next, if all of it does.
+    fn tag<'t>(&mut self, tags: &[&'t str]) -> Option<&'t str> {
+        let rest = &self.text[self.at..];
+        let tag = tags.iter().find(|tag| begins(rest, tag))?;
+        let token = self.at + tag.find(DSML)?;
+        self.controls.push(token..token + DSML.len());
+        self.at += tag.len();
+        (rest.len() >= tag.len()).then_some(*tag)
+    }
+
+    /// The text up to the first of `tags`, which comes next.
+    fn until(&mut self, tags: &[&str]) -> Option<&str> {
+        let rest = &self.text[self.at..];
+        let (end, _) = rest
+            .match_indices('<')
+            .find(|(at, _)| tags.iter().any(|tag| begins(&rest[*at..], tag)))?;
+        self.at += end;
+        Some(&rest[..end])
+    }
+}
+
+/// Whether `text` starts with `tag`, or is a beginning of it that has its control token.
+fn begins(text: &str, tag: &str) -> bool {
+    text.starts_with(tag) || (tag.starts_with(text) && text.contains(DSML))
+}
 
 /// The longest suffix of `text` that may yet become the opening of a calls
 /// block, the blank line before it included.
@@ -335,6 +441,12 @@ pub fn parse_complete(text: &str, schemas: &ToolSchemas) -> ParsedToolCalls {
     out
 }
 
+/// `controls`, `by` bytes on.
+fn moved(controls: Vec<Range<usize>>, by: usize) -> Vec<Range<usize>> {
+    let on = |at: Range<usize>| at.start + by..at.end + by;
+    controls.into_iter().map(on).collect()
+}
+
 /// Where the parser is. Positions index [`DsmlParser::buf`], the text not yet
 /// given out or dropped.
 enum State {
@@ -365,6 +477,19 @@ pub struct DsmlParser {
     /// The last closed block was calls.
     after_calls: bool,
     emitted: usize,
+    /// Bytes of the text fed in that are no longer in `buf`.
+    passed: usize,
+}
+
+/// What an output cut off in or after a calls block had read past what was given out.
+#[derive(Debug, Default)]
+pub struct Cut {
+    /// Text that belongs to no block.
+    pub content: String,
+    /// The raw text, where it starts in the text fed in, and where in that text the
+    /// format has its control tokens.
+    pub raw: String,
+    pub block: CallBlock,
 }
 
 impl std::fmt::Debug for DsmlParser {
@@ -386,7 +511,47 @@ impl DsmlParser {
             buf: String::new(),
             after_calls: false,
             emitted: 0,
+            passed: 0,
         }
+    }
+
+    /// Nothing is fed yet, and the turn already has a block of calls.
+    pub fn resume_after_calls(&mut self) {
+        self.after_calls = true;
+        self.state = State::Between { scanned: 0 };
+    }
+
+    /// Ends a stream that was cut off in a block, or after one of calls: what was read
+    /// past what was given out. `None` where it was cut off anywhere else, which
+    /// [`Self::finish`] ends.
+    pub fn cut(&mut self) -> Option<Cut> {
+        let start = match self.state {
+            State::Content | State::Prose if self.buf.contains(DSML) => 0,
+            State::Content | State::Prose => return None,
+            State::Block { .. } | State::Between { .. } if self.after_calls => 0,
+            State::Block { start, .. } => start,
+            State::Between { .. } => return None,
+        };
+        let mut content = std::mem::take(&mut self.buf);
+        let raw = content.split_off(start);
+        if !gap_is_content(&content, false, false) {
+            content.clear();
+        }
+        let from = self.passed + start;
+        let controls = if self.after_calls {
+            // The format writes one block a turn.
+            Vec::new()
+        } else {
+            call_controls(&raw)
+        };
+        Some(Cut {
+            content,
+            block: CallBlock {
+                at: from..from + raw.len(),
+                controls: moved(controls, from),
+            },
+            raw,
+        })
     }
 
     /// Number of calls emitted so far.
@@ -454,9 +619,22 @@ impl DsmlParser {
                     let end = body_end + CALLS_CLOSE.len();
                     let gap = &buf[pos..start];
                     match parse_block(&buf[open + CALLS_OPEN.len()..body_end], &self.schemas) {
-                        Some(calls) => {
-                            // A block of no calls gives nothing out.
-                            delta.past_block |= !calls.is_empty();
+                        Some(mut calls) => {
+                            let raw = &buf[start..end];
+                            let comes_back = !calls.is_empty()
+                                && self.emitted == 0
+                                && !self.after_calls
+                                && written_as(&mut calls, raw);
+                            if comes_back {
+                                let from = self.passed + start;
+                                delta.blocks.push(CallBlock {
+                                    at: from..self.passed + end,
+                                    controls: moved(call_controls(raw), from),
+                                });
+                            } else {
+                                // A block of no calls gives nothing out, and is lost.
+                                delta.past_block = true;
+                            }
                             if gap_is_content(gap, self.after_calls, true) {
                                 delta.content.push_str(gap);
                             }
@@ -513,6 +691,7 @@ impl DsmlParser {
         }
         // Positions become relative to the text kept.
         self.buf.drain(..pos);
+        self.passed += pos;
         match &mut self.state {
             State::Content | State::Prose => {}
             State::Block {

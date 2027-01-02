@@ -148,10 +148,12 @@ impl Format for &'static Qwen4Tokenizer {
         let (ids, spans) = self
             .encode_prompt_as_sampled(prompt, turns, limit)
             .unwrap()?;
-        // A generated span still starts after the prompt's own tokens and ends its turn.
+        // A generated span still starts after the prompt's own tokens and ends its turn,
+        // where the prompt does not end inside it.
         for span in spans {
             assert!(self.is_special(ids[span.start as usize - 1]));
-            assert!(self.is_special(ids[span.end as usize - 1]));
+            let open = <Qwen4Tokenizer as Codec>::unfinished(prompt).is_some();
+            assert!(open || self.is_special(ids[span.end as usize - 1]));
         }
         Some(ids)
     }
@@ -211,6 +213,7 @@ fn turn_lengths(lengths: Vec<(Slot, Lengths)>) -> TurnLengths {
         match slot {
             Slot::Reasoning => turn.reasoning = Some(lengths),
             Slot::Content => turn.content = Some(lengths),
+            Slot::Unfinished => turn.unfinished = Some(lengths),
             Slot::Call(call) => {
                 turn.calls.resize(turn.calls.len().max(call + 1), None);
                 turn.calls[call] = Some(lengths);
@@ -341,6 +344,7 @@ fn holds<F: Format>(format: F) {
             }),
             content: Some(vec![1]),
             calls: vec![Some(vec![255, 255]); 3],
+            unfinished: None,
         };
         let ignored = format.encode(&rendered, &[wrong], usize::MAX).unwrap();
         prop_assert_eq!(decoded(codec, &ignored), decoded(codec, &canonical));
@@ -471,4 +475,45 @@ fn a_qwen35_answer_comes_back_as_it_was_sampled() {
 #[test]
 fn a_qwen4_answer_comes_back_as_it_was_sampled() {
     holds(support::tokenizer());
+}
+
+/// The lengths of a raw text are used for all of it or none: a list that is the beginning
+/// of the text's, or goes on past it, changes no id, though every piece it names is a token.
+fn raw_lengths_add_up<F: Format>(
+    format: F,
+    raw: &str,
+    added: &str,
+    prompt: &<F::Codec as Codec>::Prompt,
+) {
+    let at = raw.find(added).unwrap();
+    let mut sizes = vec![1; at];
+    sizes.push(u8::try_from(added.len()).unwrap());
+    sizes.extend(vec![1; raw.len() - at - added.len()]);
+    let encoded = |sizes: Option<&[u8]>| {
+        let turns = [TurnLengths {
+            unfinished: sizes.map(Lengths::from),
+            ..TurnLengths::default()
+        }];
+        format.encode(prompt, &turns, usize::MAX).unwrap()
+    };
+    let plain = encoded(None);
+    assert!(encoded(Some(&sizes)).len() > plain.len());
+    assert_eq!(encoded(Some(&sizes[..sizes.len() - 1])), plain);
+    sizes.push(1);
+    assert_eq!(encoded(Some(&sizes)), plain);
+}
+
+#[test]
+fn the_lengths_of_a_raw_text_are_used_whole_or_not() {
+    let messages =
+        json!([{"role": "user", "content": "q"}, {"role": "assistant", "content": null}]);
+    let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
+    let raw = "<tool_call>\n<function=look>\n<parameter=q>\nthe tides";
+    let prompt = qwen4::encode_unfinished(&input, &qwen4::EncodeOptions::default(), raw).unwrap();
+    raw_lengths_add_up(support::tokenizer(), raw, "<tool_call>", &prompt);
+    let raw = "\n\n<｜DSML｜ calls>\nthe tides";
+    let prompt =
+        deepseek::encode_unfinished(&input, deepseek::EncodeOptions::new(true), raw).unwrap();
+    let text = Text::load(ChatFormat::DeepSeekV4_1, "deepseek");
+    raw_lengths_add_up(text, raw, "｜DSML｜", &prompt);
 }

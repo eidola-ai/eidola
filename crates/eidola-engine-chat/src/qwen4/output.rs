@@ -50,15 +50,24 @@
 //! continued message is read from the field its prompt ends in: by a parser
 //! that thinks when that is the reasoning, and by one that does not when it is
 //! the content.
+//!
+//! An output cut off in a call, or between two, is continued from the calls given out
+//! and the raw text after them ([`OutputParser::unfinished`]), by a parser that has read
+//! that text ([`OutputParser::resume`]). [`call_start`] says where such a text has its
+//! control token. A call is given out after a check that it renders back to the ids it
+//! was read from; one that does not severs.
+
+use std::ops::Range;
 
 use crate::args::{ToolSchemas, arguments_object};
 use crate::error::ChatError;
 use crate::json::{self, Json};
 use crate::output::{ChatDelta, FinishReason, StopCause, finish_reason};
-use crate::pysem::py_strip;
+use crate::pysem::{is_py_space, py_strip};
 use crate::tokenizer::Detokenizer;
 use crate::tool_call::{CallIdSource, ToolCall};
 
+use super::encoding::written_as;
 use super::tokenizer::Qwen4Tokenizer;
 use super::{IM_END, THINK_END, THINK_START, TOOL_CALL_END, TOOL_CALL_START};
 
@@ -247,6 +256,16 @@ pub fn parse_response_ids(
     })
 }
 
+/// Where the raw text of an unfinished call has its one control token: a
+/// `<tool_call>` that only whitespace comes before. Any other tag in `raw` is text
+/// of the call's, or text that is none, whatever it spells.
+pub fn call_start(raw: &str) -> Option<Range<usize>> {
+    let at = raw.len() - raw.trim_start_matches(is_py_space).len();
+    raw[at..]
+        .starts_with(TOOL_CALL_START)
+        .then(|| at..at + TOOL_CALL_START.len())
+}
+
 /// Where the parser is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -258,14 +277,26 @@ enum State {
     AfterBlock,
 }
 
+/// Joins what a later push gave onto `into`.
+fn append(into: &mut ChatDelta, next: ChatDelta) {
+    into.reasoning_content.push_str(&next.reasoning_content);
+    into.content.push_str(&next.content);
+    into.tool_calls.extend(next.tool_calls);
+}
+
 /// The streaming output parser for one Qwen4 response.
 pub struct OutputParser {
     controls: Controls,
     state: State,
     /// Decodes the current span between control ids.
     detok: Detokenizer,
-    /// The current block's bytes.
-    block: Vec<u8>,
+    /// The bytes read since the last call, its `</tool_call>` left out: whitespace, then
+    /// the current block with its tag.
+    raw: Vec<u8>,
+    /// Where the current block's text starts in `raw`, after its tag.
+    block: usize,
+    /// A control token was read as the current block's text.
+    stray: bool,
     /// Text after the last block, not yet known to be content.
     gap: String,
     /// The last block was a call.
@@ -278,6 +309,11 @@ pub struct OutputParser {
     severed: bool,
     /// Something was read in the current state.
     begun: bool,
+    /// The content is empty because the reasoning has just ended, not because the
+    /// output has not started.
+    opened: bool,
+    /// [`OutputParser::unfinished`].
+    unfinished: Option<String>,
     /// The output was cut off in the reasoning or the content, with something
     /// read of it.
     whole: bool,
@@ -313,7 +349,9 @@ impl OutputParser {
                 State::Content
             },
             detok: Detokenizer::new(false),
-            block: Vec::new(),
+            raw: Vec::new(),
+            block: 0,
+            stray: false,
             gap: String::new(),
             after_call: false,
             ended: false,
@@ -322,8 +360,42 @@ impl OutputParser {
             calls: 0,
             severed: false,
             begun: false,
+            opened: false,
+            unfinished: None,
             whole: false,
         })
+    }
+
+    /// Reads the raw text an earlier output was cut off in ([`Self::unfinished`]), which
+    /// this one goes on from, before anything else. Answers what that text gives out by
+    /// itself: nothing where it is the beginning of a call. `after_calls` where the turn
+    /// already has a call. Its control token is where [`call_start`] says.
+    pub fn resume(&mut self, raw: &str, after_calls: bool) -> ChatDelta {
+        let mut delta = ChatDelta::default();
+        self.opened = true;
+        if after_calls {
+            self.state = State::AfterBlock;
+            self.after_call = true;
+        } else {
+            self.state = State::Content;
+        }
+        let mut text = raw;
+        if let Some(tag) = call_start(raw) {
+            append(
+                &mut delta,
+                self.push_text_bytes(&raw.as_bytes()[..tag.start]),
+            );
+            if self.tools.is_some() {
+                self.open_block(&mut delta);
+            } else {
+                // No call is read: the tag is text, and comes back as none.
+                self.severed = true;
+                append(&mut delta, self.push_text_bytes(TOOL_CALL_START.as_bytes()));
+            }
+            text = &raw[tag.end..];
+        }
+        append(&mut delta, self.push_text_bytes(text.as_bytes()));
+        delta
     }
 
     /// Feeds one generated id. An id past the vocabulary is refused
@@ -350,20 +422,22 @@ impl OutputParser {
                 self.end_span(&mut delta);
                 self.state = State::Content;
                 self.begun = false;
+                self.opened = true;
             }
             State::Content | State::AfterBlock if id == c.call_start && self.tools.is_some() => {
-                self.end_span(&mut delta);
-                self.block.clear();
-                self.state = State::Block;
+                self.open_block(&mut delta);
             }
             State::Block if id == c.call_end => {
                 self.close_block(&mut delta);
                 self.state = State::AfterBlock;
             }
             _ => {
-                // In a block it is not given out yet, and the block's text severs.
-                self.severed |= tokenizer.is_special(id) && self.state != State::Block;
-                self.begun = true;
+                // In a block it is not given out yet.
+                if self.state == State::Block {
+                    self.stray |= tokenizer.is_special(id);
+                } else {
+                    self.severed |= tokenizer.is_special(id);
+                }
                 self.text(&mut delta, bytes);
             }
         }
@@ -387,15 +461,26 @@ impl OutputParser {
 
     /// Bytes that are text in the current state.
     fn text(&mut self, delta: &mut ChatDelta, bytes: &[u8]) {
+        self.begun |= !bytes.is_empty();
         match self.state {
             State::Reasoning => delta.reasoning_content = self.detok.push_bytes(bytes),
             State::Content => delta.content = self.detok.push_bytes(bytes),
             State::AfterBlock => {
+                self.raw.extend_from_slice(bytes);
                 let text = self.detok.push_bytes(bytes);
                 self.after_block_text(delta, &text);
             }
-            State::Block => self.block.extend_from_slice(bytes),
+            State::Block => self.raw.extend_from_slice(bytes),
         }
+    }
+
+    /// A `<tool_call>` that opens a block.
+    fn open_block(&mut self, delta: &mut ChatDelta) {
+        self.end_span(delta);
+        self.raw.extend_from_slice(TOOL_CALL_START.as_bytes());
+        self.block = self.raw.len();
+        self.stray = false;
+        self.state = State::Block;
     }
 
     /// Ends the span being decoded: bytes of an unfinished character become
@@ -419,6 +504,9 @@ impl OutputParser {
             delta.content = std::mem::take(&mut self.gap);
             delta.content.push_str(text);
             self.state = State::Content;
+            self.raw.clear();
+            // The format writes no text after a call.
+            self.severed |= self.after_call;
         }
     }
 
@@ -431,7 +519,8 @@ impl OutputParser {
     }
 
     fn close_block(&mut self, delta: &mut ChatDelta) {
-        let text = String::from_utf8_lossy(&std::mem::take(&mut self.block)).into_owned();
+        let raw = std::mem::take(&mut self.raw);
+        let text = String::from_utf8_lossy(&raw[self.block..]).into_owned();
         let schemas = self
             .tools
             .as_ref()
@@ -447,9 +536,13 @@ impl OutputParser {
                 (call.name.to_string(), json::dumps_default(&arguments))
             });
         self.release_gap(delta, call.is_some());
-        // A call is not sent back open, nor is a block that is none the text it is
-        // given out as: its tags were control tokens.
-        self.severed = true;
+        // A call comes back as the format writes one of its name and arguments, with
+        // nothing before it. A block that is none does not as the text it is given out
+        // as: its tags were control tokens.
+        self.severed |= self.stray
+            || !call
+                .as_ref()
+                .is_some_and(|(name, arguments)| written_as(name, arguments, &raw));
         match call {
             Some((name, arguments)) => {
                 delta.tool_calls.push(ToolCall {
@@ -474,17 +567,34 @@ impl OutputParser {
     pub fn finish(&mut self, cause: StopCause) -> (ChatDelta, FinishReason) {
         let mut delta = ChatDelta::default();
         let in_text = matches!(self.state, State::Reasoning | State::Content);
-        let cut = cause == StopCause::MaxTokens;
-        self.whole = cut && !self.ended && in_text && self.begun;
+        let cut = cause == StopCause::MaxTokens && !self.ended;
+        self.whole = cut && in_text && self.begun;
+        let between = match self.state {
+            State::Block => true,
+            State::AfterBlock => self.after_call,
+            State::Content => self.opened && !self.begun,
+            State::Reasoning => false,
+        };
+        if cut && between {
+            self.severed |= self.stray || std::str::from_utf8(&self.raw).is_err();
+            let raw = std::mem::take(&mut self.raw);
+            self.unfinished = Some(String::from_utf8_lossy(&raw).into_owned());
+            self.ended = true;
+            self.state = State::AfterBlock;
+            return (delta, finish_reason(cause, self.calls > 0));
+        }
         self.end_span(&mut delta);
         // After the span's end: a character left unfinished is lossy too. A block left
-        // open is given out with its tag as text. And of an output cut off, what was
-        // read and not given out is lost for good.
-        self.severed |= self.detok.is_lossy() || self.state == State::Block || (cut && !self.whole);
+        // open by an output that ended is given out with its tag as text. And of an output
+        // cut off, what was read and not given out is lost for good.
+        self.severed |= self.detok.is_lossy()
+            || self.state == State::Block
+            || (cause == StopCause::MaxTokens && !self.whole);
         match self.state {
             State::Block => {
                 self.release_gap(&mut delta, false);
-                let text = String::from_utf8_lossy(&std::mem::take(&mut self.block)).into_owned();
+                let raw = std::mem::take(&mut self.raw);
+                let text = String::from_utf8_lossy(&raw[self.block..]).into_owned();
                 delta.content.push_str(TOOL_CALL_START);
                 delta.content.push_str(&text);
             }
@@ -498,16 +608,24 @@ impl OutputParser {
 
     /// After [`Self::finish`]: whether the output was cut off where it can be
     /// continued from what was given out. The texts, sent back as an open-ended
-    /// final message, are then the text that was read with its control tokens in
-    /// their places, and the next id goes on in the field it would have.
+    /// final message, and the calls and the raw text ([`Self::unfinished`]) after them
+    /// are then the text that was read with its control tokens in their places, and the
+    /// next id goes on where it would have.
     ///
     /// Not where a control token was read as text, which comes back spelled in
-    /// ordinary ids; where bytes that are not UTF-8 were replaced; once a tool
-    /// call has begun, whether or not it became one; before anything was read of
-    /// the field, which a message sent back does not have; nor after an output
-    /// that ended, by its end-of-sequence or a stop sequence.
+    /// ordinary ids; where bytes that are not UTF-8 were replaced; after a call that
+    /// does not render back to what was read, or a block that became none; before
+    /// anything was read at all; nor after an output that ended, by its
+    /// end-of-sequence or a stop sequence.
     pub fn resumes_exactly(&self) -> bool {
-        self.whole && !self.severed
+        (self.whole || self.unfinished.is_some()) && !self.severed
+    }
+
+    /// After [`Self::finish`]: the raw text read after everything given out, where the
+    /// output was cut off in a call, between two, or right after the reasoning; empty
+    /// where nothing was. `None` for an output that ended any other way.
+    pub fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_deref()
     }
 
     /// What the caller feeds next is not what was sampled ([`Self::push_text_bytes`]),

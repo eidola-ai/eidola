@@ -232,6 +232,51 @@ fn a_continuation_names_the_prompt_that_asked_for_it() {
     }
 }
 
+/// So does an answer that goes on from a half-written call, whatever it gave out before it,
+/// in the formats that take one back.
+#[test]
+fn a_half_written_call_names_the_prompt_that_asked_for_it() {
+    for (name, model) in &models() {
+        if !model.codec().format().continues_unfinished() {
+            continue;
+        }
+        let tokens = |turn: &[Value], effort: &str| {
+            let mut input = vec![json!({"type": "message", "role": "user", "content": "go"})];
+            input.extend_from_slice(turn);
+            let body = json!({"model": "m", "input": input, "reasoning_effort": effort,
+                "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}]});
+            let (request, _) = parse_request(body.to_string().as_bytes(), "m").unwrap();
+            let request = pipeline::prepare(model, &SaltDeriver::new(), 1 << 24, 1, request)
+                .unwrap()
+                .request;
+            (request.prompt, request.resumed_prompt_tokens as usize)
+        };
+        let reasoning = json!({"type": "reasoning", "content": "I wonder"});
+        let message = json!({"type": "message", "role": "assistant", "content": "So"});
+        let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
+        for effort in ["none", "high"] {
+            let (first, _) = tokens(&[], effort);
+            for before in [
+                vec![],
+                vec![message.clone()],
+                vec![call.clone()],
+                vec![message.clone(), call.clone()],
+                vec![reasoning.clone(), message.clone()],
+            ] {
+                if effort == "none" && before.contains(&reasoning) {
+                    continue;
+                }
+                for raw in ["", "<tool_call>\n<fun", "\n\n<｜DSML｜ calls>\n"] {
+                    let unfinished = json!({"type": "unfinished", "content": raw});
+                    let (prompt, resumed) = tokens(&[&before[..], &[unfinished]].concat(), effort);
+                    assert!(prompt.starts_with(&first));
+                    assert_eq!(resumed, first.len(), "{name}, {effort}: {before:?} {raw:?}");
+                }
+            }
+        }
+    }
+}
+
 /// What naming it costs a long prompt, beside preparing it.
 #[test]
 #[ignore = "a latency measurement"]

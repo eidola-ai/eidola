@@ -7,7 +7,9 @@
 //! adds its own: no `credentials` (the gateway's, never forwarded). Anything else is
 //! refused, so the engine's own parameter surface is not reachable from outside. A
 //! continuation (a last item whose `status` is `incomplete`) is part of the subset: its
-//! prompt ends inside that item.
+//! prompt ends inside that item. So is a last item that is `unfinished`, in the formats that
+//! take one: its prompt ends with that item's raw text, and the answer's first item is what
+//! the text became.
 //!
 //! The items are grouped into the chat messages the prompt formats are written for
 //! (`items::chat_messages`, the only grouping). The strict type only validates `tools`:
@@ -73,8 +75,9 @@ pub struct ValidRequest {
     /// The final message's field the prompt continues, or `None` for a new assistant
     /// turn.
     pub continuation: Option<ContinueField>,
-    /// The request ends with an unfinished item, which is in none of `messages`.
-    pub unfinished: bool,
+    /// The raw text of the unfinished item the request ends with. The last of `messages`
+    /// is then the assistant's it goes on from, which may say nothing.
+    pub unfinished: Option<String>,
     /// The declared cached prefix, checked against the tokenized prompt and then by the
     /// engine at admission.
     pub cached_prefix: Option<CachedPrefix>,
@@ -105,6 +108,9 @@ pub struct AnswerOf {
     /// The item the answer continues, as the request sent it but for its `status` and
     /// `tokens`.
     pub continued: Option<Item>,
+    /// Where the answer goes on from an unfinished item, the items of its turn before that
+    /// one.
+    pub before: Option<Vec<Item>>,
 }
 
 /// More than is kept.
@@ -143,12 +149,32 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
     // with it the reusable cache prefix, relative to the same request under "auto").
     let shown = subset.tool_choice == ToolChoice::Auto && req.tools.is_some();
 
-    let (messages, turns) = {
+    let (mut messages, mut turns, last) = {
         let messages = items::chat_messages(&req.input);
         let turns = turn_lengths(&messages, &req.input);
-        (Json::Array(messages.iter().map(message).collect()), turns)
+        let last = messages
+            .last()
+            .filter(|message| message.role == items::ChatRole::Assistant)
+            .map(|message| message.first_item);
+        let messages: Vec<Json> = messages.iter().map(message).collect();
+        (messages, turns, last)
     };
-    let unfinished = matches!(req.input.last(), Some(Item::Unfinished { .. }));
+    let (mut unfinished, mut before) = (None, None);
+    if let Some(Item::Unfinished { content, tokens }) = req
+        .input
+        .pop_if(|item| matches!(item, Item::Unfinished { .. }))
+    {
+        if last.is_none() {
+            messages.push(nothing_said());
+            turns.push(TurnLengths::default());
+        }
+        if let Some(turn) = turns.last_mut() {
+            turn.unfinished = tokens.and_then(|tokens| run_lengths(tokens.iter()));
+        }
+        before = Some(req.input.split_off(last.unwrap_or(req.input.len())));
+        unfinished = Some(content);
+    }
+    let messages = Json::Array(messages);
     let continued = subset.continuation.and_then(|_| {
         let mut item = req.input.pop()?;
         match &mut item {
@@ -191,6 +217,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<(ValidRequest, Answe
         },
         reasoning_effort: request.reasoning_effort,
         continued,
+        before,
     };
     let parse_tools = tools
         .as_ref()
@@ -251,6 +278,14 @@ fn message(message: &ChatMessage<'_>) -> Json {
     Json::Object(members)
 }
 
+/// The assistant's message where an unfinished item is the first of its turn.
+pub(crate) fn nothing_said() -> Json {
+    Json::Object(vec![
+        member("role", text(items::ChatRole::Assistant.as_str())),
+        member("content", Json::Null),
+    ])
+}
+
 fn call(call: &FunctionCall<'_>) -> Json {
     let mut members = vec![
         member("id", text(call.call_id)),
@@ -288,6 +323,7 @@ fn turn_lengths(messages: &[ChatMessage<'_>], input: &[Item]) -> Vec<TurnLengths
                 reasoning: message.reasoning.and_then(|_| given(message.first_item)),
                 content: message.content.and_then(|_| given(content)),
                 calls: (calls..calls + message.calls.len()).map(given).collect(),
+                unfinished: None,
             }
         })
         .collect()
@@ -360,7 +396,9 @@ impl Answer {
 
     /// Opens `item`, of whose text nothing is given out.
     fn start(&mut self, item: Item, events: &mut Vec<Event>) {
-        self.close(matches!(item, Item::FunctionCall { .. }), events);
+        // What is unfinished after a message is a call.
+        let called = matches!(item, Item::FunctionCall { .. } | Item::Unfinished { .. });
+        self.close(called, events);
         let started = match &item {
             Item::Message { .. } => StartedItem::Message,
             Item::Reasoning { .. } => StartedItem::Reasoning,
@@ -440,6 +478,19 @@ impl Answer {
             events.push(Event::NotContinuable);
         }
         self.push(std::mem::take(&mut step.delta), events);
+        if let Some(raw) = step.unfinished.take() {
+            self.start(
+                Item::Unfinished {
+                    content: String::new(),
+                    tokens: None,
+                },
+                events,
+            );
+            if !raw.is_empty() {
+                self.text(raw, events);
+            }
+            self.close(false, events);
+        }
         step
     }
 
@@ -501,6 +552,7 @@ impl Answer {
         let index = self.items.len().saturating_sub(1) as u32;
         if let Some(
             Item::Reasoning { content, .. }
+            | Item::Unfinished { content, .. }
             | Item::FunctionCall {
                 arguments: content, ..
             }
@@ -532,20 +584,20 @@ impl Answer {
     }
 }
 
-/// Which of their one assistant message's texts each of `items` is. `None` where one is
-/// unfinished, whose text is in no message.
-pub(crate) fn slots(items: &[Item]) -> Option<Vec<Slot>> {
+/// Which of their one assistant message's texts each of `items` is, or the raw text after
+/// them.
+pub(crate) fn slots(items: &[Item]) -> Vec<Slot> {
     let mut calls = 0;
     items
         .iter()
         .map(|item| match item {
-            Item::Reasoning { .. } => Some(Slot::Reasoning),
-            Item::Message { .. } | Item::FunctionCallOutput { .. } => Some(Slot::Content),
+            Item::Reasoning { .. } => Slot::Reasoning,
+            Item::Message { .. } | Item::FunctionCallOutput { .. } => Slot::Content,
             Item::FunctionCall { .. } => {
                 calls += 1;
-                Some(Slot::Call(calls - 1))
+                Slot::Call(calls - 1)
             }
-            Item::Unfinished { .. } => None,
+            Item::Unfinished { .. } => Slot::Unfinished,
         })
         .collect()
 }

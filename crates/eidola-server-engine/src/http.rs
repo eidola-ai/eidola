@@ -576,6 +576,7 @@ async fn admit(state: Arc<AppState>, request: Request) -> Result<Admitted, ApiEr
         request,
         prompt_tokens,
         output,
+        resumed,
         stop,
         window_bound,
         declared,
@@ -600,8 +601,9 @@ async fn admit(state: Arc<AppState>, request: Request) -> Result<Admitted, ApiEr
         prompt_tokens,
     };
     let call_prefix = pipeline::random_id("call_");
-    let decoder =
-        Decoder::new(state.model.clone(), output, stop, call_prefix).window_bound(window_bound);
+    let decoder = Decoder::new(state.model.clone(), output, stop, call_prefix)
+        .window_bound(window_bound)
+        .resuming(resumed);
     let run = Run {
         state,
         guard,
@@ -931,6 +933,15 @@ impl ItemEvents {
         }
         if let Some(item) = self.continued.take() {
             self.answer = Answer::continuing(item, &mut events);
+        }
+        if let Some(decoder) = &mut self.decoder {
+            self.answer.push(decoder.opening(), &mut events);
+            // It is the request's own text: nothing is generated yet.
+            for event in &mut events {
+                if let Event::ItemDelta { output_tokens, .. } = event {
+                    *output_tokens = Some(0);
+                }
+            }
         }
         push_events(framer, &events);
     }

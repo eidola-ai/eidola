@@ -92,6 +92,31 @@ fn continued(
     (prompt, field)
 }
 
+/// The prompt of a request that goes on from what `cut` gave out, and what its output is
+/// read from: the field of the message it continues, or the raw text after it.
+fn gone_on(
+    thinking: bool,
+    tools: Option<&Value>,
+    cut: &Parsed,
+) -> (Prompt, &'static str, Option<String>) {
+    let Some(raw) = &cut.unfinished else {
+        let (prompt, field) = continued(thinking, tools, &cut.reasoning, &cut.content);
+        return (prompt, field, None);
+    };
+    let calls: Vec<Value> = (cut.calls.iter())
+        .map(|(name, arguments)| json!({"function": {"name": name, "arguments": arguments}}))
+        .collect();
+    let messages = json!([
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "reasoning_content": cut.reasoning, "content": cut.content,
+            "tool_calls": calls},
+    ]);
+    let prompt =
+        deepseek::encode_unfinished(&input(&messages, tools), options(thinking, None), raw)
+            .expect("an unfinished block the client would send renders");
+    (prompt, "content", Some(raw.clone()))
+}
+
 /// What a parse gave out, and its verdicts.
 #[derive(Debug, Default)]
 struct Parsed {
@@ -100,6 +125,8 @@ struct Parsed {
     calls: Vec<(String, String)>,
     /// [`OutputParser::resumes_exactly`].
     exact: bool,
+    /// [`OutputParser::unfinished`].
+    unfinished: Option<String>,
 }
 
 fn parser(
@@ -121,6 +148,7 @@ fn finished(mut parser: OutputParser, mut parsed: Parsed, cause: StopCause) -> P
         .calls
         .extend(tail.tool_calls.into_iter().map(|c| (c.name, c.arguments)));
     parsed.exact = parser.resumes_exactly();
+    parsed.unfinished = parser.unfinished().map(str::to_string);
     parsed
 }
 
@@ -131,8 +159,23 @@ fn parse_text(
     tools: Option<ToolSchemas>,
     continuing: Option<&'static str>,
 ) -> Parsed {
+    parse_after(None, text, thinking, tools, continuing)
+}
+
+/// [`parse_text`] of an output that goes on from a raw text, and whether after calls.
+fn parse_after(
+    raw: Option<(&str, bool)>,
+    text: &str,
+    thinking: bool,
+    tools: Option<ToolSchemas>,
+    continuing: Option<&'static str>,
+) -> Parsed {
     let mut p = parser(thinking, tools, continuing);
-    let delta = p.push_text(text);
+    let mut delta = raw.map_or_else(Default::default, |(raw, called)| p.resume(raw, called));
+    let more = p.push_text(text);
+    delta.reasoning_content.push_str(&more.reasoning_content);
+    delta.content.push_str(&more.content);
+    delta.tool_calls.extend(more.tool_calls);
     let parsed = Parsed {
         reasoning: delta.reasoning_content,
         content: delta.content,
@@ -194,10 +237,8 @@ fn generations(thinking: bool) -> &'static [&'static str] {
 /// partial output joined to the continuation's output is the uninterrupted
 /// output either way.
 ///
-/// The cuts the parser refuses: right after `</think>` with no answer yet (the
-/// partial reads as reasoning only, so the continuation leaves the `</think>`
-/// out and the model writes it again), and right after a lone `</think>` (no
-/// output to send back).
+/// Right after `</think>` with no answer yet, the cut goes on from an empty raw text. The
+/// cuts the parser refuses are those after a `<think>` the model wrote as text.
 #[test]
 fn a_generation_cut_after_any_token_continues_into_the_same_output() {
     let tokenizer = &*TOKENIZER;
@@ -230,7 +271,7 @@ fn a_generation_cut_after_any_token_continues_into_the_same_output() {
                     continue;
                 }
                 let cut = parse_tokens(&generated[..k], thinking, None, StopCause::MaxTokens);
-                let (prompt, field) = continued(thinking, None, &cut.reasoning, &cut.content);
+                let (prompt, field, _) = gone_on(thinking, None, &cut);
                 let label =
                     format!("cut after {k} tokens of {generation:?} (thinking: {thinking})");
                 let prompt_ids = tokenizer.encode_prompt(&prompt).unwrap();
@@ -272,7 +313,7 @@ fn a_generation_cut_after_any_token_continues_into_the_same_output() {
         }
     }
     assert!(cuts > 60, "only {cuts} cuts checked");
-    assert!(refused >= 3, "only {refused} cuts refused");
+    assert!(refused >= 1, "only {refused} cuts refused");
 }
 
 /// A generation continued again and again: each request continues what the
@@ -314,7 +355,12 @@ fn a_generation_continued_many_times_joins_into_the_same_output() {
                     }
                     reasoning.push_str(&cut.reasoning);
                     content.push_str(&cut.content);
-                    let (prompt, field) = continued(thinking, None, &reasoning, &content);
+                    let so_far = Parsed {
+                        reasoning: reasoning.clone(),
+                        content: content.clone(),
+                        ..cut
+                    };
+                    let (prompt, field, _) = gone_on(thinking, None, &so_far);
                     assert_eq!(
                         tokenizer.encode_prompt(&prompt).unwrap(),
                         whole_ids[..original_ids.len() + to],
@@ -587,8 +633,8 @@ fn weather_tools() -> (Value, ToolSchemas) {
 /// and a parser resumed from where that prompt ends turns the rest of the
 /// generation into exactly what an uninterrupted parse gives: the same
 /// reasoning, the same answer, the same tool calls. The sweep also requires
-/// that some cuts are continuable and that every cut inside a delimiter, or
-/// past a calls block, is not.
+/// that every cut from the block's first control token on is continuable where the
+/// reasoning had ended, and that none inside another delimiter is.
 #[test]
 fn a_cut_that_says_it_continues_exactly_resumes_into_the_uninterrupted_parse() {
     let (tools, schemas) = weather_tools();
@@ -607,7 +653,7 @@ fn a_cut_that_says_it_continues_exactly_resumes_into_the_uninterrupted_parse() {
         "Prose mentioning <｜DSML｜ calls> as text.".to_string(),
     ];
     let delimiters = ["</think>", "\n\n<｜DSML｜ calls>", "<｜DSML｜ calls>"];
-    let (mut continuable, mut inside) = (0, 0);
+    let (mut continuable, mut inside, mut blocks) = (0, 0, 0);
     for (thinking, generations) in [
         (true, &thinking_generations[..]),
         (false, &chat_generations[..]),
@@ -618,30 +664,35 @@ fn a_cut_that_says_it_continues_exactly_resumes_into_the_uninterrupted_parse() {
             for (i, _) in generation.char_indices().skip(1) {
                 let (cut, rest) = generation.split_at(i);
                 let first = parse_text(cut, thinking, Some(schemas.clone()), None);
+                let label = format!("cut at {i} of {generation:?}");
+                // Up to where the block's first control token ends.
                 let in_delimiter = delimiters.iter().any(|d| {
                     d.char_indices()
                         .skip(1)
+                        .take_while(|(k, _)| !d[..*k].contains("｜DSML｜"))
                         .any(|(k, _)| cut.ends_with(&d[..k]) && rest.starts_with(&d[k..]))
                 });
-                let past_a_block = cut.contains("<｜DSML｜ calls>") && whole.calls.len() == 1;
-                if in_delimiter || past_a_block {
+                let in_block = cut.contains("<｜DSML｜") && whole.calls.len() == 1;
+                if in_block {
+                    blocks += 1;
+                    let ended = !thinking || cut.contains("</think>");
+                    assert_eq!(first.exact, ended, "{label}");
+                    let closed = cut.ends_with("</｜DSML｜ calls>");
+                    assert!(
+                        !ended || first.unfinished.is_some() && closed != first.calls.is_empty()
+                    );
+                } else if in_delimiter {
                     inside += 1;
-                    assert!(!first.exact, "cut at {i} of {generation:?}");
+                    assert!(!first.exact, "{label}");
                 }
                 if !first.exact {
                     continue;
                 }
                 continuable += 1;
-                assert!(first.calls.is_empty(), "a call is never a continued answer");
-                let (prompt, field) =
-                    continued(thinking, Some(&tools), &first.reasoning, &first.content);
-                assert_eq!(
-                    prompt.text(),
-                    format!("{original}{cut}"),
-                    "cut at {i} of {generation:?}"
-                );
-                let second = parse_text(rest, thinking, Some(schemas.clone()), Some(field));
-                let label = format!("cut at {i} of {generation:?}");
+                let (prompt, field, raw) = gone_on(thinking, Some(&tools), &first);
+                assert_eq!(prompt.text(), format!("{original}{cut}"), "{label}");
+                let raw = raw.as_deref().map(|raw| (raw, !first.calls.is_empty()));
+                let second = parse_after(raw, rest, thinking, Some(schemas.clone()), Some(field));
                 assert_eq!(
                     format!("{}{}", first.reasoning, second.reasoning),
                     whole.reasoning,
@@ -652,12 +703,13 @@ fn a_cut_that_says_it_continues_exactly_resumes_into_the_uninterrupted_parse() {
                     whole.content,
                     "{label}"
                 );
-                assert_eq!(second.calls, whole.calls, "{label}");
+                assert_eq!([first.calls, second.calls].concat(), whole.calls, "{label}");
             }
         }
     }
     assert!(continuable > 100, "only {continuable} continuable cuts");
     assert!(inside > 20, "only {inside} cuts inside a delimiter");
+    assert!(blocks > 300, "only {blocks} cuts in a block");
 }
 
 /// Ids for `pieces`, each encoded on its own: the placeholder split across
