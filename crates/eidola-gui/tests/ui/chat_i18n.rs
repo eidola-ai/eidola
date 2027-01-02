@@ -363,6 +363,75 @@ fn spoken(entries: &[(String, ProbeEntry)]) -> Vec<String> {
         .collect()
 }
 
+/// A reply whose connection was lost says so, on screen and aloud, until it
+/// goes on, and in no ending of its turn is that left behind.
+#[gpui::test]
+fn a_reconnecting_reply_says_so_until_it_goes_on_or_ends(cx: &mut TestAppContext) {
+    use eidola_app_core::{ChatStreamEvent, error::AppError};
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let error = || AppError::Network {
+        message: "stream read failed".into(),
+    };
+    for ending in ["goes on", "finished", "failed", "collided"] {
+        for (locale, line) in [
+            ("en", "Connection lost. Reconnecting…"),
+            ("es", "Se perdió la conexión. Reconectando…"),
+            ("fr", "Connexion perdue. Reconnexion…"),
+            ("zh-Hans", "连接已断开。正在重新连接…"),
+            ("zh-Hant", "連線已中斷。正在重新連線…"),
+        ] {
+            speak(cx, locale);
+            let seq = cx.update(|cx| {
+                space.update(cx, |s, cx| {
+                    let response = StreamingResponse {
+                        content: "The tide turns ".into(),
+                        ..Default::default()
+                    };
+                    let seq = s.push_streaming_turn_for_test(
+                        Some("kimi".into()),
+                        Some("a1".into()),
+                        response,
+                        cx,
+                    );
+                    s.take_stream_event_for_test(seq, &ChatStreamEvent::Reconnecting(true), cx);
+                    seq
+                })
+            });
+            let shown = format!("space/streaming/{seq}/reconnecting");
+            let said = format!("space/announcement/reconnecting/{seq}");
+            let seen = entries(cx, window);
+            assert_label(&seen, &shown, Role::Label, line);
+            let announced = entry(&seen, &said);
+            assert_eq!(announced.role, Role::Status);
+            assert_eq!(announced.value.as_deref(), Some(line));
+
+            cx.update(|cx| {
+                space.update(cx, |s, cx| match ending {
+                    "goes on" => {
+                        s.take_stream_event_for_test(
+                            seq,
+                            &ChatStreamEvent::Reconnecting(false),
+                            cx,
+                        );
+                        assert!(s.streams().iter().any(|t| t.seq == seq));
+                    }
+                    "finished" => s.finish_streaming_turn_for_test(seq, cx),
+                    "failed" => s.fail_revision_for_test(seq, error(), cx),
+                    _ => s.collide_revision_for_test(seq, cx),
+                })
+            });
+            let left = entries(cx, window);
+            assert!(
+                !left.iter().any(|(name, _)| *name == shown || *name == said),
+                "{ending}"
+            );
+            cx.update(|cx| space.update(cx, |s, cx| s.finish_streaming_turn_for_test(seq, cx)));
+        }
+    }
+}
+
 /// The notices are announced in full wherever the reader is, without their
 /// buttons: a pause after what is being said, a failure at once.
 #[gpui::test]

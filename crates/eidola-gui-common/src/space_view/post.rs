@@ -1349,8 +1349,32 @@ impl SpaceView {
             .when(started, |d| {
                 d.child(self.render_streaming_body(seq, bw, cx))
             })
-            .when(!started, |d| d.children(waiting))
+            .when(!started, |d| {
+                d.children(waiting)
+                    .children(self.render_reconnecting(seq, cx))
+            })
             .into_any_element()
+    }
+
+    /// The line under a reply whose connection was lost, while its turn goes on
+    /// with it. Quiet, as the other lines of a reply under way are; what a
+    /// screen reader hears is `SpaceView::render_announcements`'s.
+    fn render_reconnecting(&self, seq: u64, cx: &Context<Self>) -> Option<AnyElement> {
+        let space = self.space.read(cx);
+        let turn = space.streams().iter().find(|t| t.seq == seq)?;
+        turn.response.reconnecting.then(|| {
+            div()
+                .id(SharedString::from(format!("space-reconnecting-{seq}")))
+                .probe(
+                    format!("space/streaming/{seq}/reconnecting"),
+                    gpui::Role::Label,
+                    msg::chat_reconnecting(cx),
+                )
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(msg::chat_reconnecting(cx))
+                .into_any_element()
+        })
     }
 
     fn render_streaming_body(&self, seq: u64, bw: gpui::Pixels, cx: &Context<Self>) -> AnyElement {
@@ -1459,7 +1483,8 @@ impl SpaceView {
                     )),
             );
         }
-        col.into_any_element()
+        col.children(self.render_reconnecting(seq, cx))
+            .into_any_element()
     }
 
     /// Whether `node`'s subtree contains a draft **with content** — drives the

@@ -1245,7 +1245,7 @@ fn text_of(event: &crate::ChatStreamEvent) -> &str {
     match event {
         crate::ChatStreamEvent::ReasoningDelta(text)
         | crate::ChatStreamEvent::ContentDelta(text) => text,
-        crate::ChatStreamEvent::Rewind { .. } => "",
+        crate::ChatStreamEvent::Rewind { .. } | crate::ChatStreamEvent::Reconnecting(_) => "",
     }
 }
 
@@ -1258,7 +1258,9 @@ fn with_text(event: &crate::ChatStreamEvent, text: &str) -> crate::ChatStreamEve
         crate::ChatStreamEvent::ContentDelta(_) => {
             crate::ChatStreamEvent::ContentDelta(text.to_string())
         }
-        crate::ChatStreamEvent::Rewind { .. } => event.clone(),
+        crate::ChatStreamEvent::Rewind { .. } | crate::ChatStreamEvent::Reconnecting(_) => {
+            event.clone()
+        }
     }
 }
 

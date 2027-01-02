@@ -2713,6 +2713,9 @@ pub enum ChatStreamEvent {
     /// Remove this many bytes from the end of each running buffer: text whose
     /// stream was lost and that the answer does not keep.
     Rewind { content: usize, reasoning: usize },
+    /// The answer's stream was lost and the turn is going on with it by
+    /// itself; `false` once the next one is heard from, or the turn ends.
+    Reconnecting(bool),
 }
 
 impl ChatStreamEvent {
@@ -2733,6 +2736,7 @@ impl ChatStreamEvent {
                 cut(content, *c);
                 cut(reasoning, *r);
             }
+            Self::Reconnecting(_) => {}
         }
     }
 }
@@ -9923,6 +9927,7 @@ impl Inner {
             output_limit,
             answer: AnswerSoFar::default(),
             resumes: 0,
+            reconnecting: None,
             stood: None,
             continues: context.continuation.is_some(),
             mechanical: directive.mechanical,
@@ -11583,6 +11588,7 @@ impl Inner {
             None => prep.route.upstream.whole_answer().strictness(),
         };
         let mut live = items_answer::Live::default();
+        let mut reconnecting = prep.reconnecting.take();
         let whole_answer::EventsRead {
             read_error,
             dropped,
@@ -11595,6 +11601,7 @@ impl Inner {
             peer_read::MAX_ASSEMBLED_STREAM_BYTES,
             strictness,
             |json| {
+                reconnecting = None;
                 if let Some(reader) = &mut items_reader {
                     if let Some(shown) = reader.read(json) {
                         live.show(&shown);
@@ -11724,6 +11731,9 @@ impl Inner {
             let gained = kept.gained() > 0;
             prep.carry_dropped(record_id.clone(), kept, cause.clone());
             let resume = prep.take_resume(again, gained);
+            if resume {
+                prep.reconnecting = Some(Reconnecting::told(sender));
+            }
             prep.settle(inline_refund.as_ref()).await;
             prep.note_exchange(record_id.as_deref(), Some(cause.to_string()))
                 .await;
@@ -18533,6 +18543,8 @@ struct TurnPrep {
     /// ([`MAX_RESUMES`]). Raised in one place ([`Self::take_resume`]) and never
     /// lowered.
     resumes: u32,
+    /// Held from a lost stream until the next one is heard from.
+    reconnecting: Option<Reconnecting>,
     /// Of a regeneration, its answer as it last stopped at a ceiling: all
     /// that may take the place of the answer being replaced when the turn
     /// cannot go on, since the rest was cut off by a lost stream.
@@ -20891,6 +20903,24 @@ const RESUME_SETTLE_ASKS: [u64; 7] = [1, 2, 4, 8, 15, 30, 30];
 /// many it generated: an ordinary figure, where the pricing contract's is a
 /// bound and would end a long answer early.
 const DROPPED_BYTES_PER_TOKEN: u64 = 4;
+
+/// A turn's caller being told that it is reconnecting
+/// ([`ChatStreamEvent::Reconnecting`]), for as long as this is held: however
+/// the turn ends, the caller is told that it stopped.
+struct Reconnecting(tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>);
+
+impl Reconnecting {
+    fn told(sender: &tokio::sync::mpsc::UnboundedSender<ChatStreamEvent>) -> Self {
+        let _ = sender.send(ChatStreamEvent::Reconnecting(true));
+        Self(sender.clone())
+    }
+}
+
+impl Drop for Reconnecting {
+    fn drop(&mut self) {
+        let _ = self.0.send(ChatStreamEvent::Reconnecting(false));
+    }
+}
 
 /// An answer whose stream was lost ([`RoundOutcome::Dropped`]).
 struct LostStream {

@@ -11358,7 +11358,10 @@ fn losing(
     config: MockConfig,
 ) -> (MockServer, AppCore, tempfile::TempDir) {
     let (mock, core, dir) = setup(MockConfig {
-        chat: ChatBehavior::StreamingWithMetadataRefund,
+        chat: match config.chat {
+            long @ ChatBehavior::LongAnswer { .. } => long,
+            _ => ChatBehavior::StreamingWithMetadataRefund,
+        },
         items_script: chat_harness::items::scripts(scripts),
         tampers: if lost.is_empty() {
             config.tampers.clone()
@@ -12097,6 +12100,120 @@ fn a_resume_that_is_refused_or_unsent_ends_the_attempts() {
             assert!(result.truncated && result.continuable);
             assert_eq!(spends(&mock), if unsent { 1 } else { 2 });
             assert_settled(&core);
+        });
+    }
+}
+
+/// **The caller is told while a turn is reconnecting, and always told that it
+/// stopped**: from the loss until the next stream is heard from, before any of
+/// its text, or until the turn ends, in whatever way it ends. A turn that does
+/// not go on says nothing of it.
+#[test]
+fn a_turn_says_it_is_reconnecting_until_it_goes_on_or_ends() {
+    use chat_harness::items::Cut;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending {
+        GoesOn,
+        GivesNothing,
+        NeverSettles,
+        TooLate,
+        Refused,
+        Unsent,
+        Header,
+        Nothing,
+    }
+    use Ending::*;
+    for ending in [
+        GoesOn,
+        GivesNothing,
+        NeverSettles,
+        TooLate,
+        Refused,
+        Unsent,
+        Header,
+        Nothing,
+    ] {
+        run(move || {
+            let text = if ending == Header {
+                format!("{}\n\nThe tide turns ", chat_harness::MIMICKED_HEADER)
+            } else {
+                "The tide turns ".to_string()
+            };
+            let mut scripts = vec![whole(&text), whole("at noon.")];
+            let mut lost = vec![(ALL_TEXT, Cut::Abort)];
+            match ending {
+                GivesNothing => lost.push((CREATED, Cut::Abort)),
+                Nothing => lost = vec![(CREATED, Cut::Abort); 2],
+                Refused => {
+                    scripts = Vec::new();
+                    lost = vec![(chat_harness::items::At::Event(7), Cut::Abort)];
+                }
+                _ => {}
+            }
+            let (_mock, core, _dir) = losing(
+                scripts,
+                &lost,
+                MockConfig {
+                    refund: if ending == NeverSettles {
+                        RefundMode::Fail
+                    } else {
+                        RefundMode::Succeed
+                    },
+                    chat: if ending == Refused {
+                        ChatBehavior::LongAnswer {
+                            requests: 9,
+                            fail_at: Some(2),
+                        }
+                    } else {
+                        MockConfig::default().chat
+                    },
+                    ..MockConfig::default()
+                },
+            );
+            match ending {
+                TooLate => core.test_sleep_through(std::time::Duration::from_secs(11 * 60)),
+                Unsent => core.test_fail_send_unsent_after(1),
+                _ => {}
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            let result = core.runtime().block_on(core.chat_stream_reply(
+                "When is high tide?".into(),
+                MODEL.into(),
+                None,
+                None,
+                tx,
+            ));
+            assert_eq!(result.is_err(), ending == Nothing, "{ending:?}: {result:?}");
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+            let told: Vec<(usize, bool)> = events
+                .iter()
+                .enumerate()
+                .filter_map(|(i, event)| match event {
+                    ChatStreamEvent::Reconnecting(on) => Some((i, *on)),
+                    _ => None,
+                })
+                .collect();
+            if ending == Header {
+                assert_eq!(told, [], "{ending:?}");
+                return;
+            }
+            let [(began, true), (stopped, false)] = told[..] else {
+                panic!("{ending:?}: {events:?}");
+            };
+            assert_eq!(stopped, began + 1, "{ending:?}: nothing came meanwhile");
+            let after = &events[stopped + 1..];
+            if ending == GoesOn {
+                let (mut content, mut reasoning) = (String::new(), String::new());
+                after
+                    .iter()
+                    .for_each(|e| e.apply(&mut content, &mut reasoning));
+                assert_eq!(content, "at noon.");
+            } else {
+                assert!(after.is_empty(), "{ending:?}: {events:?}");
+            }
         });
     }
 }

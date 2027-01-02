@@ -584,6 +584,7 @@ mod driver {
                                     .into(),
                                 expanded: false,
                                 error: None,
+                                reconnecting: false,
                             },
                             cx,
                         );

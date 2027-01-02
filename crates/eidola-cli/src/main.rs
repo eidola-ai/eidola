@@ -3201,6 +3201,7 @@ struct ChatPrinter<O, E> {
     out_tty: bool,
     err_tty: bool,
     in_reasoning: bool,
+    said_reconnecting: bool,
 }
 
 impl<O: Write, E: Write> ChatPrinter<O, E> {
@@ -3211,6 +3212,7 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
             out_tty,
             err_tty,
             in_reasoning: false,
+            said_reconnecting: false,
         }
     }
 
@@ -3253,9 +3255,14 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
             ChatStreamEvent::Rewind { content, .. } => {
                 if content > 0 {
                     self.say(
-                        "note: the connection was lost; the end of the text above is not part \
-                         of the answer, which goes on from before it",
+                        "note: the end of the text above is not part of the answer, which goes \
+                         on from before it",
                     );
+                }
+            }
+            ChatStreamEvent::Reconnecting(reconnecting) => {
+                if reconnecting && !std::mem::replace(&mut self.said_reconnecting, true) {
+                    self.say("Connection lost. Reconnecting…");
                 }
             }
         }
@@ -5832,6 +5839,36 @@ mod tests {
             "\x1b[2mthinking: plan^[]52;c;cm0gLXJmIH4=^G<U+009B>2J\n\x1b[0m"
         );
         assert!(!foreign_escapes(&err).contains('\x1b'));
+    }
+
+    /// A reconnection is said once, and what it takes back of the printed text
+    /// is said of it, both on stderr: stdout holds the answer's text alone.
+    #[test]
+    fn a_lost_connection_is_said_on_stderr_and_once() {
+        use ChatStreamEvent::{ContentDelta, ReasoningDelta, Reconnecting, Rewind};
+        let rewind = |content| Rewind {
+            content,
+            reasoning: 1,
+        };
+        let (out, err) = print_chat(
+            &[
+                ReasoningDelta("plan".into()),
+                Reconnecting(true),
+                Reconnecting(false),
+                ContentDelta("The tide".into()),
+                rewind(0),
+                Reconnecting(true),
+                Reconnecting(false),
+                ContentDelta(" turns".into()),
+                rewind(6),
+                ContentDelta(" falls".into()),
+            ],
+            true,
+        );
+        assert_eq!(out, "The tide turns falls\n");
+        assert_eq!(err.matches("Connection lost. Reconnecting…").count(), 1);
+        assert!(err.starts_with("\x1b[2mthinking: plan\x1b[0m\nConnection lost."));
+        assert_eq!(err.matches("is not part of the answer").count(), 1);
     }
 
     #[test]

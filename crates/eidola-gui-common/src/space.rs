@@ -61,11 +61,18 @@ pub struct StreamingResponse {
     /// In-stream error: the stream produced something the user should see,
     /// but the request as a whole has not necessarily failed.
     pub error: Option<String>,
+    /// The answer's connection was lost and the turn is going on with it
+    /// ([`ChatStreamEvent::Reconnecting`]). It ends with the turn, whatever
+    /// the turn ends in, since this is the turn's.
+    pub reconnecting: bool,
 }
 
 impl StreamingResponse {
     /// Take in the turn's next event.
     fn take(&mut self, event: &ChatStreamEvent) {
+        if let ChatStreamEvent::Reconnecting(reconnecting) = event {
+            self.reconnecting = *reconnecting;
+        }
         event.apply(&mut self.content, &mut self.reasoning);
     }
 }
@@ -3022,6 +3029,22 @@ impl Space {
     pub fn push_content_delta_for_test(&mut self, seq: u64, delta: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.streams.iter_mut().find(|s| s.seq == seq) {
             s.response.content.push_str(delta);
+            cx.emit(SpaceEvent::StreamDelta);
+            cx.notify();
+        }
+    }
+
+    /// Test-only: give turn `seq` one event of its stream, as the real turn
+    /// runner does.
+    #[doc(hidden)]
+    pub fn take_stream_event_for_test(
+        &mut self,
+        seq: u64,
+        event: &ChatStreamEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.seq == seq) {
+            s.response.take(event);
             cx.emit(SpaceEvent::StreamDelta);
             cx.notify();
         }

@@ -98,6 +98,9 @@ chat-post-regenerate-label = Regenerate this response
 chat-draft-open = Draft — open to edit
 # Shown in place of a reply while the model’s engine starts on this device.
 chat-loading-model = Loading model…
+# Shown under a reply that stopped arriving, and spoken, while the app goes on
+# with it by itself. Gone when the reply goes on, or ends.
+chat-reconnecting = Connection lost. Reconnecting…
 # Shown while a model reasons before answering. Pressing it shows the
 # reasoning.
 chat-thinking = Thinking…

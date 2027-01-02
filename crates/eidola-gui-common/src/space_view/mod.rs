@@ -2850,9 +2850,26 @@ impl SpaceView {
         self.announcements.drain(..stale);
     }
 
-    /// The endings [`Self::announce_ending`] recorded, one node each. Nothing is
-    /// painted: a sighted reader sees the reply itself.
+    /// The endings [`Self::announce_ending`] recorded, and each turn that is
+    /// reconnecting, for as long as it is, one node each. Nothing is painted: a
+    /// sighted reader sees the reply itself.
     fn render_announcements(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let space = self.space.read(cx);
+        let reconnecting = space.streams().iter().filter(|t| t.response.reconnecting);
+        let reconnecting = reconnecting.map(|turn| {
+            let sentence = msg::chat_reconnecting(cx);
+            div()
+                .id(("space-reconnecting-announcement", turn.seq))
+                .absolute()
+                .size_0()
+                .probe_value(
+                    format!("space/announcement/reconnecting/{}", turn.seq),
+                    Role::Status,
+                    sentence.clone(),
+                    sentence,
+                )
+                .into_any_element()
+        });
         self.announcements
             .iter()
             .enumerate()
@@ -2874,6 +2891,7 @@ impl SpaceView {
                     )
                     .into_any_element()
             })
+            .chain(reconnecting)
             .collect()
     }
 
