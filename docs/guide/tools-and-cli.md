@@ -93,6 +93,7 @@ Web search, viewing image files, plugins, analytics and the update check are off
 
 - Your ordinary OpenCode does not list launched conversations, and a launched session does not list yours. Continued by your ordinary OpenCode, one would be sent to the provider of the next model you chose. Delete the folder to remove the launched ones.
 - Logins you have made in OpenCode 2 do not apply, so sign in again to any MCP server that needs it. If you still have a login file from OpenCode 1, OpenCode copies it into the new folder, but launched sessions do not use those providers.
+- OpenCode's request to `models.opencode.ai` for a list of models, which it makes each time it starts, is off.
 - OpenCode's own log, in its usual folder, records the text you give `--prompt`.
 - A conversation launched by an older version of Eidola is still in your ordinary OpenCode. To remove it, use `opencode session delete`.
 

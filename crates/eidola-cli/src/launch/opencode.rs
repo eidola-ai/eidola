@@ -55,6 +55,9 @@ pub fn configure(agent: &mut Command, session: &Session) -> Result<(), String> {
     });
     agent
         .env("OPENCODE_DB", database)
+        // At each start it would ask models.opencode.ai for a list of other
+        // companies' models. What it must know of this one is given below.
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
         .env("OPENCODE_CONFIG_CONTENT", config.to_string())
         .arg(if session.prompt.is_some() {
             "run"

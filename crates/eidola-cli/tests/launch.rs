@@ -554,6 +554,23 @@ fn pi_is_given_its_provider_by_an_extension_and_its_own_conversations() {
 }
 
 #[test]
+fn opencode_does_not_fetch_a_list_of_models() {
+    let home = tempfile::tempdir().unwrap();
+    install(
+        home.path(),
+        "opencode",
+        "opencode v2.5.1",
+        r#"echo "$OPENCODE_DISABLE_MODELS_FETCH""#,
+    );
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    let out = launch(home.path(), proxy.address)
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "0")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "1\n");
+}
+
+#[test]
 fn opencode_keeps_launched_conversations_in_a_database_of_the_launchers() {
     let home = tempfile::tempdir().unwrap();
     install(
