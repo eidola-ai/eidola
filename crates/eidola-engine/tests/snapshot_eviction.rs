@@ -253,6 +253,99 @@ fn a_continued_answer_keeps_three_snapshots() {
     }
 }
 
+/// In a pool too small for everyone's current points, those of the conversations idle for
+/// longest go first, and one whose requests name its first prompt is not idle: its snapshot
+/// there, which none of them resumes from, outlives those of conversations last served
+/// before them. For an answer being continued and for a tool loop's rounds.
+#[test]
+fn a_named_prompt_outlives_conversations_idle_for_longer() {
+    for shape in SHAPES {
+        for tools in [false, true] {
+            let what = format!("{shape}, tools {tools}");
+            // Two fewer than three idle conversations, the named one and a running one need.
+            let mut h = harness(layout(shape, floor(3, 1, 0) + 1, 0));
+            let first = TestRng(7).tokens(300, VOCAB);
+            ask(&mut h, 0, &first, OUT + 1, 0);
+            let idle: Vec<_> = (1..4)
+                .map(|key| talk(&mut h, 100 * key as u64, key, 1).remove(0))
+                .collect();
+            assert_eq!(h.eng.kv().stripped_states(), 0, "{what}: all kept so far");
+            let mut round = [&first[..], &h.outputs[&0]].concat();
+            for id in 1..3 {
+                if tools {
+                    round.extend(TestRng(20 + id).tokens(40, VOCAB));
+                }
+                let mut req = request(id, round.clone(), greedy(), OUT + 1, keyed(0));
+                req.resumed_prompt_tokens = first.len() as u32;
+                h.submit(req);
+                h.run();
+                h.flush();
+                round.extend(&h.outputs[&id]);
+            }
+            talk(&mut h, 400, 4, 3);
+            assert!(h.eng.kv().stripped_states() > 0, "{what}: pressure");
+
+            let next = [&first[..], &TestRng(30).tokens(40, VOCAB)].concat();
+            let cached = ask(&mut h, 60, &next, OUT, 0);
+            assert_eq!(cached, resumable(&first), "{what}");
+            // The conversation idle for longest is the one that made room.
+            let again = [&idle[0][..], &TestRng(31).tokens(40, VOCAB)].concat();
+            let cached = ask(&mut h, 61, &again, OUT, 1);
+            assert!(cached < resumable(&idle[0]), "{what}: {cached}");
+        }
+    }
+}
+
+/// Whatever prompt one key's requests name, and however often, in a pool of everyone's
+/// current points no other conversation loses a hit, those with the same prompts included,
+/// and no answer changes.
+#[test]
+fn a_wrong_name_costs_no_other_conversation_a_hit() {
+    let n = 4;
+    for shape in SHAPES {
+        let run = |name: &dyn Fn(usize, usize) -> u32| {
+            let mut h = harness(layout(shape, floor(n as u32 - 1, 1, 1), 0));
+            // The last two conversations open alike, under their own keys.
+            let seed = |c: usize| 70 + c.min(n - 2) as u64;
+            let mut rngs: Vec<TestRng> = (0..n).map(|c| TestRng(seed(c))).collect();
+            let mut prompts: Vec<_> = rngs.iter_mut().map(|r| r.tokens(40, VOCAB)).collect();
+            let mut served = Vec::new();
+            for turn in 0..6 {
+                for c in 0..n {
+                    let id = (turn * n + c) as u64;
+                    let mut req = request(id, prompts[c].clone(), greedy(), OUT, keyed(c));
+                    if c == n - 1 {
+                        req.resumed_prompt_tokens = name(turn, prompts[c].len());
+                    }
+                    h.submit(req);
+                    h.run();
+                    h.flush();
+                    let answer = h.outputs[&id].clone();
+                    assert_eq!(answer, h.expected(&prompts[c], &greedy(), OUT, &[]));
+                    prompts[c].extend(answer);
+                    prompts[c].extend(rngs[c].tokens(40, VOCAB));
+                    if c < n - 1 {
+                        served.push(h.cached[&id]);
+                    }
+                }
+            }
+            assert!(h.eng.kv().stripped_states() > 0, "{shape}: pressure");
+            served
+        };
+        let want = run(&|_, _| 0);
+        assert!(want[n - 1..].iter().all(|&cached| cached > 0), "{shape}");
+        let lies: [&dyn Fn(usize, usize) -> u32; 4] = [
+            &|_, _| u32::MAX,
+            &|_, _| 40,
+            &|_, len| len as u32 / 2,
+            &|turn, len| (turn * 7919 % len) as u32,
+        ];
+        for (i, lie) in lies.iter().enumerate() {
+            assert_eq!(run(lie), want, "{shape}, lie {i}");
+        }
+    }
+}
+
 /// With a host tier, a snapshot nobody is about to resume from moves there while there is
 /// room, and an older message asked again resumes from it; a full host tier gives up those
 /// before any current point, and takes no more of them.

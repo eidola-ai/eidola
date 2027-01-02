@@ -394,6 +394,56 @@ fn a_continued_answer_keeps_three_points() {
     }
 }
 
+/// As the pool shrinks below everyone's current points, the first hit lost is that of the
+/// conversation idle for longest, not that of one whose requests name its first prompt,
+/// although nothing resumes from there and its window was left before the others'.
+#[test]
+fn a_named_prompt_outlives_conversations_idle_for_longer() {
+    for shape in SHAPES {
+        let w = window_blocks(&layout(shape, 64, 64));
+        // Whether a next turn from the named prompt, and one of the longest idle
+        // conversation, resume where they would with room for all.
+        let kept = |windows: u32| {
+            let mut h = Harness::new(
+                layout(shape, 1024, windows),
+                schedule(),
+                MockConfig::default(),
+            );
+            let first = TestRng(7).tokens(300, VOCAB);
+            ask(&mut h, 0, &first, 0);
+            let idle: Vec<_> = (1..4)
+                .map(|key| talk(&mut h, 100 * key as u64, key, 2).remove(1))
+                .collect();
+            let mut round = [&first[..], &h.outputs[&0]].concat();
+            for id in 1..4 {
+                round.extend(TestRng(20 + id).tokens(200, VOCAB));
+                let mut req = request(id, round.clone(), greedy(), OUT, keyed(0));
+                req.resumed_prompt_tokens = first.len() as u32;
+                h.submit(req);
+                h.run();
+                round.extend(&h.outputs[&id]);
+            }
+            talk(&mut h, 400, 4, 3);
+            let next = |from: &[u32]| [from, &TestRng(30).tokens(40, VOCAB)].concat();
+            let named = ask(&mut h, 60, &next(&first), 0) >= resumable(&first);
+            (
+                named,
+                ask(&mut h, 61, &next(&idle[0]), 1) >= resumable(&idle[0]),
+            )
+        };
+        let mut windows = 16 * w;
+        assert_eq!(kept(windows), (true, true), "{shape}: room for all");
+        let lost = loop {
+            windows -= 8;
+            let kept = kept(windows);
+            if kept != (true, true) {
+                break kept;
+            }
+        };
+        assert_eq!(lost, (true, false), "{shape}, {windows} blocks");
+    }
+}
+
 /// Runs one request alone and returns how much of its prompt was cached, its answer held
 /// to the reference.
 fn ask(h: &mut Harness, id: u64, prompt: &[u32], key: usize) -> u32 {

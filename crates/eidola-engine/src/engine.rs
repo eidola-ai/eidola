@@ -749,8 +749,8 @@ impl<E: Executor> Engine<E> {
                     "admission mapped the hit the lookup reported"
                 );
                 if seq.req.resumed_prompt_tokens > 0 {
-                    self.kv
-                        .hold_point(id, seq.req.resumed_prompt_tokens.min(seq.prompt_len));
+                    let at = seq.req.resumed_prompt_tokens.min(seq.prompt_len);
+                    self.kv.hold_point(id, at, now);
                 }
                 if cached < required {
                     // Unreachable while the lookup reports admission's hit; were it to
