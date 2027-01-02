@@ -1,0 +1,601 @@
+{
+ "meta": {
+  "numpy": "2.6.0",
+  "pillow": "13.1.0",
+  "libjpeg_turbo": "3.2.2",
+  "torch": "2.16.0",
+  "torchvision": "0.29.2",
+  "transformers": "5.28.0.dev0",
+  "transformers_commit": "bca8e2bce57fcb10b418a54c37b8585d35449c16"
+ },
+ "cases": [
+  {
+   "from": [
+    83,
+    39
+   ],
+   "to": [
+    102,
+    167
+   ],
+   "bicubic": "b816c8431aec97042cf676846b612fdb6954026ae4710d719b94146bde2cb56b",
+   "lanczos": "c604e58cd07078a3315640ccc0bcb76c8654bce86850a845a9c833a1073f322b"
+  },
+  {
+   "from": [
+    13,
+    19
+   ],
+   "to": [
+    138,
+    25
+   ],
+   "bicubic": "5619233b6099ce768ab386cc955dac97bf79f481fce9224222afdc320b59f69d",
+   "lanczos": "e0f800feaf7325e2d90a3747ac20ef74d9540da73d1ccf2987a6e55d0d19e8d1"
+  },
+  {
+   "from": [
+    94,
+    150
+   ],
+   "to": [
+    15,
+    130
+   ],
+   "bicubic": "4a696127543551759ec58b701592c8fbf2c481fe192a9dfc120f01174a41d562",
+   "lanczos": "9e0fc88a4440d5fdf4139969e7ba79ed306544a95564fd1e0d22eeda426118af"
+  },
+  {
+   "from": [
+    55,
+    10
+   ],
+   "to": [
+    23,
+    112
+   ],
+   "bicubic": "5af0ed84d00b74bf9766cf5633ca8e271f0da558ac1ed0809294b1e5d0406235",
+   "lanczos": "b0d2db1fd9077727db6cea506fd76742b65f11e7cfa1e83d141226385e118aff"
+  },
+  {
+   "from": [
+    108,
+    18
+   ],
+   "to": [
+    62,
+    24
+   ],
+   "bicubic": "69f9c610e2bd0929d10e493c20474fe29df56987d3d18df6ddf41f6068092338",
+   "lanczos": "9e8f88d22450edf12d2f5724ce4a7dba6e7a385e0988d1b72e1a4f38e678cf2f"
+  },
+  {
+   "from": [
+    142,
+    109
+   ],
+   "to": [
+    16,
+    145
+   ],
+   "bicubic": "c548ffec20441802451c4ca70ff0d038b8d4fa7fec76d02e5af7267e4ebdcfe5",
+   "lanczos": "938ec43de321d632b1c527c75af70cb84229f47e7a4d9dbf67ffc51fcebd03e3"
+  },
+  {
+   "from": [
+    32,
+    58
+   ],
+   "to": [
+    162,
+    161
+   ],
+   "bicubic": "55c76dd96aaf0dc06f89400896f47c80d9cbeb7c73720eba8d175ae650fb3770",
+   "lanczos": "528b1409f684f2bf3b69020cba93e600e19b1cad895959387a4b1be58afe0da8"
+  },
+  {
+   "from": [
+    150,
+    16
+   ],
+   "to": [
+    148,
+    150
+   ],
+   "bicubic": "fe31814afe5a8a6468f94e5faa0baf5dee9ceb353e2cbb5ad498a6a09292eed1",
+   "lanczos": "0c3128ffc9b2a34d4c7d3ba1591632f7800ca146a236b5aac1bf1726d1acd967"
+  },
+  {
+   "from": [
+    102,
+    13
+   ],
+   "to": [
+    57,
+    12
+   ],
+   "bicubic": "d63c40ac804ddcffa0766396b87121ee116b46106af3977cf27ca047c895e4fe",
+   "lanczos": "baf140ea6fb692b5fbbd702ab1178c794f7d01968de423bdd7992f0dafc6fb00"
+  },
+  {
+   "from": [
+    143,
+    35
+   ],
+   "to": [
+    75,
+    108
+   ],
+   "bicubic": "d1e1a9e16fd462eed13314b58d131cf8706b86aba6634781d9c01d01a15e0f8d",
+   "lanczos": "f7a94f37caa28d61171a69746f51f5c1a5e03a3b714ab62c3c033017e9b71b53"
+  },
+  {
+   "from": [
+    37,
+    139
+   ],
+   "to": [
+    31,
+    147
+   ],
+   "bicubic": "75f558f06b8d3cf58f1bcfb6a9723e9441d197f6bcfc8fba681bbd629c2451a7",
+   "lanczos": "a5339ebb7acbb2916a3bc621fa3a3ea057c4a5554337c91d46cfbe5f0be266e8"
+  },
+  {
+   "from": [
+    79,
+    144
+   ],
+   "to": [
+    175,
+    47
+   ],
+   "bicubic": "faf209620cee6ea61d501c1e27478d3561c82cb0fbb561e22b8a7d721868d165",
+   "lanczos": "4b66cfcae1bf090bb4fe0ff6374357bce022c185b1eaf4aca198d025f4ea8895"
+  },
+  {
+   "from": [
+    27,
+    149
+   ],
+   "to": [
+    147,
+    164
+   ],
+   "bicubic": "0b047138893d674ae77203d1e325c5380f0281ad603e8ca610dfc04e650f9a64",
+   "lanczos": "03ac86edfd7e4fa6797deefc9e181f2578e5821cdc9a9e0f6977722bf45464a6"
+  },
+  {
+   "from": [
+    49,
+    96
+   ],
+   "to": [
+    25,
+    141
+   ],
+   "bicubic": "200ef211bd16c8a22ed25c4ce8f4775a85b6192d9152ef007b40ac37ce18e767",
+   "lanczos": "fc469280475e9afa1d0e8bd3cf193ed72c4a9e4cf4744600b31628ca6a457dfd"
+  },
+  {
+   "from": [
+    183,
+    17
+   ],
+   "to": [
+    145,
+    16
+   ],
+   "bicubic": "3004145102b09cee565b17f3f59c23ec2425ececfcd44b2d9e93d04b4bd3f9a3",
+   "lanczos": "19d1b904eaca1b588ff0c2a37aba752b5e1b394243fff5baf4920974aa91416c"
+  },
+  {
+   "from": [
+    159,
+    53
+   ],
+   "to": [
+    128,
+    175
+   ],
+   "bicubic": "e706b8ec0c570120775dda8e6ba6913ef8b7a08973a83a40685a7e949ba89058",
+   "lanczos": "0ad0122bbda15037a4430dc7622cfb70089334a14f94325e10cc6c2ad3b5bcce"
+  },
+  {
+   "from": [
+    137,
+    110
+   ],
+   "to": [
+    199,
+    81
+   ],
+   "bicubic": "46b3d8c7afae6df456b6fe9f350a89d596d4967d9fcf776463f38c884aa09f14",
+   "lanczos": "ac0aeeeb25091123ab45c0546bfb18b802a42cfe02f59bd7e6d0a4169e42ad1d"
+  },
+  {
+   "from": [
+    120,
+    150
+   ],
+   "to": [
+    117,
+    93
+   ],
+   "bicubic": "f1aedff183988a21845956ecb485ebf35037ebe070d2a5ff90194c93b736d160",
+   "lanczos": "49236b8a68cf64df3b03bbfc041fbd1fb5dd84c7a4afd6c89f65f27dc63014e2"
+  },
+  {
+   "from": [
+    77,
+    64
+   ],
+   "to": [
+    47,
+    179
+   ],
+   "bicubic": "204610507f18e67be95d3fc8af14509897364c4e58f4882649deb79ccb1a2af1",
+   "lanczos": "50eaf77e24f9730a669f92163fe2c08a6731d5dd99829c810157e3fbb2504121"
+  },
+  {
+   "from": [
+    200,
+    63
+   ],
+   "to": [
+    21,
+    148
+   ],
+   "bicubic": "68d4a9b0b92502f5502a39db952fa11f863aaab6b4595c73a2ba43030a97389d",
+   "lanczos": "781d71494524efc0336c344c53212aa1a77e48c03f6281b4af53faceccbb9b35"
+  },
+  {
+   "from": [
+    77,
+    135
+   ],
+   "to": [
+    127,
+    88
+   ],
+   "bicubic": "e6e363997d7dcbfbd14e407ab7af4442b4ff87b73257cdb7c0e8fc8608ef76ad",
+   "lanczos": "365262e768b563dbdf6c97423f7f065b7529236fe4c705676a4cee372d8b75bc"
+  },
+  {
+   "from": [
+    187,
+    115
+   ],
+   "to": [
+    74,
+    156
+   ],
+   "bicubic": "e546650dc3f7b3487a9dc22d4967065e71942e085e8f1fbcfd7cdf5c28221abc",
+   "lanczos": "18f5ff2a397c0930afc137ff4ae2830a94707539fa062fc2538aa53e43277f5f"
+  },
+  {
+   "from": [
+    19,
+    31
+   ],
+   "to": [
+    132,
+    108
+   ],
+   "bicubic": "d75d331a3a1810cec7750545fe49803c781425852fdc82ac75be1b3839ecea2d",
+   "lanczos": "4f57bb3145ee914fb7ef018e285c15cff2cdbbd4da6c9b1a820af03886a2a344"
+  },
+  {
+   "from": [
+    43,
+    194
+   ],
+   "to": [
+    88,
+    39
+   ],
+   "bicubic": "cd5b5309b5fce0879b41576f0a478c11f4d8f6b0eca2937c8ff0a1922fc7058f",
+   "lanczos": "bc31bdb5bcee55e536d909bf6a418009bfa5d7b8a860de1e97dd4517888bd546"
+  },
+  {
+   "from": [
+    126,
+    108
+   ],
+   "to": [
+    11,
+    172
+   ],
+   "bicubic": "5825bb14943e03a58b614774c1263a89293ec45eab35f5b21aaeecfa3aab8731",
+   "lanczos": "25a801693c5780c954d2df7f160da07d9fd60fa3685c240588e6272c958c1512"
+  },
+  {
+   "from": [
+    20,
+    196
+   ],
+   "to": [
+    143,
+    147
+   ],
+   "bicubic": "df4e5081192e932e27ed23de3980620cf5b8c76aa78e7d2441571384cd9ac2e7",
+   "lanczos": "6c8190284a6f03f13eaa4ffd1d143394290277a9de3c77b31c43c5c2f53df102"
+  },
+  {
+   "from": [
+    81,
+    88
+   ],
+   "to": [
+    178,
+    90
+   ],
+   "bicubic": "0d3ae610c52ffb3e3b18e26a4398f44203792ae92d8335e18a63fba65141b517",
+   "lanczos": "29a0af5e8692b760f682a469f85200311f1e6aa15592421a1745b52be6698a56"
+  },
+  {
+   "from": [
+    153,
+    128
+   ],
+   "to": [
+    149,
+    117
+   ],
+   "bicubic": "5f21571897eab32c6914578c12106ceece19952d663b81205c218722bade7571",
+   "lanczos": "34db637b2eaff1423c21308f27334bd804c1387a5f924149598dc329d02de74a"
+  },
+  {
+   "from": [
+    18,
+    24
+   ],
+   "to": [
+    70,
+    122
+   ],
+   "bicubic": "715982e8f8f0df511c371bd9a6f795175b0adbe12058444a4ebd6a3145c16bb5",
+   "lanczos": "c1cb5e5bd7b4392e6765d94246d3dcb77c4288234489f54a4640c2cd2025a7f6"
+  },
+  {
+   "from": [
+    179,
+    171
+   ],
+   "to": [
+    17,
+    16
+   ],
+   "bicubic": "9ce12c0d5af3adebd9a9eee1d3a572adc8559b9f6de2fece2aabf71a554f0bbf",
+   "lanczos": "84758e5a02d0d12ee7eccf6b41b6be17e9dfb6548d1030e5e8727d722e1959b7"
+  },
+  {
+   "from": [
+    188,
+    180
+   ],
+   "to": [
+    80,
+    166
+   ],
+   "bicubic": "60a36ed241d422aa40a9be3919528795719aab41bbc6e7ab4f03709df04e382f",
+   "lanczos": "d3d63983141d728847a444c3a7ce3bda3b687c1236e39ac8c9140b7a41042754"
+  },
+  {
+   "from": [
+    148,
+    175
+   ],
+   "to": [
+    115,
+    73
+   ],
+   "bicubic": "5e4b3a687c5c25efa4879a0a761b6a61c3e56e9f7bf1f29e948a40a91a5b010b",
+   "lanczos": "f6c26020fa1dfef2364cbb549274ecfcddf227dccb33f2867b89fc6d1e041feb"
+  },
+  {
+   "from": [
+    184,
+    99
+   ],
+   "to": [
+    172,
+    89
+   ],
+   "bicubic": "3b21005f94d4d97515685a7102758aa36d684a43071d191fe6dbe5c2f42aac14",
+   "lanczos": "d1a45123cd84b4e5110e9861e1f2e7868e5ebc2135f273d085bfa8b6ad302d2b"
+  },
+  {
+   "from": [
+    6,
+    119
+   ],
+   "to": [
+    91,
+    44
+   ],
+   "bicubic": "18b8f18cb4a2968bf091907d914fa6268139c25e87e72a46194c411b0b4ef167",
+   "lanczos": "778d878d7fb6200c16ed03a42e8aad5fc60d519e5a140a269dfb2e76354d1cea"
+  },
+  {
+   "from": [
+    157,
+    30
+   ],
+   "to": [
+    127,
+    16
+   ],
+   "bicubic": "4244bc8267c1c84785d0e51615c7191a64911b62d1d3933b12b61bf535aedffc",
+   "lanczos": "bcbc7f42b9cf4f392360393df5aa8beef653dea071478bbac2711c42ecfbb29f"
+  },
+  {
+   "from": [
+    56,
+    197
+   ],
+   "to": [
+    74,
+    34
+   ],
+   "bicubic": "4ff009d24bf9832c5372f8ad0e8d24b487a86587d4dbb4bb2741dceaa145e42d",
+   "lanczos": "2f9e70d9b437bc234f2b3d65d5883402c8a5cc4a1010a3aa665e5fc4f4f18c07"
+  },
+  {
+   "from": [
+    190,
+    64
+   ],
+   "to": [
+    102,
+    101
+   ],
+   "bicubic": "5bcea9cff108cfa7e346fa6f2c615c0460977587535b35cd820a2fac6dd2205e",
+   "lanczos": "b73643d4710b6aa3b903b4f89f31c67ebc1b75321f6b26103e423372e002ad56"
+  },
+  {
+   "from": [
+    128,
+    21
+   ],
+   "to": [
+    43,
+    115
+   ],
+   "bicubic": "767280d98716c8d9aa243db21a0ac712b4701656ecd4449fb4626db151601f52",
+   "lanczos": "f7bceca28a6736f41797691930d1e005323fc7f000382402881fc8fcd6100166"
+  },
+  {
+   "from": [
+    103,
+    141
+   ],
+   "to": [
+    72,
+    36
+   ],
+   "bicubic": "5494ce4cb2aef6263a3326503515fc9d06b253a18e48a69efc8dac84302dc7eb",
+   "lanczos": "abfbea473f225bb6e24f25b615a71a2f0ce313c856ca1b9fd902d69769255233"
+  },
+  {
+   "from": [
+    111,
+    141
+   ],
+   "to": [
+    72,
+    181
+   ],
+   "bicubic": "9d7fdbe504b87d014e587c847207fc52c6db10b395d97c7a7da9f7f8a3881656",
+   "lanczos": "ed9db8f97f48ddbf4ac85dcbd3fe54dffec77704ff1dc3a5bbf3ff84cfba46cc"
+  },
+  {
+   "from": [
+    1,
+    1
+   ],
+   "to": [
+    64,
+    64
+   ],
+   "bicubic": "2601bdc18bd5d72f7d3e8dacd03b61ae345f871da1b7e600a56380b79fccdd62",
+   "lanczos": "2601bdc18bd5d72f7d3e8dacd03b61ae345f871da1b7e600a56380b79fccdd62"
+  },
+  {
+   "from": [
+    64,
+    64
+   ],
+   "to": [
+    1,
+    1
+   ],
+   "bicubic": "8c51ce0933301823faf74e4a0bb11f3f40c828d865506394470173571cc7e8fa",
+   "lanczos": "8c51ce0933301823faf74e4a0bb11f3f40c828d865506394470173571cc7e8fa"
+  },
+  {
+   "from": [
+    2,
+    700
+   ],
+   "to": [
+    32,
+    64
+   ],
+   "bicubic": "f34cf3f95cf116e6639281a38b09b73088a109c808ff9cd6b44bb8888e607d06",
+   "lanczos": "32f5c3849da94d55fd3a3df36aec9026121f8da36d3f27a2c713089acc865c03"
+  },
+  {
+   "from": [
+    700,
+    2
+   ],
+   "to": [
+    64,
+    32
+   ],
+   "bicubic": "698bc25905042779eebc18ff32d860ea66b0a279c4499d598f16c5e2d74614df",
+   "lanczos": "4c01d61af399fbed8efab3774e24199830017d22f1cf57c9847f588a481704d2"
+  },
+  {
+   "from": [
+    100,
+    50
+   ],
+   "to": [
+    100,
+    90
+   ],
+   "bicubic": "bb674135bec14ad1d647c49f28dc5f2dd63a7f811e3251c963449307a55c50c9",
+   "lanczos": "91136065fee3d0e8cd913dfd79be0810487a0882eeb13c94f9b308f1dfaac60a"
+  },
+  {
+   "from": [
+    100,
+    50
+   ],
+   "to": [
+    90,
+    50
+   ],
+   "bicubic": "cbdc0e0458b6a04c780e776b24ab6d750ff7037bb9c5225838da4e05f41faa23",
+   "lanczos": "f40ca87f3cef55411d8c21a371725bfeb2b7c40e83e4652f9b69b5be92b642c3"
+  },
+  {
+   "from": [
+    50,
+    50
+   ],
+   "to": [
+    50,
+    50
+   ],
+   "bicubic": "fa1866e03f8c24edeff9a49b0d7ebb12e3d3a81e5be286b72fae3647ddbb4d58",
+   "lanczos": "fa1866e03f8c24edeff9a49b0d7ebb12e3d3a81e5be286b72fae3647ddbb4d58"
+  },
+  {
+   "from": [
+    1500,
+    9
+   ],
+   "to": [
+    30,
+    9
+   ],
+   "bicubic": "8b510fb87f915bd1d42b95dfa94272797aac08658bd138902a490fd8fb65aff2",
+   "lanczos": "b74776dede7c16dddfcd1fb22f1429a1195cb964da7fe6489771a8956bed7d16"
+  },
+  {
+   "from": [
+    900,
+    700
+   ],
+   "to": [
+    896,
+    704
+   ],
+   "bicubic": "6feb2db04ff4847d4620fc41a7125909cf7cd5f22893cbcc293fc9d4d844d83a",
+   "lanczos": "68afc9469e80c52dbe364cca5afaa3d81b8dbc7a4476242f17ace82b43689bb3"
+  }
+ ]
+}

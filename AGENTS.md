@@ -14,7 +14,7 @@ Eidola is a privacy-preserving AI chat system: a gateway and Eidola's own infere
 | Markdown editor & standalone notepad | `crates/gpui-markdown-editor/AGENTS.md`, `crates/eidola-notepad/AGENTS.md` |
 | CLI (IPC client mode, commands, Linux systemd service) | `crates/eidola-cli/AGENTS.md` |
 | Mobile app (`wasm32`) & native iOS/Android shells | `crates/eidola-mobile/AGENTS.md`, `mobile/AGENTS.md`, `mobile/shell-contract.md` |
-| Inference engine (`-model`, `-chat`, `-cpu`, `-kernels`, `-cuda`) | `crates/eidola-engine/AGENTS.md`, `crates/eidola-engine/architectures/` |
+| Inference engine (`-model`, `-chat`, `-image`, `-cpu`, `-kernels`, `-cuda`) | `crates/eidola-engine/AGENTS.md`, `crates/eidola-engine/architectures/` |
 | Inference node server (weights hash, CC-GPU checks) | `crates/eidola-server-engine/AGENTS.md` |
 | Verifier, enclave measurement, Tor, Apple detached sigs | `crates/tinfoil-verifier/AGENTS.md`, `crates/measure-enclave/AGENTS.md`, `crates/eidola-tor/AGENTS.md`, `crates/eidola-apple/AGENTS.md` |
 | CI, branch flow, release artifacts | `.github/AGENTS.md` |
