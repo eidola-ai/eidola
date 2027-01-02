@@ -239,12 +239,91 @@ fn what_would_change_the_answer_is_refused_under_any_key() {
         ("logprobs", json!(false)),
         ("store", json!(false)),
         ("function_call", json!("auto")),
+        ("function_call", json!("none")),
         ("add_generation_prompt", json!(true)),
         ("parallel_tool_calls", json!(false)),
         ("service_tier", json!("auto")),
     ] {
         assert_eq!(left_out(&read_ok(&with(member, value))), None, "{member}");
     }
+}
+
+/// **`function_call` is never taken and then not done**: it is the choice of
+/// tool where `tool_choice` is not sent, and refused where the two disagree.
+#[test]
+fn the_older_choice_of_tool_counts_where_the_newer_is_not_sent() {
+    let choice = |older: Value, newer: Value| {
+        let mut body = with(
+            "tools",
+            json!([{"type": "function", "function": {"name": "f"}}]),
+        );
+        body["function_call"] = older;
+        body["tool_choice"] = newer;
+        read(&body).map(|request| {
+            assert_eq!(left_out(&request), None);
+            let sent = request.body(Wire::Items, "m", 64, true);
+            (request.tool_choice.clone(), sent["tool_choice"].clone())
+        })
+    };
+    for (older, newer, sent) in [
+        (json!("none"), json!(null), json!("none")),
+        (json!("none"), json!("none"), json!("none")),
+        (json!("auto"), json!(null), json!("auto")),
+        (json!(null), json!("none"), json!("none")),
+    ] {
+        assert_eq!(choice(older, newer).unwrap(), (Some(sent.clone()), sent));
+    }
+    let named = json!({"type": "function", "function": {"name": "f"}});
+    for (older, newer) in [
+        (json!("none"), json!("auto")),
+        (json!("auto"), json!("none")),
+        (json!("auto"), named),
+        (json!({"name": "f"}), json!("none")),
+        (json!({"name": "f"}), json!(null)),
+        (json!("f"), json!(null)),
+    ] {
+        let refusal = choice(older, newer).unwrap_err();
+        assert_eq!(refusal.param, "function_call");
+    }
+    // Nothing is called in parallel where nothing is called.
+    let mut body = with(
+        "tools",
+        json!([{"type": "function", "function": {"name": "f"}}]),
+    );
+    body["function_call"] = "none".into();
+    body["parallel_tool_calls"] = false.into();
+    read_ok(&body);
+}
+
+/// A text and the calls of the message after it stay two messages, as sent:
+/// the prompt formats join a text to calls by its phase.
+#[test]
+fn a_text_is_not_joined_to_the_next_messages_calls() {
+    let call = json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let asked = |turn: Value| {
+        let mut messages = vec![json!({"role": "user", "content": "q"})];
+        messages.extend(turn.as_array().unwrap().clone());
+        messages.push(json!({"role": "tool", "tool_call_id": "c", "content": "r"}));
+        let input = read_ok(&with("messages", json!(messages))).input;
+        let phase = serde_json::to_value(&input[1]).unwrap()["phase"].clone();
+        let roles: Vec<String> =
+            crate::turn_items::chat_messages(&input, &std::collections::BTreeMap::new())
+                .iter()
+                .map(|message| message["role"].as_str().unwrap().into())
+                .collect();
+        (phase, roles)
+    };
+    let (phase, roles) = asked(json!([
+        {"role": "assistant", "content": "Done."},
+        {"role": "assistant", "content": null, "tool_calls": [call]},
+    ]));
+    assert_eq!(phase, "final_answer");
+    assert_eq!(roles, ["user", "assistant", "assistant", "tool"]);
+    let (phase, roles) = asked(json!([
+        {"role": "assistant", "content": "Looking.", "tool_calls": [call]},
+    ]));
+    assert_eq!(phase, "commentary");
+    assert_eq!(roles, ["user", "assistant", "tool"]);
 }
 
 #[test]

@@ -15,7 +15,8 @@
 //!   prompt format has them: its `reasoning_content` (or `reasoning`, as some
 //!   servers name it), its `content`, and its `tool_calls`.
 //! - The API has no place for a message's phase, so it is worked out
-//!   ([`super::reading::place_phases`]).
+//!   ([`super::reading::place_phases`]) within each message: a text whose calls
+//!   are in the next message is a message of its own, as it was sent.
 //! - An image or a file becomes a note in its place ([`Unseen`]).
 //! - `continue_final_message`, vLLM's member, continues the last message, and the
 //!   answer is what is new.
@@ -53,6 +54,7 @@ const READ: &[&str] = &[
     "messages",
     "tools",
     "tool_choice",
+    "function_call",
     "parallel_tool_calls",
     "max_completion_tokens",
     "max_tokens",
@@ -79,7 +81,6 @@ const READ: &[&str] = &[
 const NOT_HONORED: &[Rule] = &[
     ("response_format", text_format, r#"{"type": "text"}"#),
     ("modalities", text_modality, r#"["text"]"#),
-    ("function_call", no_function_call, "`tool_choice`"),
     ("web_search_options", null, "null"),
     ("reasoning", null, "`reasoning_effort`"),
     ("thinking", null, "`reasoning_effort`"),
@@ -94,9 +95,6 @@ fn text_format(v: &Value) -> bool {
 }
 fn text_modality(v: &Value) -> bool {
     v.is_null() || *v == json!(["text"])
-}
-fn no_function_call(v: &Value) -> bool {
-    v.is_null() || v == "none" || v == "auto"
 }
 
 /// What the answer to a request is written by.
@@ -153,7 +151,6 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
     for (i, message) in messages.iter().enumerate() {
         reading.message(&format!("messages[{i}]"), message)?;
     }
-    place_phases(&mut reading.input);
     let continues = typed(
         "continue_final_message",
         |v| v.is_boolean() || v == "content" || v == "reasoning_content",
@@ -185,6 +182,7 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
     )?
     .map(|choice| reading.tool_choice(choice))
     .transpose()?;
+    let tool_choice = older_choice(object.get("function_call"), tool_choice)?;
     if on("parallel_tool_calls")? == Some(false)
         && !reading.tools.is_empty()
         && tool_choice.as_ref().and_then(Value::as_str) != Some("none")
@@ -263,6 +261,24 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
     })
 }
 
+/// The choice of tool a body asks for: `choice`, or what `function_call`, the
+/// member before it, says where there is none.
+fn older_choice(older: Option<&Value>, choice: Option<Value>) -> Read<Option<Value>> {
+    match (older, choice) {
+        (None | Some(Value::Null), choice) => Ok(choice),
+        (Some(older), None) if older == "none" || older == "auto" => Ok(Some(older.clone())),
+        (Some(older), Some(choice)) if *older == choice => Ok(Some(choice)),
+        (Some(older), Some(_)) if older.is_string() => Err(RequestRefusal::invalid(
+            "function_call",
+            "`function_call` and `tool_choice` disagree",
+        )),
+        _ => Err(RequestRefusal::unsupported(
+            "function_call",
+            "this proxy reads `tool_choice`: send it in place of `function_call`",
+        )),
+    }
+}
+
 impl Reading<Reply> {
     fn message(&mut self, at: &str, value: &Value) -> Read<()> {
         let object = object_of(at, value)?;
@@ -289,7 +305,12 @@ impl Reading<Reply> {
                 self.push(at.to_string(), item);
                 Ok(())
             }
-            Some("assistant") => self.assistant(at, object),
+            Some("assistant") => {
+                let from = self.input.len();
+                self.assistant(at, object)?;
+                place_phases(&mut self.input[from..]);
+                Ok(())
+            }
             Some("tool") => {
                 self.unknown(at, object, &["role", "content", "tool_call_id", "name"]);
                 let output = match content {
