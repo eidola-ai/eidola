@@ -1318,6 +1318,29 @@ fn muse_fits_one_b200_at_128_seats() {
     fits(&sizing, &DS_CACHE, 135 << 30, 382_205_952).unwrap();
 }
 
+/// The committed deployment's sizes, 120 GiB of KV and a 112 GiB host tier in a 256 GiB
+/// VM: 16 GB of the card stay free beside everything counted, and the host holds 35 GiB
+/// beside the tier.
+#[test]
+fn muse_leaves_room_for_confidential_computing() {
+    let sizing = muse_sizing();
+    let (kv, tier) = (120u64 << 30, 112u64 << 30);
+    check_fits(
+        &[MUSE],
+        &measured(&sizing, &DS_CACHE, &cuda(kv), tier),
+        &vm(262_144, 1, SupportedGpu::B200),
+        20_000_000_000,
+    )
+    .unwrap();
+    let used = kv
+        + device_weights_bytes(&MUSE, &sizing).unwrap()
+        + cuda_device_reserve_bytes(&MUSE, &sizing);
+    let free = SupportedGpu::B200.memory_bytes - used;
+    assert_eq!(free / 1_000_000_000, 16, "{free}");
+    assert_eq!(live_request_bytes(&MUSE, &sizing), 184 << 20);
+    assert_eq!(host_memory_bytes(&MUSE, &sizing), 35_916 << 20);
+}
+
 /// On the CPU both windowed pools follow the count of global blocks as they do on a
 /// device, in f32.
 #[test]

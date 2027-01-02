@@ -52,10 +52,11 @@ fn fits(dir: &Path) -> Result<(), String> {
     let sidecar = read("deployment.json")?;
     let deployment = check_deployment("tinfoil-config.yml", &config, "deployment.json", &sidecar)?;
     let vm: Vm = serde_yaml::from_slice(&config).map_err(|e| e.to_string())?;
-    let [pack] = vm.models.as_slice() else {
-        return Err(format!("{} weights packs, not one", vm.models.len()));
-    };
-    let pack_bytes = artifact_data_bytes(&pack.mpk).ok_or("the weights pack states no size")?;
+    // The model's, and its drafter's where that is a pack of its own.
+    let pack_bytes = (vm.models.iter())
+        .map(|pack| artifact_data_bytes(&pack.mpk))
+        .sum::<Option<u64>>()
+        .ok_or("a weights pack states no size")?;
     let variant = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
     let gpu = match (&deployment.measured.executor, gpu_of(variant)) {
         (_, Some(gpu)) => gpu,
@@ -97,11 +98,11 @@ fn every_committed_deployment_fits_its_machine() {
 }
 
 /// Every catalog model's architecture may draft 8 tokens on the cpu executor and 3 on
-/// cuda, the boot grammar's caps: holding a deployment to its architecture's width
-/// refuses none of them anything.
+/// cuda, or 7 where its drafter proposes a block.
 #[cfg(feature = "catalog")]
 #[test]
-fn every_catalog_model_drafts_8_on_the_cpu_and_3_on_cuda() {
+fn every_catalog_model_drafts_8_on_the_cpu_and_3_or_7_on_cuda() {
+    use eidola_common::architecture::Architecture;
     use eidola_common::engine_deployment::Executor;
     use eidola_common::model_catalog;
 
@@ -115,7 +116,11 @@ fn every_catalog_model_drafts_8_on_the_cpu_and_3_on_cuda() {
             let row = model_catalog::parse(&at, &fs::read(&path).unwrap()).unwrap();
             let widest =
                 [Executor::Cpu, Executor::Cuda].map(|e| row.architecture.max_draft_tokens(e));
-            assert_eq!(widest, [8, 3], "{at}");
+            let on_cuda = match row.architecture {
+                Architecture::MuseGlimmer15Dense30B => 7,
+                _ => 3,
+            };
+            assert_eq!(widest, [8, on_cuda], "{at}");
             models += 1;
         }
     }

@@ -1,0 +1,109 @@
+# Tinfoil Container configuration for one Eidola inference node serving
+# Muse Glimmer 1.5 30B (weights 75a6f8ec…,
+# models/muse/muse-glimmer-1.5-30b.toml) on one NVIDIA B200, Intel TDX.
+#
+# The SHA-256 of this config's measured form, the canonical JSON the platform
+# translates it to (`tinfoil container config`, or `measured-config` here), is
+# the deployment's MRCONFIGID: the guest refuses to boot under any other
+# config, and the gateway pins that hash beside the MRTD of the release image
+# `cvm-version` names (releases/trust/engine-enclaves.json, from
+# `measure-engine-enclaves`). Any change to what it says is a different engine
+# identity, and needs a re-measure and a gateway release; comments and layout
+# are not measured.
+#
+# Secrets are organisation-scoped and reach a container by their own names,
+# so the node's carry a prefix: `EIDOLA_ENV_PREFIX` names it, and the node
+# reads every variable under it. Its secrets are ENGINE_GATEWAY_TOKEN, the
+# token the gateway's GATEWAY_ENGINE_TOKEN carries, and the OTLP endpoint and
+# headers its telemetry goes to (empty, it exports none); none is measured,
+# so setting or rotating one changes no identity.
+#
+# The model and its drafter are two packs, each the modelwrap schema 1 pack of
+# its repo below, and neither is built yet: each `mpk` is a placeholder, so
+# the deployment is not pinned and the gateway's build refuses the tree until
+# the packs' references replace them (`modelwrap --schema 1
+# <repo>@<revision>`, the packer image of modelwrap v0.3.0). The drafter's
+# hash is measured here and is no part of the model's: it changes how fast an
+# answer comes, not what it says.
+#
+# The sizing is the whole 1,048,576-position context at 128 seats, steps of
+# 2,048 tokens, which one prompt may fill, and blocks of 128 positions, in the
+# fast profile with decode graphs on. Drafting follows the load: 7 drafts
+# while few requests run, 3 up to 64, none beyond. KV takes 120 GiB. 130 GiB
+# ran on a B200 without confidential computing, which takes device memory of
+# its own that is not measured yet, so this leaves 16 GB of the card free
+# beside everything the sizing counts. Once measured, the budget can grow.
+# The 112 GiB host tier and what 128 requests hold, 35 GiB at most, fit the
+# VM's 256 GiB beside the guest's own (its kernel, the bounce buffers the
+# GPU's copies pass through, the driver).
+#
+# Platform release 0.15.10+gpu was rebuilt from source on 2026-12-18 and every
+# published file was byte-identical (docs/contributing/
+# rebuilding-platform-images.md). Rebuild again, and update this note, when
+# the version below changes.
+cvm-version: 0.15.10+gpu@sha256:4b6b1a48e8e73df360118e160909fc6388cbba2da6fc70e34af73aa0bf814bfb
+cpus: 24
+memory: 262144
+gpus: 1
+
+models:
+  - name: "weights"
+    repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4@10be8b0abc62ea899ac715f7d9ad29517b203604"
+    mpk: "unbuilt"
+    schema: 1
+  - name: "drafter"
+    repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+    mpk: "unbuilt"
+    schema: 1
+
+networks:
+  egress:
+    egress: open
+
+containers:
+  - name: "eidola-server-engine"
+    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:81b9ec82b896bf1dccefea901f6499a9db7b58c0ba7491333446819228002526"
+    runtime: nvidia
+    models: ["weights", "drafter"]
+    gpus: all
+    networks:
+      - egress
+    secrets:
+      - ENGINE_GATEWAY_TOKEN
+      - ENGINE_OTEL_EXPORTER_OTLP_ENDPOINT
+      - ENGINE_OTEL_EXPORTER_OTLP_HEADERS
+    env:
+      - EIDOLA_ENV_PREFIX: "ENGINE_"
+      - ENGINE_MODEL_ID: "75a6f8ec305f28a46de9265820430a6be46ac832a345245b31bf82c20d2622ad"
+      - ENGINE_WEIGHTS_DIR: "/tinfoil/models/weights"
+      - ENGINE_WEIGHTS_SHA256: "75a6f8ec305f28a46de9265820430a6be46ac832a345245b31bf82c20d2622ad"
+      - ENGINE_DRAFTER_DIR: "/tinfoil/models/drafter"
+      - ENGINE_DRAFTER_SHA256: "2157817e0aca19d43a75de8b9c0ddb9662a482c84fd0fba8c7583b61503e89f1"
+      - ENGINE_WEIGHTS_STORAGE: "verified-readonly"
+      - ENGINE_EXECUTOR: "cuda"
+      - ENGINE_BIND_ADDR: "0.0.0.0:8080"
+      - ENGINE_KV_BLOCK_SIZE: "128"
+      - ENGINE_KV_DEVICE_BYTES: "128849018880"
+      - ENGINE_KERNELS_DIR: "/opt/eidola/kernels"
+      - ENGINE_CUDA_GRAPHS: "on"
+      - ENGINE_GPU_CC: "required"
+      - ENGINE_MAX_MODEL_LEN: "1048576"
+      - ENGINE_MAX_SEQS: "128"
+      - ENGINE_MAX_BATCHED_TOKENS: "2048"
+      - ENGINE_MAX_PREFILL_CHUNK: "2048"
+      - ENGINE_DRAFT_TOKENS: "7"
+      - ENGINE_DRAFT_STEPS: "7:6-8,3:48-64,0"
+      - ENGINE_MAX_REQUESTS: "128"
+      - ENGINE_PREFIX_CACHE: "true"
+      - ENGINE_CACHE_IDLE_TTL_SECS: "900"
+      - ENGINE_CACHE_MAX_AGE_SECS: "7200"
+      - ENGINE_KV_HOST_BYTES: "120259084288"
+
+shim:
+  upstream-port: 8080
+  paths:
+    - /v1/responses
+    - /v1/engine/info
+    - /healthz
+    - /health/live
+    - /health/ready
