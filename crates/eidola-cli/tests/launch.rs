@@ -272,6 +272,7 @@ fn an_agent_that_cannot_be_started_is_named_before_the_key_is_sent() {
         ("codex", "codex-cli 0.179.9", "0.180.0"),
         ("opencode", "1.18.0", "2.0.0"),
         ("pi", "1.11.9", "1.12.0"),
+        ("goose", "1.63.2", "1.64.0"),
     ] {
         let home = tempfile::tempdir().unwrap();
         let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
@@ -326,6 +327,16 @@ fn the_version_question_carries_no_key() {
     assert!(asked.starts_with("key= home=/"), "{asked}");
     // Codex writes helper files to its home whatever it is asked.
     assert!(asked.trim_end().ends_with("eidola-launch/codex"), "{asked}");
+}
+
+/// The launcher's own folder for `agent`, in the account whose home is `home`.
+fn own_folder(home: &Path, agent: &str) -> std::path::PathBuf {
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    };
+    home.join(data).join("eidola-launch").join(agent)
 }
 
 /// What a stand-in for Codex prints of how it was started.
@@ -539,13 +550,126 @@ fn pi_is_given_its_provider_by_an_extension_and_its_own_conversations() {
     assert_eq!(own.read_dir().unwrap().count(), 0);
 }
 
+/// What a stand-in for goose prints of how it was started.
+const GOOSE: &str = r#"printf '%s\n' "$#" "$@"
+for name in GOOSE_PATH_ROOT GOOSE_ADDITIONAL_CONFIG_FILES GOOSE_PROVIDER GOOSE_MODEL GOOSE_SUBAGENT_PROVIDER GOOSE_SUBAGENT_MODEL \
+    GOOSE_TOOLSHIM GOOSE_TELEMETRY_OFF GOOSE_CONTEXT_LIMIT GOOSE_MAX_TOKENS \
+    OPENAI_HOST OPENAI_BASE_PATH OPENAI_STORE OPENAI_BASE_URL \
+    OPENAI_ORGANIZATION OPENAI_PROJECT OPENAI_CUSTOM_HEADERS; do
+    eval "echo \"$name=\${$name-unset}\""
+done
+test "$OPENAI_API_KEY" = test-only-credential || exit 9
+exit 37"#;
+
+#[test]
+fn goose_is_configured_by_its_environment_in_a_home_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "goose", "1.64.0", GOOSE);
+    let launch = |proxy: &Proxy, prompt: &[&str]| {
+        let mut cmd = launch_agent("goose", home.path(), proxy.address);
+        for name in [
+            "GOOSE_PROVIDER",
+            "GOOSE_MODEL",
+            "GOOSE_SUBAGENT_PROVIDER",
+            "GOOSE_SUBAGENT_MODEL",
+            "GOOSE_TOOLSHIM",
+            "OPENAI_HOST",
+            "OPENAI_BASE_PATH",
+            "OPENAI_STORE",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORGANIZATION",
+            "OPENAI_PROJECT",
+            "OPENAI_CUSTOM_HEADERS",
+        ] {
+            cmd.env(name, "theirs");
+        }
+        started(cmd.args(prompt).output().unwrap())
+    };
+    let folder = own_folder(home.path(), "goose");
+    for (published, context, output) in [
+        (
+            r#"{"id":"fixture@mock","context_length":262144,"max_output_tokens":65536}"#,
+            "262144",
+            "65536",
+        ),
+        (r#"{"id":"fixture@mock"}"#, "unset", "unset"),
+    ] {
+        let proxy = proxy("200 OK", "", published);
+        let (args, rest) = launch(&proxy, &[]);
+        assert_eq!(args, ["session"]);
+        assert_eq!(
+            rest,
+            [
+                &format!("GOOSE_PATH_ROOT={}", folder.display()),
+                &format!(
+                    "GOOSE_ADDITIONAL_CONFIG_FILES={}/.config/goose/config.yaml",
+                    home.path().display()
+                ),
+                "GOOSE_PROVIDER=openai",
+                "GOOSE_MODEL=fixture@mock",
+                "GOOSE_SUBAGENT_PROVIDER=openai",
+                "GOOSE_SUBAGENT_MODEL=fixture@mock",
+                "GOOSE_TOOLSHIM=false",
+                "GOOSE_TELEMETRY_OFF=1",
+                &format!("GOOSE_CONTEXT_LIMIT={context}"),
+                &format!("GOOSE_MAX_TOKENS={output}"),
+                &format!("OPENAI_HOST=http://{}", proxy.address),
+                "OPENAI_BASE_PATH=v1/responses",
+                "OPENAI_STORE=false",
+                "OPENAI_BASE_URL=unset",
+                "OPENAI_ORGANIZATION=unset",
+                "OPENAI_PROJECT=unset",
+                "OPENAI_CUSTOM_HEADERS=unset",
+            ]
+        );
+        let (args, _) = launch(&proxy, &["--prompt=--yolo now"]);
+        assert_eq!(args, ["run", "--no-session", "--text=--yolo now"]);
+    }
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    // goose makes its settings there itself: an empty home is a fresh one.
+    assert_eq!(folder.read_dir().unwrap().count(), 0);
+}
+
+/// The settings goose is given are the ones it would use if run by itself.
+#[test]
+fn goose_reads_the_settings_the_user_has() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "goose", "1.64.0", GOOSE);
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    for (own, read) in [
+        (
+            &[("XDG_CONFIG_HOME", "/theirs")][..],
+            "/theirs/goose/config.yaml",
+        ),
+        (
+            &[("XDG_CONFIG_HOME", "/theirs"), ("GOOSE_PATH_ROOT", "/root")],
+            "/root/config/config.yaml",
+        ),
+        (
+            &[
+                ("XDG_CONFIG_HOME", "/theirs"),
+                ("GOOSE_ADDITIONAL_CONFIG_FILES", "/team/a.yaml:/team/b.yaml"),
+            ],
+            "/team/a.yaml:/team/b.yaml:/theirs/goose/config.yaml",
+        ),
+    ] {
+        let mut cmd = launch_agent("goose", home.path(), proxy.address);
+        let (_, rest) = started(cmd.envs(own.iter().copied()).output().unwrap());
+        assert_eq!(rest[1], format!("GOOSE_ADDITIONAL_CONFIG_FILES={read}"));
+        let folder = own_folder(home.path(), "goose");
+        assert_eq!(rest[0], format!("GOOSE_PATH_ROOT={}", folder.display()));
+    }
+}
+
 /// An HTTP proxy the environment names is not given the agent's requests, and
 /// the hosts it was already kept from stay so.
 #[test]
 fn an_agent_reaches_the_proxy_directly() {
     let home = tempfile::tempdir().unwrap();
     let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
-    for agent in ["codex", "opencode", "pi"] {
+    for agent in ["codex", "goose", "opencode", "pi"] {
         install(
             home.path(),
             agent,

@@ -7,6 +7,7 @@
 //! key is never on that command line, which other users can read: the agent
 //! reads [`KEY`] from its environment.
 mod codex;
+mod goose;
 mod lookup;
 mod opencode;
 mod pi;
@@ -29,6 +30,7 @@ const KEY: &str = "EIDOLA_PROXY_KEY";
 #[derive(Clone, ValueEnum)]
 enum Agent {
     Codex,
+    Goose,
     Opencode,
     Pi,
 }
@@ -85,6 +87,7 @@ impl Launch {
         };
         let mut agent = match self.agent {
             Agent::Codex => codex::program()?,
+            Agent::Goose => goose::program()?,
             Agent::Opencode => opencode::program()?,
             Agent::Pi => pi::program()?,
         };
@@ -96,6 +99,7 @@ impl Launch {
         };
         match self.agent {
             Agent::Codex => codex::configure(&mut agent, &session),
+            Agent::Goose => goose::configure(&mut agent, &session, &key)?,
             Agent::Opencode => opencode::configure(&mut agent, &session),
             Agent::Pi => pi::configure(&mut agent, &session)?,
         }

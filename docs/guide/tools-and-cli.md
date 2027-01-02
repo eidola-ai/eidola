@@ -112,6 +112,7 @@ The first line reads the key without showing it or leaving it in your shell's hi
 | Agent | Command | Needs |
 | --- | --- | --- |
 | Codex | `eidola launch codex` | Codex 0.180.0 or newer |
+| goose | `eidola launch goose` | goose 1.64.0 or newer |
 | OpenCode | `eidola launch opencode` | OpenCode 2.x |
 | pi | `eidola launch pi` | pi 1.12.0 or newer |
 
@@ -122,6 +123,15 @@ The first line reads the key without showing it or leaving it in your shell's hi
 - The folder is `eidola-launch/codex`, beside Eidola's own data folder (in `~/Library/Application Support` on macOS). It holds those sessions' conversations. Delete it to remove them.
 
 Web search, viewing image files, plugins, analytics and the update check are off. Codex still fetches a public announcement file from GitHub when its terminal interface opens, which tells GitHub your IP address and nothing about the session. It warns that it has no metadata for the model, and uses at most 272,000 tokens of a larger context window. Its `/model` list names OpenAI's models, which the proxy does not offer: to change models, launch again. With `--prompt`, Codex must be in a Git repository, and can only read files there until you have answered its trust question for that project in the terminal interface.
+
+**goose** uses your own settings file and the extensions in it, which Eidola does not change. Launched sessions have a goose folder of their own, `eidola-launch/goose`, beside Eidola's own data folder:
+
+- Launched conversations are kept there, so your ordinary goose neither lists nor resumes them. Resumed by it, one would be sent to the OpenAI address you have set up, or to OpenAI itself. Your own conversations are not listed in a launched session. Delete the folder to remove the launched ones.
+- Settings you change during a launched session, and its "always allow" answers, apply to launched sessions only. Your own "always allow" answers do not apply there.
+- Plugins, your own `.goosehints` and `AGENTS.md`, and skills in goose's settings folder do not apply. A project's do, and so do skills in `~/.agents/skills`.
+- An extension finds its secrets in your system keyring. If you have turned the keyring off, a launched session does not read the file goose uses instead.
+- goose does not send a model's earlier reasoning back to it, so each turn starts without the reasoning of the ones before. This can make answers worse on long tasks, and the part of each request priced as cached a little smaller.
+- goose's telemetry is off. Your extensions run as usual.
 
 **pi** uses your own settings, extensions and logins from `~/.pi`, which Eidola does not change. The model is added for the session by a small extension that Eidola keeps in `eidola-launch/pi`, beside its own data folder:
 
