@@ -38,7 +38,7 @@ struct Args {
     /// Seconds of paid arrivals.
     #[arg(long, default_value_t = 30)]
     duration: u64,
-    /// Bytes of a long prompt (past 2 MiB, a large-body permit is needed).
+    /// Bytes of a long prompt (past 2 MiB, it is read under the large bodies' budget).
     #[arg(long, default_value_t = 3 * 1024 * 1024)]
     long_bytes: usize,
     /// Bytes a second a slow reader takes.

@@ -109,7 +109,7 @@ async fn a_short_run_settles_every_spend() {
     };
     let classes = vec![
         class("short", 512, Reader::Fast),
-        // Past the gateway's ungated size: read under a large-body permit.
+        // Past the gateway's ungated size: read under the large bodies' budget.
         class("long", 2 * 1024 * 1024 + 4096, Reader::Fast),
         class("slow reader", 512, Reader::Slow(32 * 1024)),
     ];

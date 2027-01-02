@@ -809,7 +809,7 @@ pub(crate) mod tests {
             );
             PaidRequest(
                 ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
-                BodyPermit(None),
+                BodyPermit::default(),
             )
         };
         for unserved in [
@@ -858,7 +858,7 @@ pub(crate) mod tests {
             responses(
                 State(state.clone()),
                 axum::http::HeaderMap::new(),
-                PaidRequest(request, BodyPermit(None)),
+                PaidRequest(request, BodyPermit::default()),
             )
         };
         for row in crate::models::MODEL_CATALOG {
@@ -913,7 +913,7 @@ pub(crate) mod tests {
             );
             PaidRequest(
                 ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
-                BodyPermit(None),
+                BodyPermit::default(),
             )
         };
         let answer = |model: &str, extra: &str| {
