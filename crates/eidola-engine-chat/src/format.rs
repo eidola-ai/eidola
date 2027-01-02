@@ -1,14 +1,13 @@
-//! The chat formats whose output is read as text, over a `tokenizer.json`. Qwen4's
-//! ([`crate::qwen4`]) is not one: its tokenizer is another type and its output is read
-//! as ids. `eidola_common::prompt_rules::PromptFormat` names all of them.
+//! The chat formats over a `tokenizer.json`. Qwen4's ([`crate::qwen4`]) is not one: its
+//! tokenizer is another type. `eidola_common::prompt_rules::PromptFormat` names all of them.
 
 use crate::tokenizer::{
     CONFIG_FILE, GENERATION_CONFIG_FILE, PINNED_DEEPSEEK_V4_1_TOKENIZER_SHA256,
-    PINNED_MIMO_V2_6_TOKENIZER_SHA256, PINNED_QWEN3_5_TOKENIZER_SHA256,
-    PINNED_QWEN3_8_TOKENIZER_SHA256,
+    PINNED_MIMO_V2_6_TOKENIZER_SHA256, PINNED_MUSE_GLIMMER_1_5_TOKENIZER_SHA256,
+    PINNED_QWEN3_5_TOKENIZER_SHA256, PINNED_QWEN3_8_TOKENIZER_SHA256,
 };
 
-/// A text format, prompt and output. The caller picks it from
+/// A chat format, prompt and output. The caller picks it from
 /// the model it serves; everything format-specific is reached through it or
 /// through the format's own module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,6 +28,8 @@ pub enum ChatFormat {
     /// `config.json`'s `text_config.eos_token_id` and the turn's end,
     /// `<|im_end|>` (the checkpoints ship no `generation_config.json`).
     Qwen3_5,
+    /// Muse Glimmer 1.5 (30B, text only): the prompt encoder of [`crate::muse`].
+    MuseGlimmer1_5,
 }
 
 impl ChatFormat {
@@ -36,7 +37,9 @@ impl ChatFormat {
     /// (`eos_token_id`).
     pub fn eos_config_file(self) -> &'static str {
         match self {
-            ChatFormat::MimoV2_6 | ChatFormat::Qwen3_8 => GENERATION_CONFIG_FILE,
+            ChatFormat::MimoV2_6 | ChatFormat::Qwen3_8 | ChatFormat::MuseGlimmer1_5 => {
+                GENERATION_CONFIG_FILE
+            }
             ChatFormat::DeepSeekV4_1 | ChatFormat::Qwen3_5 => CONFIG_FILE,
         }
     }
@@ -48,6 +51,7 @@ impl ChatFormat {
             ChatFormat::DeepSeekV4_1 => PINNED_DEEPSEEK_V4_1_TOKENIZER_SHA256,
             ChatFormat::Qwen3_8 => PINNED_QWEN3_8_TOKENIZER_SHA256,
             ChatFormat::Qwen3_5 => PINNED_QWEN3_5_TOKENIZER_SHA256,
+            ChatFormat::MuseGlimmer1_5 => PINNED_MUSE_GLIMMER_1_5_TOKENIZER_SHA256,
         }
     }
 }

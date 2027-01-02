@@ -18,13 +18,32 @@ use crate::json::{self, Json};
 pub struct Prompt {
     text: String,
     data: Vec<Range<usize>>,
+    /// Where the raw text of an unfinished call starts.
+    unfinished: Option<usize>,
 }
 
 impl Prompt {
     /// A prompt from its text and data spans (ascending, disjoint, non-empty,
     /// on character boundaries).
     pub(crate) fn from_parts(text: String, data: Vec<Range<usize>>) -> Prompt {
-        Prompt { text, data }
+        Prompt {
+            text,
+            data,
+            unfinished: None,
+        }
+    }
+
+    /// The prompt, which from byte `from` on is an unfinished call's raw text.
+    pub(crate) fn ending_in(self, from: usize) -> Prompt {
+        Prompt {
+            unfinished: Some(from),
+            ..self
+        }
+    }
+
+    /// The range of an unfinished call's raw text, with which the prompt then ends.
+    pub(crate) fn raw(&self) -> Option<Range<usize>> {
+        self.unfinished.map(|from| from..self.text.len())
     }
 
     /// The prompt text, byte-identical to the reference rendering's.
@@ -49,6 +68,37 @@ impl Prompt {
             span.end = span.end.min(len);
             span.start < span.end
         });
+    }
+}
+
+/// The prompt under construction, with the ranges written from the request.
+#[derive(Default)]
+pub(crate) struct Writer {
+    pub(crate) text: String,
+    pub(crate) data: Vec<Range<usize>>,
+}
+
+impl Writer {
+    /// Appends the format's own text.
+    pub(crate) fn own(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    /// Appends text the request supplied.
+    pub(crate) fn data(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        match self.data.last_mut() {
+            Some(last) if last.end == start => last.end = self.text.len(),
+            _ => self.data.push(start..self.text.len()),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Prompt {
+        Prompt::from_parts(self.text, self.data)
     }
 }
 

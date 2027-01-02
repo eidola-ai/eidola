@@ -109,8 +109,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Json, ChatError> {
 /// - NFC, no normalizer, or an empty normalizer Sequence.
 /// - A pre-tokenizer Sequence of zero or more Split(Regex, Isolated, invert=false)
 ///   stages followed by ByteLevel(add_prefix_space=false, use_regex=false).
-/// - BPE with no dropout, unknown token, byte fallback, ignore_merges, or
-///   nonempty word affixes. `fuse_unk` is inert with no unknown token.
+/// - BPE with no dropout, unknown token, byte fallback, or nonempty word affixes.
+///   `fuse_unk` is inert with no unknown token. `ignore_merges` may be set: a word
+///   that is itself a token is then that token, whatever its merges come to.
 /// - Nonempty base symbols with unique, dense u32 IDs below REMOVED; all 256
 ///   byte-alphabet symbols; decoded lengths fitting the removed-link distance.
 ///   Non-alphabet symbols must be literal added tokens and cannot enter merges.
@@ -121,10 +122,13 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Json, ChatError> {
 ///   no single_word/lstrip/rstrip; normalized only with identity normalization;
 ///   no containment or overlap between distinct tokens. Self-overlap is handled
 ///   by the shared prompt guard. Added IDs are neither bytes nor merge results,
-///   so request data cannot produce them through BPE.
-/// - No post-processor or ByteLevel only (its options affect offsets, not IDs);
-///   a ByteLevel decoder for the shared byte table. Offset-only options and the
-///   added-token `special` flag may be either boolean value.
+///   so request data cannot produce them through BPE (with `ignore_merges`, no
+///   base token at all).
+/// - No post-processor, ByteLevel (its options affect offsets, not IDs), or
+///   TemplateProcessing, which writes special tokens around a text only when asked
+///   to, as no encoding here does; a ByteLevel decoder for the shared byte table.
+///   Offset-only options and the added-token `special` flag may be either boolean
+///   value.
 pub(super) fn validate(value: &Json, limits: Limits) -> Result<(), ChatError> {
     keys(
         value,
@@ -211,7 +215,7 @@ pub(super) fn validate(value: &Json, limits: Limits) -> Result<(), ChatError> {
         Regex::new(regex).map_err(|e| unsupported(&at, &e.to_string()))?;
     }
     let post = field(value, "post_processor");
-    if post != &Json::Null {
+    if post != &Json::Null && field(post, "type").as_str() != Some("TemplateProcessing") {
         byte_level(post, "post_processor")?;
     }
     byte_level(field(value, "decoder"), "decoder")?;
@@ -241,14 +245,14 @@ pub(super) fn validate(value: &Json, limits: Limits) -> Result<(), ChatError> {
             "must be absent",
         )?;
     }
-    for key in ["byte_fallback", "ignore_merges"] {
-        disabled(model, key, "model")?;
+    disabled(model, "byte_fallback", "model")?;
+    for key in ["fuse_unk", "ignore_merges"] {
+        require(
+            matches!(field(model, key), Json::Null | Json::Bool(_)),
+            &format!("model.{key}"),
+            "must be boolean or absent",
+        )?;
     }
-    require(
-        matches!(field(model, "fuse_unk"), Json::Null | Json::Bool(_)),
-        "model.fuse_unk",
-        "must be boolean or absent",
-    )?;
     for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
         let v = field(model, key);
         require(
@@ -330,6 +334,9 @@ pub(super) fn validate(value: &Json, limits: Limits) -> Result<(), ChatError> {
         })?;
         emitted.insert(*result);
     }
+    if ignores_merges(model) {
+        emitted = ids;
+    }
 
     let added = field(value, "added_tokens")
         .as_array()
@@ -399,18 +406,12 @@ pub(super) fn validate(value: &Json, limits: Limits) -> Result<(), ChatError> {
             "must be a boolean",
         )?;
     }
-    for a in &contents {
-        for b in &contents {
-            if a != b {
-                require(
-                    !b.contains(a)
-                        && !(1..a.len()).any(|i| a.is_char_boundary(i) && b.starts_with(&a[i..])),
-                    "added_tokens.overlap",
-                    "distinct tokens must not contain or overlap each other",
-                )?;
-            }
-        }
-    }
+    let overlaps = super::super::Overlaps::of(contents.iter().copied());
+    require(
+        overlaps.distinct.is_none(),
+        "added_tokens.overlap",
+        "distinct tokens must not contain or overlap each other",
+    )?;
     for token in vocab.keys() {
         require(
             alphabet(token) || contents.contains(token),
@@ -419,6 +420,11 @@ pub(super) fn validate(value: &Json, limits: Limits) -> Result<(), ChatError> {
         )?;
     }
     Ok(())
+}
+
+/// Whether a word that is itself a token of `model` is never merged.
+pub(super) fn ignores_merges(model: &Json) -> bool {
+    field(model, "ignore_merges") == &Json::Bool(true)
 }
 
 pub(super) fn merge_pair(pair: &Json) -> Result<(&str, &str), ChatError> {

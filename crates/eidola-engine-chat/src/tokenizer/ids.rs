@@ -26,6 +26,8 @@ pub(super) struct IdsEncoder {
     merges: HashMap<(u32, u32), (u32, u32)>,
     longest: usize,
     vocabulary_shapes: Vec<([u64; 4], usize)>,
+    /// A word that is itself a token is that token (`ignore_merges`).
+    whole_words: bool,
 }
 
 impl IdsEncoder {
@@ -109,10 +111,11 @@ impl IdsEncoder {
             merges,
             longest,
             vocabulary_shapes,
+            whole_words: config::ignores_merges(model),
         })
     }
 
-    /// The four pinned pipelines are evaluated in their original order, without
+    /// The pinned pipelines are evaluated in their original order, without
     /// `NormalizedString`, owned pre-tokens, or `Encoding`'s auxiliary vectors:
     ///
     /// * MiMo: literal added tokens, NFC, its contraction/letter/digit/punctuation/
@@ -122,6 +125,9 @@ impl IdsEncoder {
     /// * DeepSeek: literal added tokens, identity normalization, digit groups of
     ///   1–3, CJK/kana runs, then its punctuation/letter/whitespace regex and
     ///   ByteLevel without a prefix or another regex.
+    /// * Muse Glimmer 1.5: literal added tokens, no normalizer, one regex of letter
+    ///   runs split where the case rises, digit groups of 1–3, punctuation and
+    ///   whitespace, then ByteLevel without a prefix or another regex.
     ///
     /// Each regex sees the ENTIRE slice produced by its preceding stage. Both
     /// matches and unmatched gaps are recursively passed to the next stage;
@@ -132,8 +138,9 @@ impl IdsEncoder {
     /// touching data are suppressed before normalization; self-overlap is refused
     /// by the same rule as the reference path.
     ///
-    /// All four BPE models have no dropout, unknown tokens, byte fallback, word
-    /// affixes or `ignore_merges` shortcut. Every byte has a vocabulary symbol.
+    /// The BPE models have no dropout, unknown tokens, byte fallback or word
+    /// affixes. Every byte has a vocabulary symbol. Muse's has `ignore_merges`: a
+    /// word that is itself a token is that token, and only another is merged.
     /// Merge priority is (rank, leftmost original byte position), exactly the
     /// backend's priority, including ties. ByteLevel post-processing only changes
     /// offsets and sequence metadata, neither of which contributes an ID.
@@ -164,20 +171,25 @@ impl IdsEncoder {
             capacity_limit: text.len().min(limit),
             block_size: 4,
         };
+        // Where the next piece starts.
+        let mut from = 0;
         let whole = self.split_added(owner, text, data, |piece| match piece {
             Piece::Added(id) => {
+                let name = owner.token_bytes(id).map_or(0, <[u8]>::len);
                 if let Some(given) = &mut given {
-                    given.added(id);
+                    given.added(id, from..from + name);
                 }
+                from += name;
                 Ok(output.push(id))
             }
             Piece::Run(range) => {
-                let text = &text[range];
+                from = range.end;
+                let text = &text[range.clone()];
                 let before = output.ids.len();
                 // Past the limit an id is counted by none: `Output` keeps no more.
                 let sampled = given.as_mut().is_some_and(|given| {
                     let token = |piece: &[u8]| owner.ordinary_token(piece);
-                    given.run(text, token, |id| {
+                    given.run(text, range, token, |id| {
                         output.push(id);
                     })
                 });
@@ -185,7 +197,7 @@ impl IdsEncoder {
                     Ok(output.remaining() > 0)
                 } else {
                     output.ids.truncate(before);
-                    self.plain(text, &mut output)
+                    self.plain(owner, text, &mut output)
                 }
             }
         })?;
@@ -231,18 +243,18 @@ impl IdsEncoder {
     }
 
     /// The ids of a run by itself.
-    pub(super) fn encode_run(&self, text: &str) -> Result<Vec<u32>, ChatError> {
+    pub(super) fn encode_run(&self, owner: &Tokenizer, text: &str) -> Result<Vec<u32>, ChatError> {
         let mut output = Output {
             ids: Vec::new(),
             limit: usize::MAX,
             capacity_limit: text.len(),
             block_size: 4,
         };
-        self.plain(text, &mut output)?;
+        self.plain(owner, text, &mut output)?;
         Ok(output.ids)
     }
 
-    fn plain(&self, text: &str, output: &mut Output) -> Result<bool, ChatError> {
+    fn plain(&self, owner: &Tokenizer, text: &str, output: &mut Output) -> Result<bool, ChatError> {
         let original_len = text.len();
         let normalized;
         let text = if self.nfc && is_nfc_quick(text.chars()) != IsNormalized::Yes {
@@ -263,31 +275,37 @@ impl IdsEncoder {
         if text.len() > output.remaining().saturating_mul(self.longest) {
             return Ok(false);
         }
-        self.split(text, 0, output)
+        self.split(owner, text, 0, output)
     }
 
-    fn split(&self, text: &str, stage: usize, output: &mut Output) -> Result<bool, ChatError> {
+    fn split(
+        &self,
+        owner: &Tokenizer,
+        text: &str,
+        stage: usize,
+        output: &mut Output,
+    ) -> Result<bool, ChatError> {
         let Some(regex) = self.splits.get(stage) else {
-            return Ok(self.word(text.as_bytes(), output));
+            return Ok(self.word(owner, text.as_bytes(), output));
         };
         let mut start = 0;
         // Use the backend's regex wrapper, including its error/iteration rules.
         for (begin, end) in regex.find_iter(text) {
-            if start < begin && !self.split(&text[start..begin], stage + 1, output)? {
+            if start < begin && !self.split(owner, &text[start..begin], stage + 1, output)? {
                 return Ok(false);
             }
-            if !self.split(&text[begin..end], stage + 1, output)? {
+            if !self.split(owner, &text[begin..end], stage + 1, output)? {
                 return Ok(false);
             }
             start = end;
         }
         if start < text.len() {
-            return self.split(&text[start..], stage + 1, output);
+            return self.split(owner, &text[start..], stage + 1, output);
         }
         Ok(true)
     }
 
-    fn word(&self, word: &[u8], output: &mut Output) -> bool {
+    fn word(&self, owner: &Tokenizer, word: &[u8], output: &mut Output) -> bool {
         // Every merged symbol consists only of bytes present in this word. For
         // large words, restrict the byte lower bound to that vocabulary subset;
         // a long run of one letter or combining mark need not allocate BPE scratch
@@ -315,6 +333,12 @@ impl IdsEncoder {
         }
         if word.is_empty() {
             return true;
+        }
+        if self.whole_words
+            && word.len() <= self.longest
+            && let Some(id) = owner.ordinary_token(word)
+        {
+            return output.push(id);
         }
         let mut symbols: Vec<u32> = word.iter().map(|b| self.bytes[*b as usize]).collect();
         if word.len() <= 64 {
@@ -550,6 +574,7 @@ mod tests {
                 ("deepseek", ChatFormat::DeepSeekV4_1),
                 ("qwen", ChatFormat::Qwen3_8),
                 ("qwen35", ChatFormat::Qwen3_5),
+                ("muse", ChatFormat::MuseGlimmer1_5),
             ]
             .into_iter()
             .map(|(name, format)| {
@@ -656,6 +681,7 @@ mod tests {
             "<think>",
             "｜DSML｜",
             "<｜end▁of▁sentence｜>",
+            "<|reserved_special_token_1999|>",
         ] {
             let text = format!("{}{}{}", "a".repeat(127), token, "\u{301}b\r\n".repeat(31));
             for at in 127..=127 + token.len() {
@@ -724,6 +750,8 @@ mod tests {
                     "<|im_start|>",
                     "<|im_end|>",
                     "<think>",
+                    "<|start|>",
+                    "HTTPServer",
                     "｜DSML｜"
                 ])
                 .prop_map(str::to_string),
@@ -738,7 +766,7 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
         #[test]
-        fn vocabulary_fragments_match_whole_encoding(ids in proptest::collection::vec(any::<u32>(), 0..48), format in 0usize..4) {
+        fn vocabulary_fragments_match_whole_encoding(ids in proptest::collection::vec(any::<u32>(), 0..48), format in 0usize..5) {
             let tokenizer = &tokenizers()[format];
             let ids: Vec<_> = ids.into_iter().map(|id| id % tokenizer.vocab_size() as u32).collect();
             let text = tokenizer.decode(&ids, false).unwrap();

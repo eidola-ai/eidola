@@ -1,7 +1,8 @@
 //! Chat layer of the inference engine: tokenizer, prompt rendering, and
 //! streaming reasoning / tool-call output parsing, for each model architecture
 //! the engine serves: MiMo-V2.6 (Flash and Pro), DeepSeek-V4.1, Qwen3.8 and
-//! Qwen3.5 ([`ChatFormat`]), and Qwen4 ([`qwen4`]).
+//! Qwen3.5 ([`ChatFormat`]), and Qwen4 ([`qwen4`]); and the prompts of Muse Glimmer
+//! 1.5 ([`muse`]).
 //!
 //! A MiMo request flows through it in this order:
 //!
@@ -41,6 +42,10 @@
 //! segments, [`qwen4::Qwen4Tokenizer`] (loaded from `tiktoken.model`, not
 //! `tokenizer.json`) to ids, and [`qwen4::OutputParser`], which reads the
 //! generated ids themselves.
+//!
+//! A Muse Glimmer 1.5 prompt is [`muse::encode`]'s, from the request's items instead of
+//! a [`ChatInput`], and a [`Tokenizer`] loaded with [`Tokenizer::for_format`] encodes it
+//! ([`Tokenizer::encode_runs_as_sampled`]).
 
 pub mod args;
 #[cfg(test)]
@@ -54,6 +59,7 @@ mod jinja;
 /// (`eidola_common::prompt_rules`).
 pub use eidola_common::py_json as json;
 pub mod mimo;
+pub mod muse;
 pub mod output;
 pub mod prompt;
 pub mod pysem;

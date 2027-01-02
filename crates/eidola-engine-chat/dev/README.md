@@ -69,3 +69,15 @@ docker run --rm -v <model files>:/model:ro -v "$PWD":/crate -w /crate \
 ```
 
 The revision, the reference files' SHA-256 and the package versions are recorded in each fixture file's `meta`. Regenerating at the recorded revision reproduces the committed files byte for byte. A new revision whose `tiktoken.model` or `tokenizer_config.json` differs also needs its hash pinned in `src/qwen4/tokenizer.rs`.
+
+## Muse Glimmer 1.5
+
+`muse_gen_fixtures.py` renders conversations with `transformers.apply_chat_template` and the template that [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0) ships, encodes them with the reference `tokenizers`, and writes `tests/fixtures/muse/`: `encoding_cases.json` (conversations as the items a node is sent, with the prompt and its ids) and copies of `generation_config.json` and `tokenizer.json` (gzip with a zero timestamp). It reads a directory holding those two files and `chat_template.jinja` at the revision to pin; every release of the 30B ships the same ones.
+
+```sh
+uv run --script dev/muse_gen_fixtures.py --model-dir <dir> --revision <commit sha>
+```
+
+The released template rewrites some of the text it is given (`<|`, `<image>`, `<video>`, and "reasoning effort" in the first system message), and the encoder does not (`src/muse/encoding.rs`). So each case's `prompt` is from the same template with those replacements taken out, and where that is another text the released template's is beside it as `template`. All other cases were checked to have the ids `apply_chat_template(tokenize=True)` gives.
+
+The revision, the template's and tokenizer's SHA-256 and the package versions are in `meta`; regenerating at the recorded revision reproduces the committed files byte for byte. A new revision whose `tokenizer.json` differs also needs its hash pinned in `src/tokenizer.rs`. It executes the template it is pointed at: run it only on files you trust. Refresh the lock with `uv lock --script dev/muse_gen_fixtures.py`.

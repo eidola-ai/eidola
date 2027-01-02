@@ -37,6 +37,17 @@
 //! after it, wherever [`super::OutputParser::resumes_exactly`] says so. Every
 //! earlier message renders as it does without the option. A message with tool
 //! calls is refused.
+//!
+//! # An unfinished call
+//!
+//! [`encode_unfinished`] ends the prompt inside the last message too, after its
+//! content and its calls, in the raw text of what the model had begun next:
+//!
+//! - `<|im_start|>assistant\n<think>{reasoning}</think>{content}{calls}{raw}`
+//!
+//! with the texts exactly as they are given and each call as any other message's. Of
+//! `raw`, only the `<tool_call>` that [`super::output::call_start`] finds is
+//! scaffolding.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -51,6 +62,7 @@ use crate::prompt::ChatInput;
 use crate::pysem::{is_py_space, py_strip};
 use crate::replay::{Codec, Given, MarksOf, Piece, Pieces, TurnLengths};
 
+use super::output::call_start;
 use super::tokenizer::Qwen4Tokenizer;
 use super::{IM_END, IM_START, THINK_END, THINK_START, TOOL_CALL_END, TOOL_CALL_START};
 
@@ -185,6 +197,8 @@ pub struct Qwen4Prompt {
     effort: ReasoningEffort,
     /// Per assistant turn, the segments the model generated ([`Qwen4Prompt::generated`]).
     generated: Vec<Range<usize>>,
+    /// Where the raw text of an unfinished call starts ([`encode_unfinished`]).
+    unfinished: Option<usize>,
 }
 
 impl Qwen4Prompt {
@@ -210,6 +224,11 @@ impl Qwen4Prompt {
     /// generation prompt closes the reasoning itself).
     pub fn generated(&self) -> &[Range<usize>] {
         &self.generated
+    }
+
+    /// The range of an unfinished call's raw text, with which the prompt then ends.
+    fn raw(&self) -> Option<Range<usize>> {
+        self.unfinished.map(|from| from..self.text.len())
     }
 
     fn push(&mut self, text: &str, scaffolding: bool) {
@@ -284,7 +303,7 @@ impl Qwen4Tokenizer {
         if limit == 0 {
             return Ok(None);
         }
-        if let Some(given) = Given::new(&self.replay_marks().0, turns) {
+        if let Some(given) = Given::new(&self.replay_marks().0, turns, prompt.raw()) {
             let Some(at) = self.encode_given(prompt, given, &mut out, limit)? else {
                 return Ok(None);
             };
@@ -336,7 +355,8 @@ impl Qwen4Tokenizer {
                     out.push(id);
                 }
             };
-            if !given.run(text, |piece| self.base_token(piece), push) {
+            let at = first.start..last.end;
+            if !given.run(text, at, |piece| self.base_token(piece), push) {
                 out.truncate(before);
                 for part in run.iter() {
                     if !self.encode_ordinary_into(&prompt.text[part.clone()], out, limit)? {
@@ -348,16 +368,23 @@ impl Qwen4Tokenizer {
             Ok::<bool, ChatError>(out.len() < limit)
         };
         let mut at = Vec::with_capacity(prompt.segments.len() + 1);
+        // Where the next piece starts in the prompt's text.
+        let mut from = 0;
         for segment in &prompt.segments {
             at.push(out.len() as u32);
             for piece in self.segment_pieces(prompt, segment) {
                 match piece {
-                    Piece::Run(range) => run.push(range),
+                    Piece::Run(range) => {
+                        from = range.end;
+                        run.push(range);
+                    }
                     Piece::Added(id) => {
                         if !flush(&mut run, &mut given, out)? {
                             return Ok(None);
                         }
-                        given.added(id);
+                        let name = self.token_bytes(id).map_or(0, <[u8]>::len);
+                        given.added(id, from..from + name);
+                        from += name;
                         out.push(id);
                         if out.len() >= limit {
                             return Ok(None);
@@ -448,6 +475,10 @@ impl Codec for Qwen4Tokenizer {
 
     fn text(prompt: &Qwen4Prompt) -> &str {
         &prompt.text
+    }
+
+    fn unfinished(prompt: &Qwen4Prompt) -> Option<usize> {
+        prompt.unfinished
     }
 
     fn marks(&self) -> &MarksOf {
@@ -666,12 +697,34 @@ pub fn tool_schemas(tools: Option<&Json>) -> Result<ToolSchemas, ChatError> {
 /// Renders a conversation as the reference's `encode` does; a continuation ends inside
 /// the last message (module docs).
 pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt, ChatError> {
+    encode_ending(input, options, None)
+}
+
+/// Renders a conversation whose last message, an assistant's, goes on with the raw text of
+/// an unfinished call (module docs). `options` continue no field.
+pub fn encode_unfinished(
+    input: &ChatInput,
+    options: &EncodeOptions,
+    raw: &str,
+) -> Result<Qwen4Prompt, ChatError> {
+    if options.continue_final_message.is_some() {
+        return Err(invalid("a field and an unfinished call are both continued"));
+    }
+    encode_ending(input, options, Some(raw))
+}
+
+fn encode_ending(
+    input: &ChatInput,
+    options: &EncodeOptions,
+    raw: Option<&str>,
+) -> Result<Qwen4Prompt, ChatError> {
     let effort = options.effort()?;
     let messages = normalize_messages(&input.messages, options.preserve_thinking != Some(false))?;
     let tools = normalize_tools(input.tools.as_ref())?;
-    let continued = match options.continue_final_message {
-        None => None,
-        Some(field) => Some(ContinuedMessage::of(&messages, field, effort)?),
+    let continued = match (options.continue_final_message, raw) {
+        (None, None) => None,
+        (Some(field), _) => Some(ContinuedMessage::of(&messages, field, effort)?),
+        (None, Some(_)) => Some(ContinuedMessage::with_calls(&messages)?),
     };
     let closed = messages.len() - usize::from(continued.is_some());
     let mut prompt = Qwen4Prompt {
@@ -679,6 +732,7 @@ pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt,
         segments: Vec::new(),
         effort,
         generated: Vec::new(),
+        unfinished: None,
     };
 
     // The effort's system turn comes first, and carries the tools.
@@ -713,7 +767,7 @@ pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt,
     }
 
     if let Some(message) = continued {
-        message.render(&mut prompt, effort.thinks());
+        message.render(&mut prompt, effort.thinks(), raw);
     } else if options.add_generation_prompt {
         prompt.scaffolding(&format!("{IM_START}assistant\n"));
         prompt.scaffolding(THINK_START);
@@ -831,9 +885,24 @@ struct ContinuedMessage {
     reasoning: String,
     /// `None` where the reasoning is what is continued.
     content: Option<Vec<String>>,
+    /// The bodies of its calls, which only an unfinished one follows.
+    calls: Vec<String>,
 }
 
 impl ContinuedMessage {
+    /// The last of `messages`, for an unfinished call to follow.
+    fn with_calls(messages: &[Message<'_>]) -> Result<ContinuedMessage, ChatError> {
+        let Some(m) = messages.last().filter(|m| m.role == "assistant") else {
+            return Err(invalid("an unfinished call follows an assistant's message"));
+        };
+        let at = format!("messages[{}]", messages.len() - 1);
+        Ok(ContinuedMessage {
+            reasoning: reasoning_text(m.reasoning, &at)?,
+            content: Some(content_parts(m.get("content"), &at)?),
+            calls: call_bodies(m, &at)?,
+        })
+    }
+
     /// The last of `messages`, where a generation under `effort` cut off in `field` could
     /// have left it.
     fn of(
@@ -862,10 +931,14 @@ impl ContinuedMessage {
                 None
             }
         };
-        Ok(ContinuedMessage { reasoning, content })
+        Ok(ContinuedMessage {
+            reasoning,
+            content,
+            calls: Vec::new(),
+        })
     }
 
-    fn render(&self, prompt: &mut Qwen4Prompt, thinks: bool) {
+    fn render(&self, prompt: &mut Qwen4Prompt, thinks: bool, raw: Option<&str>) {
         prompt.scaffolding(&format!("{IM_START}assistant\n"));
         prompt.scaffolding(THINK_START);
         let mut from = prompt.segments.len();
@@ -878,6 +951,14 @@ impl ContinuedMessage {
             for part in content {
                 prompt.data(part);
             }
+        }
+        render_calls(prompt, &self.calls);
+        if let Some(raw) = raw {
+            prompt.unfinished = Some(prompt.text.len());
+            let tag = call_start(raw).unwrap_or(0..0);
+            prompt.data(&raw[..tag.start]);
+            prompt.scaffolding(&raw[tag.clone()]);
+            prompt.data(&raw[tag.end..]);
         }
         prompt.generated.push(from..prompt.segments.len());
     }
@@ -905,17 +986,7 @@ fn render_assistant(
         }
     }
     let reasoning = reasoning_text(m.reasoning, at)?;
-    let calls = match m.get("tool_calls") {
-        Some(calls) if truthy(calls) => match calls.as_array() {
-            Some(calls) => calls,
-            None => return Err(invalid(format!("{at}.tool_calls must be an array"))),
-        },
-        _ => &[],
-    };
-    let mut bodies = Vec::with_capacity(calls.len());
-    for (i, call) in calls.iter().enumerate() {
-        bodies.push(tool_call_body(call, &format!("{at}.tool_calls[{i}]"))?);
-    }
+    let bodies = call_bodies(m, at)?;
 
     prompt.scaffolding(THINK_START);
     let thought = prompt.segments.len();
@@ -929,15 +1000,49 @@ fn render_assistant(
     for part in &content {
         prompt.data(part);
     }
-    for body in &bodies {
-        prompt.scaffolding(&format!("{TOOL_CALL_START}\n"));
-        prompt.data(body);
-        prompt.scaffolding(TOOL_CALL_END);
-    }
+    render_calls(prompt, &bodies);
     prompt.scaffolding(IM_END);
     prompt.generated.push(from..prompt.segments.len());
     prompt.scaffolding("\n");
     Ok(())
+}
+
+/// The bodies of a message's calls, in order.
+fn call_bodies(m: &Message<'_>, at: &str) -> Result<Vec<String>, ChatError> {
+    let calls = match m.get("tool_calls") {
+        Some(calls) if truthy(calls) => match calls.as_array() {
+            Some(calls) => calls,
+            None => return Err(invalid(format!("{at}.tool_calls must be an array"))),
+        },
+        _ => &[],
+    };
+    (calls.iter().enumerate())
+        .map(|(i, call)| tool_call_body(call, &format!("{at}.tool_calls[{i}]")))
+        .collect()
+}
+
+fn render_calls(prompt: &mut Qwen4Prompt, bodies: &[String]) {
+    for body in bodies {
+        prompt.scaffolding(&format!("{TOOL_CALL_START}\n"));
+        prompt.data(body);
+        prompt.scaffolding(TOOL_CALL_END);
+    }
+}
+
+/// Whether a prompt writes the call of `arguments` to `name` as `raw` and the tag that
+/// closes it. It is held against `raw` as it is written: a call can be nearly all of an
+/// answer, and what reading one may hold is reserved.
+pub(super) fn written_as(name: &str, arguments: &str, raw: &[u8]) -> bool {
+    let mut left = raw
+        .strip_prefix(TOOL_CALL_START.as_bytes())
+        .and_then(|left| left.strip_prefix(b"\n"));
+    let pairs = decoded_arguments(arguments, "call");
+    pairs.is_ok_and(|pairs| {
+        write_call(name, &pairs, |piece| {
+            left = left.and_then(|left| left.strip_prefix(piece.as_bytes()));
+        });
+        left == Some(b"")
+    })
 }
 
 /// `_tool_call_segments`' data: `<function=NAME>` and its parameters.
@@ -954,37 +1059,55 @@ fn tool_call_body(call: &Json, at: &str) -> Result<String, ChatError> {
         Some(Json::Str(name)) => name,
         Some(_) => return Err(invalid(format!("{at} name must be a string"))),
     };
-    let mut body = format!("<function={name}>\n");
-    for (key, value) in arguments_pairs(arguments, at)? {
-        body.push_str("<parameter=");
-        body.push_str(&key);
-        body.push_str(">\n");
-        body.push_str(&as_text(&value));
-        body.push_str("\n</parameter>\n");
-    }
-    body.push_str("</function>\n");
+    let mut body = String::new();
+    write_call(name, &arguments_pairs(arguments, at)?, |piece| {
+        body.push_str(piece);
+    });
     Ok(body)
+}
+
+/// Gives `write` a call's body, piece by piece.
+fn write_call(name: &str, arguments: &[(String, Json)], mut write: impl FnMut(&str)) {
+    write("<function=");
+    write(name);
+    write(">\n");
+    for (key, value) in arguments {
+        write("<parameter=");
+        write(key);
+        write(">\n");
+        match value {
+            Json::Str(text) => write(text),
+            value => write(&as_text(value)),
+        }
+        write("\n</parameter>\n");
+    }
+    write("</function>\n");
 }
 
 /// `_normalize_arguments` (strict): the ordered `(name, value)` pairs.
 fn arguments_pairs(arguments: Option<&Json>, at: &str) -> Result<Vec<(String, Json)>, ChatError> {
-    let parsed;
-    let arguments = match arguments {
-        None | Some(Json::Null) => return Ok(Vec::new()),
-        Some(Json::Str(text)) => {
-            let text = py_strip(text);
-            if text.is_empty() {
-                return Ok(Vec::new());
-            }
-            parsed = json::parse_python_lenient(text)
-                .map_err(|e| invalid(format!("{at} arguments are not valid JSON: {e}")))?;
-            &parsed
-        }
-        Some(value) => value,
-    };
-    let members = |members: &[(String, Json)]| members.to_vec();
     match arguments {
-        Json::Object(object) => Ok(members(object)),
+        None | Some(Json::Null) => Ok(Vec::new()),
+        Some(Json::Str(text)) => decoded_arguments(text, at),
+        Some(value) => members(value.clone(), at),
+    }
+}
+
+/// [`arguments_pairs`] of arguments in their JSON text.
+fn decoded_arguments(text: &str, at: &str) -> Result<Vec<(String, Json)>, ChatError> {
+    let text = py_strip(text);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed = json::parse_python_lenient(text)
+        .map_err(|e| invalid(format!("{at} arguments are not valid JSON: {e}")))?;
+    members(parsed, at)
+}
+
+/// The pairs of an object, or of a list of them.
+fn members(arguments: Json, at: &str) -> Result<Vec<(String, Json)>, ChatError> {
+    match arguments {
+        Json::Object(object) => Ok(object),
         Json::Array(items) => {
             let mut out = Vec::new();
             for item in items {
@@ -993,7 +1116,7 @@ fn arguments_pairs(arguments: Option<&Json>, at: &str) -> Result<Vec<(String, Js
                         "{at} argument list entries must be objects"
                     )));
                 };
-                out.extend(members(object));
+                out.extend(object);
             }
             Ok(out)
         }

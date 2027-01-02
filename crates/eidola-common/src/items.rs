@@ -213,7 +213,9 @@ pub enum Item {
         /// name. Empty where every item before it is finished and nothing has
         /// begun.
         content: String,
-        /// Of every token of `content`, its control tokens included.
+        /// Of every token of `content`, its control tokens included, but for
+        /// those before its first control token where the message before it
+        /// has them.
         #[serde(skip_serializing_if = "Option::is_none")]
         tokens: Option<TokenLengths>,
     },
@@ -564,7 +566,7 @@ impl<'de> Deserialize<'de> for Item {
 }
 
 impl Item {
-    fn status(&self) -> Option<Incomplete> {
+    pub fn status(&self) -> Option<Incomplete> {
         match self {
             Item::Message { status, .. } | Item::Reasoning { status, .. } => *status,
             Item::FunctionCall { .. }

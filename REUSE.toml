@@ -251,6 +251,24 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["© Eidola, Inc. and contributors", "© 2026 Alibaba Cloud"]
 SPDX-License-Identifier = "AGPL-3.0-only AND Apache-2.0"
 
+# Verbatim files from the Muse Glimmer 1.5 30B model release (Hugging Face
+# meta-models/Muse-Glimmer-1.5-30B, declared Apache-2.0), kept as test fixtures.
+[[annotations]]
+path = [
+    "crates/eidola-engine-chat/tests/fixtures/muse/generation_config.json",
+    "crates/eidola-engine-chat/tests/fixtures/muse/tokenizer.json.gz",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "© 2026 Meta Platforms, Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# Test fixtures generated from the Muse Glimmer 1.5 template and tokenizer.
+[[annotations]]
+path = ["crates/eidola-engine-chat/tests/fixtures/muse/encoding_cases.json"]
+precedence = "closest"
+SPDX-FileCopyrightText = ["© Eidola, Inc. and contributors", "© 2026 Meta Platforms, Inc."]
+SPDX-License-Identifier = "AGPL-3.0-only AND Apache-2.0"
+
 # Verbatim config.json files from the Muse Glimmer 1.5 30B model releases (Hugging
 # Face meta-models/Muse-Glimmer-1.5-30B*, declared Apache-2.0), kept as test data.
 [[annotations]]

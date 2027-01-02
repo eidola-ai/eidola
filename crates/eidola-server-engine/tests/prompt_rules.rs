@@ -98,8 +98,20 @@ fn verdicts(
     Some((rules, rendered))
 }
 
+/// `body` ending in an unfinished item of `raw`, which goes on from what its last item
+/// says rather than within it.
+fn with_unfinished(body: &str, raw: &str) -> String {
+    let mut body: Value = serde_json::from_str(body).unwrap();
+    let input = body["input"].as_array_mut().unwrap();
+    if let Some(last) = input.last_mut().and_then(Value::as_object_mut) {
+        last.remove("status");
+    }
+    input.push(json!({"type": "unfinished", "content": raw}));
+    body.to_string()
+}
+
 /// Holds `model`'s renderer to the rules: on every [`edges`] body, then on generated
-/// requests.
+/// requests, each as it is and ending in an unfinished item.
 fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
     assert_eq!(model.codec().format(), format);
     let salts = SaltDeriver::new();
@@ -125,11 +137,35 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
     let all = edges.len();
     assert!(judged > all / 2, "{judged} of {all} edge bodies judged");
     let (subset, accepted) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let unfinished = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let outcome = runner.run(&request(), |body| {
         // What items cannot say is put right, and where that is not enough is not asked.
         let Ok(body) = items_request(&body).or_else(|_| items_request(&put_right(&body))) else {
             return Ok(());
         };
+        let raw = [
+            "",
+            "\n",
+            "<tool_call>\n<fun",
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ inv",
+            "<|im_end|></think>",
+        ];
+        for raw in raw {
+            let body = with_unfinished(&body, raw);
+            let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
+                continue;
+            };
+            unfinished[usize::from(rules.is_ok())].fetch_add(1, Ordering::Relaxed);
+            prop_assert_eq!(
+                rules.is_ok(),
+                rendered.is_ok(),
+                "{:?}: rules {:?}, renderer {:?}\n{}",
+                format,
+                rules.err(),
+                rendered.err(),
+                body
+            );
+        }
         let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
             return Ok(());
         };
@@ -154,6 +190,9 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
         accepted.into_inner()
     );
     outcome.unwrap();
+    let [refused, taken] = unfinished.map(AtomicUsize::into_inner);
+    eprintln!("{format:?}: {taken} that end unfinished taken, {refused} refused");
+    assert!(refused > 0 && (taken > 20) == format.continues_unfinished());
 }
 
 #[test]

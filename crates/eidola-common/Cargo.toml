@@ -53,7 +53,8 @@ hmac = { version = "0.13", optional = true }
 # node and built and checked by app-core. Its
 # secret members (the prefix-cache key, the credentials' refund keys) are
 # scrubbed on drop. Optional, enabled only by those three, each of which
-# already depends on `serde` (derive), `zeroize 1` and `base64 0.23`.
+# already depends on `serde` (derive), `zeroize 1` and `base64 0.23`, and by
+# `eidola-engine-chat`, whose one server is that node.
 zeroize = { version = "1", optional = true }
 # The request's OpenAPI schema, derived beside it. Optional, enabled only by
 # the gateway, which publishes the schema and depends on `utoipa 6` itself.

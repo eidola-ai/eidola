@@ -36,7 +36,7 @@ pub mod encoding;
 pub mod engram;
 pub mod output;
 
-pub use encoding::{EncodeOptions, ReasoningEffort, encode, tool_schemas};
+pub use encoding::{EncodeOptions, ReasoningEffort, encode, encode_unfinished, tool_schemas};
 pub use engram::{CompressedVocab, compressed_vocab};
 
 /// Starts every prompt.

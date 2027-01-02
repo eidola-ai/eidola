@@ -4,6 +4,8 @@
 //! MiMo-V2.6 and Qwen3.8 write is parsed by [`xml`]; DeepSeek-V4.1's DSML by
 //! [`crate::deepseek::output`].
 
+use std::ops::Range;
+
 pub mod xml;
 
 /// What becomes of output text that is not a call ([`xml`]'s
@@ -79,8 +81,19 @@ pub struct ToolCallDelta {
     pub content: String,
     pub calls: Vec<ToolCall>,
     /// It has a call, or `content` has text of a block that was not calls, or after
-    /// any block.
+    /// any block: but for the calls of `blocks`.
     pub past_block: bool,
+    /// The blocks `calls` came in that the format writes back as they were written
+    /// (DeepSeek-V4.1's only).
+    pub blocks: Vec<CallBlock>,
+}
+
+/// Where the text fed to a tool-call parser has a block of calls, with what the format
+/// writes before it, and in it the control tokens the format writes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallBlock {
+    pub at: Range<usize>,
+    pub controls: Vec<Range<usize>>,
 }
 
 /// Length of the longest suffix of `text` that is a proper prefix of `tag`.
