@@ -75,7 +75,7 @@ use eidola_common::items::events::{Event, IncompleteReason, Status, Usage};
 use eidola_common::stream_shape::{Framer, StreamEvent, pad_body};
 use eidola_engine::engine::{FinishReason, SubmitError};
 use eidola_engine::secret::SaltDeriver;
-use eidola_engine_chat::{ChatDelta, FinishReason as DecodedFinish};
+use eidola_engine_chat::FinishReason as DecodedFinish;
 use futures_util::stream::Stream;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -862,31 +862,6 @@ struct Ending {
 }
 
 impl ItemEvents {
-    /// Reads what one engine event generated, a token at a time: the events are then the
-    /// same however the engine grouped its steps.
-    fn read(
-        &mut self,
-        decoder: &mut Decoder,
-        tokens: &[u32],
-        finish: Option<FinishReason>,
-        events: &mut Vec<Event>,
-    ) -> Result<pipeline::Step, ApiError> {
-        let (rest, last) = tokens.split_at(tokens.len().saturating_sub(1));
-        for token in rest {
-            let step = decoder.push(std::slice::from_ref(token), None)?;
-            self.answer.push(step.delta, events);
-            if step.finish.is_some() {
-                return Ok(pipeline::Step {
-                    delta: ChatDelta::default(),
-                    ..step
-                });
-            }
-        }
-        let mut step = decoder.push(last, finish)?;
-        self.answer.push(std::mem::take(&mut step.delta), events);
-        Ok(step)
-    }
-
     /// Ends the answer: its last item, and the check of what it gave out.
     fn finish(
         &mut self,
@@ -951,6 +926,9 @@ impl ItemEvents {
             input_tokens: self.run.response.prompt_tokens,
             cached_tokens: self.declared,
         }];
+        if (self.decoder.as_mut()).is_some_and(Decoder::starts_severed) {
+            events.push(Event::NotContinuable);
+        }
         if let Some(item) = self.continued.take() {
             self.answer = Answer::continuing(item, &mut events);
         }
@@ -968,7 +946,7 @@ impl ItemEvents {
                 if let Some(checked) = &mut self.checked {
                     checked.sampled(&tokens);
                 }
-                self.read(&mut decoder, &tokens, finish, &mut events)
+                self.answer.read(&mut decoder, &tokens, finish, &mut events)
             }
             Err(e) => Err(e),
         };

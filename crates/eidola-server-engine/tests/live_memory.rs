@@ -6,7 +6,7 @@
 //! of that is held here to its measure with a counting allocator:
 //!
 //! - its output's reading ([`pipeline::Decoder`]), which keeps text that may still be
-//!   needed (a tool call's text until the call closes, MiMo's continuation texts), and
+//!   needed (a tool call's text until the call closes), and
 //!   the chunks that give it out, encoded and queued for their frames: at most
 //!   [`Shape::output_bytes_per_token`] a token, over every format's parse (plain text,
 //!   reasoning and content, a call closed and a call cut off by the response's end) and

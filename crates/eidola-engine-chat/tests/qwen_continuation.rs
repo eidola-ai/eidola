@@ -164,10 +164,9 @@ impl Request {
             config = config.continuing_after(before.field().field(), existing);
         }
         let tokenizer = &self.model.tokenizer;
-        let mut parser = OutputParser::new(config, PrefixedCallIds("call_".into()));
+        let mut parser = OutputParser::of_tokens(config, PrefixedCallIds("call_".into()));
         let mut detok = Detokenizer::new(true);
-        let (mut said, mut added, mut decoded) = (Said::default(), Vec::new(), 0);
-        let mut dropped = false;
+        let (mut said, mut decoded) = (Said::default(), 0);
         let mut give = |delta: eidola_engine_chat::ChatDelta| {
             said.reasoning.push_str(&delta.reasoning_content);
             said.content.push_str(&delta.content);
@@ -178,25 +177,25 @@ impl Request {
             let text = detok.push(tokenizer, id).unwrap();
             decoded += text.len();
             if tokenizer.is_special(id) {
-                dropped = true;
+                parser.sever();
             } else if tokenizer.is_added(id) {
                 let len = tokenizer.token_bytes(id).unwrap().len();
-                added.push(decoded - len..decoded);
+                parser.added_token(decoded - len..decoded);
             }
             if detok.is_lossy() {
-                parser.mark_lossy();
+                parser.sever();
             }
             give(parser.push_text(&text));
         }
         let rest = detok.finish();
         if detok.is_lossy() {
-            parser.mark_lossy();
+            parser.sever();
         }
         give(parser.push_text(&rest));
         give(parser.finish(StopCause::MaxTokens).0);
-        let exact = parser.resumes_exactly_as_tokens(&added);
-        assert!(!exact || parser.resumes_exactly());
-        (said, exact && !dropped)
+        let exact = parser.resumes_exactly();
+        assert_eq!(exact, !parser.is_severed());
+        (said, exact)
     }
 
     /// Holds that going on from `said`, which `sampled` gave out, is going on from

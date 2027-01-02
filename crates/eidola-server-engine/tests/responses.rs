@@ -184,6 +184,8 @@ struct Answer {
     items: Vec<Value>,
     /// The running counts, in order.
     counts: Vec<u32>,
+    /// How many items had started when it said that it can no longer be continued.
+    severed: Option<usize>,
     status: Status,
     reason: Option<IncompleteReason>,
     usage: Usage,
@@ -205,7 +207,7 @@ impl Answer {
         };
         assert!(id.starts_with("resp_"), "{id}");
         let (mut items, mut counts): (Vec<Value>, Vec<u32>) = (Vec::new(), Vec::new());
-        let mut open = false;
+        let (mut open, mut severed) = (false, None);
         while let Some(event) = events.next() {
             match event {
                 Event::ItemStarted { index, item } => {
@@ -245,7 +247,9 @@ impl Answer {
                         item["phase"] = json!(phase);
                     }
                 }
-                Event::NotContinuable => panic!("no format says it yet"),
+                Event::NotContinuable => {
+                    assert_eq!(severed.replace(items.len()), None, "said once");
+                }
                 Event::Usage { output_tokens } => counts.push(output_tokens),
                 Event::Done {
                     status,
@@ -255,6 +259,11 @@ impl Answer {
                     replay,
                 } => {
                     assert_eq!(continuable.is_some(), status == Status::Incomplete);
+                    // Said of every cut that does not resume, but for one out of room,
+                    // which another node may have.
+                    if reason == Some(IncompleteReason::MaxOutputTokens) {
+                        assert_eq!(continuable, Some(severed.is_none()), "{items:?}");
+                    }
                     assert!(!open, "every item is done: {items:?}");
                     assert!(events.next().is_none(), "nothing follows the end");
                     assert!(counts.is_sorted(), "{counts:?}");
@@ -269,6 +278,7 @@ impl Answer {
                         created: (input_tokens, cached_tokens),
                         items,
                         counts,
+                        severed,
                         status,
                         reason,
                         usage,
@@ -502,6 +512,40 @@ async fn an_answer_sent_back_is_the_tokens_it_was_generated_in() {
                 "{format:?} split {split}"
             );
         }
+    }
+}
+
+/// **An answer says that it can no longer be continued before its first call**, after the
+/// text ahead of it; one of text alone never does, however it ends; and one that goes on
+/// with text that does not come back does before anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_says_once_that_it_can_no_longer_be_continued() {
+    for dev in MODELS {
+        let model = dev.loaded();
+        let node = scripted(dev, Duration::ZERO, 1).await;
+        let mut asked = request(dev, vec![message("user", "What of the weather?")]);
+        let calls = said(&model, &asked, &answer_items(true));
+        let answer = node.says(&calls, &asked).await;
+        assert_eq!(answer.items.len(), 3, "{}: {answer:?}", dev.id);
+        assert_eq!(answer.severed, Some(2), "{}: {answer:?}", dev.id);
+        asked["reasoning_effort"] = "none".into();
+        let answer = node.says(&plainly(&model), &asked).await;
+        assert_eq!(answer.status, Status::Completed);
+        assert_eq!(answer.severed, None, "{}: {answer:?}", dev.id);
+
+        let mut begun = message("assistant", "A cafe\u{301}");
+        begun["status"] = "incomplete".into();
+        asked["input"].as_array_mut().unwrap().push(begun);
+        let events = {
+            *node.script.lock().unwrap() = plainly(&model);
+            node.node.answer(&asked).await
+        };
+        let composes = !matches!(
+            model.codec().format(),
+            PromptFormat::DeepSeekV41 | PromptFormat::Qwen4
+        );
+        let at = events.iter().position(|e| *e == Event::NotContinuable);
+        assert_eq!(at, composes.then_some(1), "{}: {events:?}", dev.id);
     }
 }
 
@@ -880,7 +924,7 @@ async fn an_answer_cut_before_any_text_does_not_continue() {
 /// again**, on the models whose tokenizer composes a prompt's text.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_composes_across_its_cut_does_not_go_on_again() {
-    for dev in [&QWEN, &QWEN35] {
+    for dev in [&MIMO, &QWEN, &QWEN35] {
         let model = dev.loaded();
         let node = scripted(dev, Duration::ZERO, 1).await;
         for (second, composes) in [("\u{301}s", true), (" \u{301}s", false)] {
@@ -1139,6 +1183,7 @@ async fn whether_an_answer_continues_is_the_decoders_verdict() {
         for (node, room) in [(&node, "the window"), (&small, "memory")] {
             let answer = node.agrees(&model, &vec![a; 1024], &long).await;
             assert_eq!(answer.reason, Some(IncompleteReason::Context), "{room}");
+            assert_eq!(answer.severed, None, "{} {room}", dev.id);
             assert_eq!(answer.continuable, Some(false), "{} {room}", dev.id);
             let mut limited = long.clone();
             limited["max_output_tokens"] = (answer.usage.output_tokens - 1).into();

@@ -294,8 +294,10 @@ impl ToolCallParser {
         loop {
             match self.state {
                 State::Content | State::Prose => {
+                    let prose = matches!(self.state, State::Prose);
                     if let Some(p) = buf[pos..].find(CALL_START) {
                         delta.content.push_str(&buf[pos..pos + p]);
+                        delta.past_block |= prose && p > 0;
                         pos += p;
                         self.state = State::Block {
                             start: pos,
@@ -305,6 +307,7 @@ impl ToolCallParser {
                     }
                     let keep = partial_suffix(&buf[pos..], CALL_START);
                     delta.content.push_str(&buf[pos..buf.len() - keep]);
+                    delta.past_block |= prose && pos < buf.len() - keep;
                     pos = buf.len() - keep;
                     break;
                 }
@@ -327,6 +330,7 @@ impl ToolCallParser {
                     let body_end = scanned + e;
                     let end = body_end + CALL_END.len();
                     let gap = &buf[pos..start];
+                    delta.past_block = true;
                     match parse_block(
                         &buf[start + CALL_START.len()..body_end],
                         &self.schemas,
@@ -408,6 +412,7 @@ impl ToolCallParser {
     /// possible partial tag before any block, and an unfinished block or the
     /// text after the last block.
     pub fn finish(&mut self) -> ToolCallDelta {
+        let past_block = !self.before_any_block();
         let state = std::mem::replace(&mut self.state, State::Content);
         let buf = std::mem::take(&mut self.buf);
         let sglang = self.schemas.unparsed_text() == UnparsedText::Sglang;
@@ -426,8 +431,9 @@ impl ToolCallParser {
             State::Between { .. } => String::new(),
         };
         ToolCallDelta {
+            past_block: past_block && !content.is_empty(),
             content,
-            calls: Vec::new(),
+            ..ToolCallDelta::default()
         }
     }
 }

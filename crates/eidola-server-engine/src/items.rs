@@ -21,6 +21,7 @@ use eidola_common::items::{
     self, ChatMessage, Content, FunctionCall, Item, Phase, Request, Role, TokenLengths,
 };
 use eidola_common::prompt_rules::ReasoningEffort;
+use eidola_engine::engine::FinishReason;
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
 use eidola_engine_chat::replay::{Lengths, Slot, TurnLengths, run_lengths};
@@ -29,6 +30,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::error::ApiError;
+use crate::pipeline::{Decoder, Step};
 
 /// Most stop sequences a request may carry, and the longest one in UTF-8 bytes. Stop
 /// sequences are delimiters (`"\n\n"`, `"Observation:"`, an end marker); Eidola's own
@@ -401,6 +403,44 @@ impl Answer {
             _ => None,
         };
         events.push(Event::ItemDone { index, phase });
+    }
+
+    /// Reads what one engine event generated, a token at a time: the events are then the
+    /// same however the engine grouped its steps, and [`Event::NotContinuable`] is just
+    /// before what makes it true.
+    pub fn read(
+        &mut self,
+        decoder: &mut Decoder,
+        tokens: &[u32],
+        finish: Option<FinishReason>,
+        events: &mut Vec<Event>,
+    ) -> Result<Step, ApiError> {
+        let (last, before) = match tokens.split_last() {
+            // An end-of-sequence token is read as the end it is. Any other ending comes
+            // after the last token, whose own text may be resumed from though what the
+            // ending gives out is not.
+            Some((last, before)) if finish == Some(FinishReason::Stop) => {
+                (std::slice::from_ref(last), before)
+            }
+            _ => (&[][..], tokens),
+        };
+        for token in before {
+            let step = self.give(decoder.push(std::slice::from_ref(token), None)?, events);
+            if step.finish.is_some() {
+                return Ok(step);
+            }
+        }
+        Ok(self.give(decoder.push(last, finish)?, events))
+    }
+
+    /// Gives out what `step` read, and first that the answer can no longer be continued
+    /// where that makes it so; the rest of the step.
+    fn give(&mut self, mut step: Step, events: &mut Vec<Event>) -> Step {
+        if step.not_continuable {
+            events.push(Event::NotContinuable);
+        }
+        self.push(std::mem::take(&mut step.delta), events);
+        step
     }
 
     /// Gives out `delta`, which the answer's next token gave: its text, in the order a

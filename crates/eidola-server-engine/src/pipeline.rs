@@ -30,7 +30,6 @@
 //! never continuable; `usage` counts the completion tokens
 //! through the one that completed the match.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use eidola_common::engine_protocol::ContinueField;
@@ -374,7 +373,16 @@ fn render_mimo(
     let prompt = template
         .render_prompt(&input, options)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
-    let output = OutputConfig::new(options.enable_thinking, schemas).continuing_in(continuing);
+    let output = OutputConfig::new(options.enable_thinking, schemas);
+    let output = match continuing {
+        // The template writes the continued field as it is.
+        Some(field) => {
+            let last = input.messages.as_array().and_then(|all| all.last());
+            let existing = last.and_then(|last| last.get(field)).and_then(Json::as_str);
+            output.continuing_after(field, existing.unwrap_or_default())
+        }
+        None => output,
+    };
     Ok((prompt, output))
 }
 
@@ -708,13 +716,17 @@ pub struct Step {
     pub finish: Option<FinishReason>,
     /// A stop sequence matched: the caller must cancel the engine request.
     pub stopped_by_sequence: bool,
+    /// The answer can no longer be continued exactly once `delta` is given out, or an
+    /// ending has made it so: said once, and to be told before `delta`. What was given
+    /// out before can be resumed from.
+    pub not_continuable: bool,
     /// On a `length` finish, whether the response can be continued exactly from what
     /// it gave out: the same text and control tokens
-    /// (`OutputParser::resumes_exactly_as_tokens`,
-    /// `qwen4::OutputParser::resumes_exactly`), with room left to do so; `None` on any
-    /// other ending.
+    /// (`OutputParser::resumes_exactly`, `qwen4::OutputParser::resumes_exactly`), with
+    /// room left to do so; `None` on any other ending.
     pub continuable: Option<bool>,
-    /// On a `length` finish, the same but for whether there is room to continue.
+    /// On a `length` finish, the same but for whether there is room to continue: true
+    /// exactly when no step has said `not_continuable`.
     pub resumes: bool,
     /// On a `length` finish, the room is what ran out: the context window's
     /// ([`Prepared::window_bound`]) or the node's KV memory.
@@ -726,6 +738,8 @@ pub struct Decoder {
     completion_tokens: u32,
     done: bool,
     window_bound: bool,
+    /// A step has said [`Step::not_continuable`].
+    severed: bool,
     reading: Reading,
 }
 
@@ -756,18 +770,9 @@ struct TextReading {
     parser: OutputParser,
     /// Bytes of text the detokenizer has given out.
     decoded: usize,
-    /// Where in that text the model sampled an added token, for
-    /// [`OutputParser::resumes_exactly_as_tokens`]. Holds no more than
-    /// [`MAX_TRACKED_ADDED`]: a continuable ending has at most two.
-    added: Vec<Range<usize>>,
-    /// The model sampled a special token the text does not show, so nothing
-    /// given out can render it back.
-    dropped_token: bool,
     /// Counts the tokens spent reasoning, placed by the text each completed.
     reasoning: ReasoningTokens,
 }
-
-const MAX_TRACKED_ADDED: usize = 3;
 
 const UNKNOWN_TOKEN: ApiError = ApiError::Internal("the engine produced an unknown token");
 
@@ -800,18 +805,17 @@ impl Decoder {
             Decoding::Text { tokenizer, output } => Reading::Text(Box::new(TextReading {
                 tokenizer,
                 decoded: 0,
-                added: Vec::new(),
-                dropped_token: false,
                 reasoning: ReasoningTokens::default(),
                 detok: Detokenizer::new(true),
                 stop: StopMatcher::new(stop),
-                parser: OutputParser::new(output, ids),
+                parser: OutputParser::of_tokens(output, ids),
             })),
         };
         Decoder {
             completion_tokens: 0,
             done: false,
             window_bound: false,
+            severed: false,
             reading,
         }
     }
@@ -829,6 +833,14 @@ impl Decoder {
     /// whether it is continuable.
     pub fn cut_short(&mut self) {
         self.window_bound = false;
+    }
+
+    /// Whether the answer cannot be continued whatever it says, read before the first
+    /// step: the one the request continues is itself no text that comes back. Said once,
+    /// here or by a step.
+    pub fn starts_severed(&mut self) -> bool {
+        let severed = self.reading.is_severed();
+        severed && !std::mem::replace(&mut self.severed, severed)
     }
 
     /// Completion tokens consumed so far (through the token that completed a stop
@@ -862,12 +874,32 @@ impl Decoder {
             Reading::Text(text) => text.push(completion_tokens, tokens, finish)?,
             Reading::Qwen4(qwen4) => qwen4.push(completion_tokens, tokens, finish)?,
         };
+        let severed = self.reading.is_severed();
+        step.not_continuable = severed && !std::mem::replace(&mut self.severed, severed);
         if step.finish == Some(FinishReason::Length) {
+            step.resumes = self.reading.resumes_exactly();
             step.out_of_room = self.window_bound || finish == Some(EngineFinish::KvExhausted);
             step.continuable = Some(step.resumes && !step.out_of_room);
         }
         self.done = step.finish.is_some();
         Ok(step)
+    }
+}
+
+impl Reading {
+    fn is_severed(&self) -> bool {
+        match self {
+            Reading::Text(text) => text.parser.is_severed(),
+            Reading::Qwen4(qwen4) => qwen4.parser.is_severed(),
+        }
+    }
+
+    /// After an ending at a length: whether it can be continued.
+    fn resumes_exactly(&self) -> bool {
+        match self {
+            Reading::Text(text) => text.parser.resumes_exactly(),
+            Reading::Qwen4(qwen4) => qwen4.parser.resumes_exactly(),
+        }
     }
 }
 
@@ -908,7 +940,6 @@ impl Qwen4Reading {
         let tokenizer = self.tokenizer.clone();
         let mut step = Step::default();
         let mut ending = None;
-        let mut stop_held = false;
         for (i, &t) in tokens.iter().enumerate() {
             *completion_tokens += 1;
             // The EOS that ends the response is not output.
@@ -923,6 +954,9 @@ impl Qwen4Reading {
             }
             if let Some((id, len)) = released.partial {
                 let bytes = tokenizer.token_bytes(id).ok_or(UNKNOWN_TOKEN)?;
+                if tokenizer.is_special(id) {
+                    self.parser.sever();
+                }
                 append(&mut step.delta, self.parser.push_text_bytes(&bytes[..len]));
             }
             if released.matched {
@@ -938,7 +972,9 @@ impl Qwen4Reading {
             // request's matcher starts with nothing held and would miss one spanning
             // the cut.
             let held = self.stop.flush();
-            stop_held = !held.is_empty();
+            if !held.is_empty() {
+                self.parser.sever();
+            }
             for id in held {
                 append(&mut step.delta, self.parse(id)?);
             }
@@ -949,7 +985,6 @@ impl Qwen4Reading {
             }
             let (tail, reason) = self.parser.finish(cause);
             append(&mut step.delta, tail);
-            step.resumes = !stop_held && self.parser.resumes_exactly();
             step.stopped_by_sequence = cause == StopCause::StopSequence;
             step.finish = Some(reason);
         }
@@ -982,16 +1017,17 @@ impl TextReading {
             if self.detok.is_lossy() {
                 // Invalid UTF-8 became U+FFFD: the text is not the bytes sampled,
                 // wherever in the stream that happened.
-                self.parser.mark_lossy();
+                self.parser.sever();
             }
             self.decoded += text.len();
             if self.tokenizer.is_special(t) {
-                self.dropped_token = true;
-            } else if self.tokenizer.is_added(t) && self.added.len() < MAX_TRACKED_ADDED {
+                // The text does not show it, so nothing given out can render it back.
+                self.parser.sever();
+            } else if self.tokenizer.is_added(t) {
                 // An added token's text is whole characters, so it ends the text
                 // this push gave out.
                 let len = self.tokenizer.token_bytes(t).map_or(0, <[u8]>::len);
-                self.added.push(self.decoded - len..self.decoded);
+                self.parser.added_token(self.decoded - len..self.decoded);
             }
             let (released, matched) = self.stop.push(&text);
             append(&mut step.delta, self.parser.push_text(&released));
@@ -1010,11 +1046,10 @@ impl TextReading {
             let rest = self.detok.finish();
             if self.detok.is_lossy() {
                 // Lossy anywhere, a final character left incomplete included.
-                self.parser.mark_lossy();
+                self.parser.sever();
             }
             let (released, matched) = self.stop.push(&rest);
             append(&mut step.delta, self.parser.push_text(&released));
-            let mut stop_held = false;
             let cause = if matched {
                 StopCause::StopSequence
             } else {
@@ -1022,23 +1057,15 @@ impl TextReading {
                 // A possible partial stop sequence, given out as text: a resumed
                 // request's matcher starts with nothing held and would miss one
                 // spanning the cut.
-                stop_held = !held.is_empty();
+                if !held.is_empty() {
+                    self.parser.sever();
+                }
                 append(&mut step.delta, self.parser.push_text(&held));
                 cause
             };
             let (tail, reason) = self.parser.finish(cause);
             append(&mut step.delta, tail);
             self.reasoning.finish(self.parser.reasoning_extent());
-            if reason == FinishReason::Length {
-                // Exact not inside a held stop sequence, not after a sampled token the
-                // text does not show, and only where the chat layer says what it gave
-                // out renders the generated text, encodes to the added tokens the
-                // model sampled, and resumes its parse. The ordinary tokens between
-                // them are not compared: their text comes back canonically encoded.
-                step.resumes = !stop_held
-                    && !self.dropped_token
-                    && self.parser.resumes_exactly_as_tokens(&self.added);
-            }
             step.finish = Some(reason);
         }
         Ok(step)

@@ -78,6 +78,9 @@ pub struct ParsedToolCalls {
 pub struct ToolCallDelta {
     pub content: String,
     pub calls: Vec<ToolCall>,
+    /// It has a call, or `content` has text of a block that was not calls, or after
+    /// any block.
+    pub past_block: bool,
 }
 
 /// Length of the longest suffix of `text` that is a proper prefix of `tag`.

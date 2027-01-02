@@ -110,7 +110,7 @@ fn expected_output_in(
 
 /// The chat layer's verdict over `tokens` cut by the token limit after a prompt in
 /// thinking or chat mode, or inside `continuing`: the same text and control tokens come
-/// back (`OutputParser::resumes_exactly_as_tokens`, over the added tokens sampled), and
+/// back (`OutputParser::resumes_exactly`, told the added tokens sampled), and
 /// no special token was dropped from the text. What the node reports when nothing else
 /// of its own (the window, KV memory, a held stop sequence) makes a continuation
 /// impossible.
@@ -118,28 +118,28 @@ fn chat_verdict(tokens: &[u32], thinking: bool, continuing: Option<&'static str>
     let model = DEEPSEEK.loaded();
     let tokenizer = model.tokenizer();
     let mut detok = Detokenizer::new(true);
-    let mut parser = OutputParser::new(
+    let mut parser = OutputParser::of_tokens(
         OutputConfig::deepseek_v4_1(thinking, None).continuing_in(continuing),
         PrefixedCallIds("c".into()),
     );
-    let (mut added, mut decoded, mut dropped) = (Vec::new(), 0, false);
+    let mut decoded = 0;
     for &t in tokens {
         let text = detok.push(tokenizer, t).unwrap();
         decoded += text.len();
         if tokenizer.is_special(t) {
-            dropped = true;
+            parser.sever();
         } else if tokenizer.is_added(t) {
             let len = tokenizer.token_bytes(t).unwrap().len();
-            added.push(decoded - len..decoded);
+            parser.added_token(decoded - len..decoded);
         }
         parser.push_text(&text);
     }
     parser.push_text(&detok.finish());
     if detok.is_lossy() {
-        parser.mark_lossy();
+        parser.sever();
     }
     parser.finish(StopCause::MaxTokens);
-    !dropped && parser.resumes_exactly_as_tokens(&added)
+    parser.resumes_exactly()
 }
 
 /// A greedy request continuing an assistant message (`content` so far, after

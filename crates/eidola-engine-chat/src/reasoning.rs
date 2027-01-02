@@ -159,6 +159,8 @@ pub struct ReasoningParser {
     fed: usize,
     /// In content, where in the text fed the reasoning ended.
     ended: usize,
+    /// Leading `<think>` tags removed.
+    opened: usize,
 }
 
 impl ReasoningParser {
@@ -173,6 +175,7 @@ impl ReasoningParser {
             tools_enabled: true,
             fed: 0,
             ended: 0,
+            opened: 0,
         }
     }
 
@@ -192,6 +195,7 @@ impl ReasoningParser {
             tools_enabled: true,
             fed: 0,
             ended: 0,
+            opened: 0,
         }
     }
 
@@ -201,6 +205,11 @@ impl ReasoningParser {
             Mode::Content => ReasoningExtent::Ended(self.ended),
             Mode::Start | Mode::Reasoning => ReasoningExtent::AtLeast(self.fed - self.held.len()),
         }
+    }
+
+    /// How many leading `<think>` tags were removed.
+    pub fn opened(&self) -> usize {
+        self.opened
     }
 
     /// Whether the splitter is inside the reasoning — past any leading `<think>`
@@ -234,6 +243,7 @@ impl ReasoningParser {
             loop {
                 if self.held.starts_with(THINK_START) {
                     self.held.drain(..THINK_START.len());
+                    self.opened += 1;
                 } else if THINK_START.starts_with(self.held.as_str()) {
                     // Empty, or a partial `<think>`: wait.
                     return out;

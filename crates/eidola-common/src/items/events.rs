@@ -52,6 +52,8 @@
 //!   the text and control tokens it was sampled in: checked when the call
 //!   closes, and said **before the call is given out**;
 //! - whitespace dropped for good;
+//! - text the format's tokenizer writes otherwise in a prompt, as one does that
+//!   composes characters;
 //! - an image placeholder completed, in a format that refuses one;
 //! - text after calls that the format renders elsewhere.
 //!
@@ -60,8 +62,12 @@
 //! ending nothing passes any more, so held text that cannot be resumed is given
 //! out after the event. So where a format takes an unfinished item back,
 //! `continuable` is true exactly when a length ended the answer, this was never
-//! said and there is room. A format that never continues says it right after
-//! `response.created`.
+//! said and there is room. Where a format takes none back, that holds as well,
+//! and what only such an item could carry is said too: the first finished call,
+//! and, where a length ends the answer, a call begun or reasoning that had just
+//! ended. A format that never continues says it right after `response.created`,
+//! and so does an answer that goes on with an item whose own text does not come
+//! back.
 //!
 //! A client that lost the stream goes on from the last thing it can be sure of:
 //! a run of calls at the end may be part of a block still being written, and is
