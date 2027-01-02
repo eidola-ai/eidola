@@ -178,6 +178,13 @@ fn a_second_turn_declares_the_answer_before_it() {
             true,
             false,
         ),
+        // The same, of what the model wrote without spaces and by name.
+        (
+            r#"{"a":1,"b":{"c":2,"d":3}}"#,
+            json!({"b": {"d": 3, "c": 2}, "a": 1}),
+            true,
+            false,
+        ),
         // As JavaScript writes the same numbers.
         (
             r#"{"n": [1.0, 1e5, -2.50]}"#,

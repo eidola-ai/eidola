@@ -7442,14 +7442,26 @@ fn a_registered_tools_key_order_reaches_the_model() {
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         with_echo_tool(&core);
+        let mut rx = core.subscribe_changes();
 
-        core.runtime()
+        let res = core
+            .runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
             .expect("chat succeeds");
 
         let sent = String::from_utf8(mock.chat_raw_bodies().pop().unwrap()).unwrap();
         let schema = r#""parameters":{"type":"object","properties":{"text":{"type":"string","description":"The text to echo back."}},"required":["text"]}"#;
         assert!(sent.contains(schema), "{sent}");
+
+        let changes = drain(&mut rx);
+        for change in [
+            Change::Space(res.space_id),
+            Change::SpaceIndex,
+            Change::Wallet(eidola_app_core::EIDOLA_BACKEND_ID.to_string()),
+            Change::Record,
+        ] {
+            assert!(changes.contains(&change), "{change:?} in {changes:?}");
+        }
     });
 }
 
