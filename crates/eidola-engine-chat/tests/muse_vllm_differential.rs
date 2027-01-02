@@ -142,7 +142,10 @@ fn it_is_read_as_vllm_reads_it() {
             "form/an escaped name",
         ];
         let comes_back = name.starts_with("trained/") || written_back.contains(&name);
-        if comes_back != answer.severed.is_none() {
+        // An answer that ended with its call does not go on after it.
+        let call = matches!(answer.items.last(), Some(Item::FunctionCall { .. }));
+        let as_written = answer.severed == call.then_some(ids.len());
+        if comes_back != as_written && (comes_back || answer.severed.is_none()) {
             problems.push(format!("{name}: severed {:?}", answer.severed));
         }
     }

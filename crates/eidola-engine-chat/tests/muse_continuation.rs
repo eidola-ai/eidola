@@ -150,7 +150,10 @@ fn a_cut_answer_sent_back_is_the_ids_sampled() {
             let sampled = sampled_answer(&messages, picks);
             let end = StopCause::EndOfSequence;
             let uncut = read(&first, None, Some(&tools), &sampled, end);
-            assert_eq!(uncut.severed, None, "{messages:?}");
+            // An answer that ended with its call does not go on after it.
+            let call = matches!(uncut.items.last(), Some(Item::FunctionCall { .. }));
+            let ended = |len: usize| call.then_some(len);
+            assert_eq!(uncut.severed, ended(sampled.len()), "{messages:?}");
             let given: Vec<&str> = messages.iter().map(|(to, _)| *to).collect();
             assert_eq!(uncut.items.len(), given.len());
             for cut in 0..sampled.len() {
@@ -184,7 +187,7 @@ fn a_cut_answer_sent_back_is_the_ids_sampled() {
 
                 let rest = read(&next, sent.last(), Some(&tools), &sampled[cut..], end);
                 assert_eq!(joined(&answer, &rest), all(&uncut.items), "{case}");
-                assert_eq!(rest.severed, None, "{case}");
+                assert_eq!(rest.severed, ended(sampled.len() - cut), "{case}");
 
                 // Cut again, a little further on.
                 let more = &sampled[cut..sampled.len().min(cut + 3)];

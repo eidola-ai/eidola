@@ -495,6 +495,9 @@ impl OutputParser {
         // Text around a call, or another call, is not in what one call is written as, so
         // it severs below.
         stray(found.before, false, out);
+        // Nor can an answer that ended with its call go on after it: a prompt that does
+        // writes another token there.
+        self.severed |= turn;
         for call in &found.calls {
             let arguments = call.arguments.iter().map(|(key, value)| {
                 let value = tools.schemas.convert(name, key, value);

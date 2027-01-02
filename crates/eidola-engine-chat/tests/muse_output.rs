@@ -114,7 +114,7 @@ fn a_header_in_a_tools_message_leaves_what_is_before_it() {
 fn a_call_is_given_back_as_its_tool_was_declared() {
     let said = |tools: serde_json::Value| {
         let tools = json::parse(&tools.to_string()).unwrap();
-        let text = format!(" to=n.f<|message|>{}<|eot|>", call("n.f", ""));
+        let text = format!(" to=n.f<|message|>{}<|eom|>", call("n.f", ""));
         shown(&text, Some(&tools), StopCause::EndOfSequence).0
     };
     let plain = json!([{"type": "function", "function": {"name": "n.f"}}]);
@@ -193,17 +193,19 @@ fn what_does_not_come_back_is_said_first() {
             "[R a][M b]c[f {}][M c]f".to_string(),
         ),
         (
-            format!(" to=a.g<|message|>{}", call("a.g", "")),
+            format!(" to=a.g<|message|>{}<|eom|>", call("a.g", "")),
             "[a/g {}]".into(),
         ),
         (
-            format!(" to=f<|message|>{}", value("{\"a\": [1, null]}")),
+            format!(" to=f<|message|>{}<|eom|>", value("{\"a\": [1, null]}")),
             "[f {\"v\": {\"a\": [1, null]}}]".into(),
         ),
         (
-            format!(" to=f<|message|>{}", number("1.5")),
+            format!(" to=f<|message|>{}<|eom|>", number("1.5")),
             "[f {\"n\": 1.5}]".into(),
         ),
+        // An answer that ended with its call does not go on after it.
+        (format!(" to=f<|message|>{f}<|eot|>"), "![f {}]".into()),
         // A call that is written otherwise from its arguments.
         (
             format!(" to=f<|message|>{}", value("{\"a\":1}")),
@@ -352,7 +354,7 @@ fn an_answer_cut_off_or_stopped() {
         (
             format!(" to=f<|message|>{}", call("f", "")),
             StopSequence,
-            "[f {}]".into(),
+            "![f {}]".into(),
         ),
     ] {
         assert_eq!(
