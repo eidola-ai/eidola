@@ -6,7 +6,7 @@
 #   DRY_RUN=1 qwen_gpu_session.sh       print every command, run none
 #
 #   steps: facts setup build kernels_build kernels qwen_kernels qwen_host
-#          qwen_tiny qwen_fast regressions qwen_bench summary
+#          qwen_tiny qwen_fast qwen_resume regressions qwen_bench summary
 #   named only: qwen_profile
 #
 # - `qwen_kernels`: every kernel against the model crate bit for bit; the fast
@@ -21,6 +21,9 @@
 #   (alone and beside traffic, chunked, decoded and prefilled, a cache hit and
 #   fresh, every draft width), and its deviation from the exact profile,
 #   recorded in $OUT/qwen_fast_deviation.txt;
+# - `qwen_resume`: Qwen3.8's and Qwen4's paused conversations, resumed from their
+#   snapshots after others have filled the state pool, in both profiles; it fails if the
+#   pool was never short or a prompt was computed again;
 # - `regressions`: MiMo's and DeepSeek's device suites that need no
 #   checkpoint, unchanged;
 # - `qwen_bench`: as in qwen_probe_session.sh;
@@ -36,6 +39,7 @@ qwen_kernels() { device_tests qwen_ops; }
 qwen_host() { device_tests qwen_kernels_host qwen_host; }
 qwen_tiny() { device_tests qwen_tiny; }
 qwen_fast() { device_tests qwen_fast; }
+qwen_resume() { device_tests qwen_resume; }
 regressions() {
     device_tests smoke $MIMO_SUITES $DEEPSEEK_SUITES
 }
@@ -63,5 +67,5 @@ qwen_profile() {
     as_root "$ncu" --set full --launch-count 40 -o "$OUT/ncu/qwen_kernels" -f "$bin" "$KERNELS" --quick
 }
 
-main "facts setup build kernels_build kernels qwen_kernels qwen_host qwen_tiny qwen_fast regressions qwen_bench summary" \
+main "facts setup build kernels_build kernels qwen_kernels qwen_host qwen_tiny qwen_fast qwen_resume regressions qwen_bench summary" \
     "qwen_profile" "$@"
