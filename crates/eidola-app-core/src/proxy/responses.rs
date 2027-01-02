@@ -40,21 +40,20 @@
 
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_common::items::events::{Event, StartedItem, Usage};
-use eidola_common::items::{Content, Incomplete, Item, Part, PartKind, Phase, Role, Tool};
+use eidola_common::items::{Content, Incomplete, Item, Phase, Role, Tool};
 use serde_json::{Map, Value, json};
 
 use super::answer::WholeAnswer;
+use super::api;
 use super::contract::{
     RequestRefusal, null, null_or_false, null_or_one, null_or_zero, says_nothing,
 };
 use super::http::ErrorAnswer;
+use super::reading::{
+    Read, Reading, Rule, content_of, is_integer, part, said, seal, system, unseal,
+};
 use super::request::ProxyRequest;
-
-/// What opens an `encrypted_content` of this proxy's.
-pub(crate) const SEALED: &str = "eidola1.";
 
 const SEALED_REASONING: &str = "reasoning.encrypted_content";
 
@@ -83,10 +82,6 @@ const READ: &[&str] = &[
     // A tool's notes to itself about the request.
     "client_metadata",
 ];
-
-/// A member, whether a value of it is taken, and what to send instead of one
-/// that is not.
-type Rule = (&'static str, fn(&Value) -> bool, &'static str);
 
 /// The sampling members, each passed on as it came.
 const SAMPLING: &[Rule] = &[
@@ -152,9 +147,6 @@ const NOT_HONORED: &[Rule] = &[
 fn no_truncation(v: &Value) -> bool {
     v.is_null() || v == "disabled"
 }
-fn is_integer(v: &Value) -> bool {
-    v.is_i64() || v.is_u64()
-}
 fn is_stop(v: &Value) -> bool {
     v.is_string() || v.as_array().is_some_and(|s| s.iter().all(Value::is_string))
 }
@@ -162,10 +154,6 @@ fn is_stop(v: &Value) -> bool {
 /// What the answer to a request is written by.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reply {
-    /// Where each item of the request's `input`, and each of its tools, came
-    /// from in the caller's body.
-    input_from: Vec<String>,
-    tools_from: Vec<String>,
     /// The namespace and name of each tool that was named in one, by the name
     /// the model is shown.
     namespaced: BTreeMap<String, (String, String)>,
@@ -175,40 +163,17 @@ pub(crate) struct Reply {
     echo: Map<String, Value>,
 }
 
-impl Reply {
-    /// The caller's own path to what the proxy's request calls `param`.
-    pub(crate) fn param(&self, param: &str) -> String {
-        for (list, from) in [("input", &self.input_from), ("tools", &self.tools_from)] {
-            if let Some((index, rest)) = param
-                .strip_prefix(list)
-                .and_then(|p| p.strip_prefix('['))
-                .and_then(|p| p.split_once(']'))
-                && let Some(from) = index.parse::<usize>().ok().and_then(|i| from.get(i))
-            {
-                return format!("{from}{rest}");
-            }
-        }
-        match param {
-            "reasoning_effort" => "reasoning.effort".to_string(),
-            other => other.to_string(),
-        }
+/// The caller's name for the member the proxy's request calls `member`.
+pub(crate) fn member(member: &str) -> &str {
+    match member {
+        "reasoning_effort" => "reasoning.effort",
+        other => other,
     }
 }
 
 // ---------------------------------------------------------------------------
 // Requests
 // ---------------------------------------------------------------------------
-
-/// What has been read of a body.
-#[derive(Default)]
-struct Reading {
-    input: Vec<Item>,
-    tools: Vec<Tool>,
-    left_out: Option<RequestRefusal>,
-    reply: Reply,
-}
-
-type Read<T> = Result<T, RequestRefusal>;
 
 /// Read a caller's body. Refuses what makes it unanswerable, a member of the
 /// wrong type, and a value no route honors that would change the answer.
@@ -217,7 +182,7 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
     let object = body
         .as_object()
         .ok_or_else(|| invalid("", "the request body must be a JSON object"))?;
-    let mut reading = Reading::default();
+    let mut reading = Reading::<Reply>::default();
     for (name, value) in object {
         if READ.contains(&name.as_str()) {
             continue;
@@ -340,6 +305,7 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
         input,
         tools,
         left_out,
+        paths,
         mut reply,
     } = reading;
     for name in [
@@ -370,67 +336,12 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
         stream,
         caller: None,
         left_out,
-        reply,
+        paths,
+        reply: api::Reply::Responses(reply),
     })
 }
 
-fn system(content: Content) -> Item {
-    Item::Message {
-        role: Role::System,
-        content,
-        phase: None,
-        status: None,
-        tokens: None,
-    }
-}
-
-/// The parts of a message's content, the first of them after a blank line: what
-/// a message joined to one before it adds.
-fn joined(content: Content) -> impl Iterator<Item = Part> {
-    let parts = match content {
-        Content::Text(text) => vec![part(text)],
-        Content::Parts(parts) => parts,
-    };
-    parts.into_iter().enumerate().map(|(i, mut part)| {
-        if i == 0 {
-            part.text.insert_str(0, "\n\n");
-        }
-        part
-    })
-}
-
-fn part(text: String) -> Part {
-    Part {
-        kind: PartKind::Text,
-        text,
-    }
-}
-
-impl Reading {
-    fn push(&mut self, from: String, item: Item) {
-        self.input.push(item);
-        self.reply.input_from.push(from);
-    }
-
-    /// Note the members of the object at `at` that are none of `known`.
-    fn unknown(&mut self, at: &str, object: &Map<String, Value>, known: &[&str]) {
-        for (name, value) in object {
-            if !known.contains(&name.as_str()) && name != "cache_control" && !says_nothing(value) {
-                self.leave(|| RequestRefusal::unknown(at, name));
-            }
-        }
-    }
-
-    fn leave_out(&mut self, param: impl Into<String>, why: impl Into<String>) {
-        self.leave(|| RequestRefusal::unsupported(param, why));
-    }
-
-    /// Note what is left out of what is sent: the first is all a caller is
-    /// told.
-    fn leave(&mut self, refusal: impl FnOnce() -> RequestRefusal) {
-        self.left_out.get_or_insert_with(refusal);
-    }
-
+impl Reading<Reply> {
     fn item(&mut self, at: &str, value: &Value, last: bool) -> Read<()> {
         let invalid = |member: &str, what: &str| {
             RequestRefusal::invalid(
@@ -588,28 +499,6 @@ impl Reading {
         Ok(())
     }
 
-    /// Join a system message to the one the input opens with, where nothing
-    /// else has been said since; false where it stands on its own.
-    fn join_system(&mut self, content: &Content) -> bool {
-        let [
-            Item::Message {
-                role: Role::System,
-                content: first,
-                ..
-            },
-        ] = self.input.as_mut_slice()
-        else {
-            return false;
-        };
-        let mut parts = match std::mem::replace(first, Content::Parts(Vec::new())) {
-            Content::Text(text) => vec![part(text)],
-            Content::Parts(parts) => parts,
-        };
-        parts.extend(joined(content.clone()));
-        *first = Content::Parts(parts);
-        true
-    }
-
     /// A message's or an output's text. One part is its text.
     fn content(&mut self, at: &str, value: Option<&Value>) -> Read<Content> {
         let parts = match value {
@@ -642,10 +531,7 @@ impl Reading {
             }
             texts.push(part(text.to_string()));
         }
-        Ok(match texts.len() {
-            1 => Content::Text(texts.remove(0).text),
-            _ => Content::Parts(texts),
-        })
+        Ok(content_of(texts))
     }
 
     /// A reasoning item's text, or `None` where it has none the proxy can
@@ -785,8 +671,7 @@ impl Reading {
                 "another tool has this name; a namespace's tools are named `namespace__name`",
             ));
         }
-        self.tools.push(tool);
-        self.reply.tools_from.push(at.to_string());
+        self.push_tool(at.to_string(), tool);
         Ok(())
     }
 
@@ -885,24 +770,9 @@ impl Reading {
 const NOT_A_FUNCTION: &str =
     "this proxy runs no tools of its own, and offers a model only `function` tools: leave it out";
 
-/// A name that says something.
-fn said(name: Option<&Value>) -> Option<&str> {
-    name?.as_str().filter(|name| !name.is_empty())
-}
-
 /// The name a model knows a namespace's tool by.
 fn within(namespace: &str, name: &str) -> String {
     format!("{namespace}__{name}")
-}
-
-/// `text` as an `encrypted_content`, which is **not encrypted** (module docs).
-fn seal(text: &str) -> String {
-    format!("{SEALED}{}", URL_SAFE_NO_PAD.encode(text))
-}
-
-fn unseal(sealed: &str) -> Option<String> {
-    let text = URL_SAFE_NO_PAD.decode(sealed.strip_prefix(SEALED)?).ok()?;
-    String::from_utf8(text).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -950,18 +820,17 @@ impl Writer {
         self.sequence += 1;
         format!("event: {kind}\ndata: {event}\n\n").into_bytes()
     }
+}
 
-    /// The events a stream opens with.
-    pub(crate) fn open(&mut self) -> Vec<u8> {
+impl api::Writer for Writer {
+    fn open(&mut self) -> Vec<u8> {
         let response = self.response("in_progress", Vec::new(), None);
         let mut out = self.event("response.created", json!({"response": response}));
         out.extend(self.event("response.in_progress", json!({"response": response})));
         out
     }
 
-    /// The events `event` comes to, where `items` is the whole answer as far as
-    /// it has been read, `event` included.
-    pub(crate) fn write(&mut self, event: &Event, items: &[Item]) -> Vec<u8> {
+    fn write(&mut self, event: &Event, items: &[Item]) -> Vec<u8> {
         match event {
             // An unfinished item is the model's markup, which a caller is not shown:
             // the item before it is whole, and the response ends `incomplete`.
@@ -1035,44 +904,7 @@ impl Writer {
         }
     }
 
-    /// The events that end the last item, where it is done; `cut` is whether a
-    /// length stopped the answer in it.
-    fn close(&mut self, items: &[Item], cut: bool) -> Vec<u8> {
-        let index = self.ids.len().wrapping_sub(1);
-        let (Some(item), true) = (items.get(index), std::mem::take(&mut self.closing)) else {
-            return Vec::new();
-        };
-        let id = self.ids[index].clone();
-        let value = self.item(item, &id, if cut { "incomplete" } else { "completed" });
-        let mut said = json!({"item_id": id, "output_index": index});
-        let mut out = Vec::new();
-        if let Item::FunctionCall { .. } = item {
-            said["name"] = value["name"].clone();
-            said["arguments"] = value["arguments"].clone();
-            out.extend(self.event("response.function_call_arguments.done", said));
-        } else {
-            said["content_index"] = 0.into();
-            let mut text = said.clone();
-            text["text"] = value["content"][0]["text"].clone();
-            let kind = if matches!(item, Item::Reasoning { .. }) {
-                "response.reasoning_text.done"
-            } else {
-                text["logprobs"] = json!([]);
-                "response.output_text.done"
-            };
-            out.extend(self.event(kind, text));
-            said["part"] = value["content"][0].clone();
-            out.extend(self.event("response.content_part.done", said));
-        }
-        out.extend(self.event(
-            "response.output_item.done",
-            json!({"output_index": index, "item": value}),
-        ));
-        out
-    }
-
-    /// The events that end the stream of a whole `answer`.
-    pub(crate) fn finish(&mut self, answer: &WholeAnswer) -> Vec<u8> {
+    fn finish(&mut self, answer: &WholeAnswer) -> Vec<u8> {
         let mut out = self.close(
             &answer.answer.items,
             answer.answer.ending.cut_its_last_item(),
@@ -1086,8 +918,7 @@ impl Writer {
         out
     }
 
-    /// The event that ends the stream of an answer that failed.
-    pub(crate) fn fail(&mut self, error: &ErrorAnswer<'_>) -> Vec<u8> {
+    fn fail(&mut self, error: &ErrorAnswer<'_>) -> Vec<u8> {
         let mut response = self.response("failed", Vec::new(), None);
         response["error"] = json!({
             "code": error.code.unwrap_or(error.kind),
@@ -1096,8 +927,7 @@ impl Writer {
         self.event("response.failed", json!({"response": response}))
     }
 
-    /// The response object of a whole `answer`.
-    pub(crate) fn whole(&mut self, answer: &WholeAnswer) -> Value {
+    fn whole(&mut self, answer: &WholeAnswer) -> Value {
         let items = &answer.answer.items;
         let truncated = answer.answer.ending.truncated;
         let cut = answer.answer.ending.cut_its_last_item();
@@ -1134,6 +964,44 @@ impl Writer {
             response["completed_at"] = (crate::now_ms() / 1000).into();
         }
         response
+    }
+}
+
+impl Writer {
+    /// The events that end the last item, where it is done; `cut` is whether a
+    /// length stopped the answer in it.
+    fn close(&mut self, items: &[Item], cut: bool) -> Vec<u8> {
+        let index = self.ids.len().wrapping_sub(1);
+        let (Some(item), true) = (items.get(index), std::mem::take(&mut self.closing)) else {
+            return Vec::new();
+        };
+        let id = self.ids[index].clone();
+        let value = self.item(item, &id, if cut { "incomplete" } else { "completed" });
+        let mut said = json!({"item_id": id, "output_index": index});
+        let mut out = Vec::new();
+        if let Item::FunctionCall { .. } = item {
+            said["name"] = value["name"].clone();
+            said["arguments"] = value["arguments"].clone();
+            out.extend(self.event("response.function_call_arguments.done", said));
+        } else {
+            said["content_index"] = 0.into();
+            let mut text = said.clone();
+            text["text"] = value["content"][0]["text"].clone();
+            let kind = if matches!(item, Item::Reasoning { .. }) {
+                "response.reasoning_text.done"
+            } else {
+                text["logprobs"] = json!([]);
+                "response.output_text.done"
+            };
+            out.extend(self.event(kind, text));
+            said["part"] = value["content"][0].clone();
+            out.extend(self.event("response.content_part.done", said));
+        }
+        out.extend(self.event(
+            "response.output_item.done",
+            json!({"output_index": index, "item": value}),
+        ));
+        out
     }
 
     /// An item of the answer as the API says it.
