@@ -40,13 +40,31 @@ fn proxy(status: &str, headers: &str, body: &str) -> Proxy {
     Proxy { address, asked }
 }
 
+/// Put a stand-in for an agent on the launcher's `PATH`, which prints
+/// `version` when asked for it and is otherwise `script`.
+fn install(home: &Path, agent: &str, version: &str, script: &str) {
+    let path = home.join(agent);
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit; fi\n{script}\n"
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// What a stand-in does where no agent may be started.
+const NEVER: &str = "echo started";
+
 fn launch(home: &Path, address: SocketAddr) -> Command {
+    launch_agent("opencode", home, address)
+}
+
+fn launch_agent(agent: &str, home: &Path, address: SocketAddr) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidola"));
     cmd.env_clear()
         .env("HOME", home)
         .env("PATH", home)
         .env("EIDOLA_PROXY_KEY", KEY)
-        .args(["launch", "opencode", "--model", "fixture@mock"])
+        .args(["launch", agent, "--model", "fixture@mock"])
         .args(["--address", &address.to_string()]);
     cmd
 }
@@ -63,18 +81,15 @@ fn refusal(out: Output) -> String {
 #[test]
 fn launch_passes_only_ephemeral_configuration_and_preserves_exit_status() {
     let home = tempfile::tempdir().unwrap();
-    let agent = home.path().join("opencode");
-    std::fs::write(
-        &agent,
-        r#"#!/bin/sh
-printf '%s\n' "$@"
+    install(
+        home.path(),
+        "opencode",
+        "opencode v2.5.1",
+        r#"printf '%s\n' "$@"
 printf '%s\n' "$OPENCODE_CONFIG_CONTENT"
 test "$EIDOLA_PROXY_KEY" = test-only-credential || exit 9
-exit 37
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+exit 37"#,
+    );
     let proxy = proxy(
         "200 OK",
         "",
@@ -141,13 +156,12 @@ exit 37
 #[test]
 fn an_unknown_limit_is_left_out() {
     let home = tempfile::tempdir().unwrap();
-    let agent = home.path().join("opencode");
-    std::fs::write(
-        &agent,
-        "#!/bin/sh\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install(
+        home.path(),
+        "opencode",
+        "2.0.0",
+        "printf '%s' \"$OPENCODE_CONFIG_CONTENT\"",
+    );
     for (published, limit) in [
         (r#"{"id":"fixture@mock"}"#, None),
         (
@@ -177,6 +191,7 @@ fn an_unknown_limit_is_left_out() {
 #[test]
 fn a_launch_the_proxy_cannot_serve_says_why() {
     let home = tempfile::tempdir().unwrap();
+    install(home.path(), "opencode", "2.5.1", NEVER);
     let error = |code: &str| format!(r#"{{"error":{{"message":"m","code":"{code}"}}}}"#);
     for (status, body, said) in [
         (
@@ -229,6 +244,7 @@ fn a_launch_the_proxy_cannot_serve_says_why() {
 #[test]
 fn the_key_is_sent_to_the_named_address_only() {
     let home = tempfile::tempdir().unwrap();
+    install(home.path(), "opencode", "2.5.1", NEVER);
     let elsewhere = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
     let redirecting = proxy(
         "307 Temporary Redirect",
@@ -247,4 +263,201 @@ fn the_key_is_sent_to_the_named_address_only() {
     assert!(stderr.contains("HTTP 307"), "{stderr}");
     assert_eq!(redirecting.asked.lock().unwrap().len(), 1);
     assert!(elsewhere.asked.lock().unwrap().is_empty());
+}
+
+/// A missing agent and one too old are named, and the proxy is asked nothing.
+#[test]
+fn an_agent_that_cannot_be_started_is_named_before_the_key_is_sent() {
+    for (agent, old, oldest) in [
+        ("codex", "codex-cli 0.179.9", "0.180.0"),
+        ("opencode", "1.18.0", "2.0.0"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+        let run = || {
+            launch_agent(agent, home.path(), proxy.address)
+                .output()
+                .unwrap()
+        };
+        let stderr = refusal(run());
+        assert!(
+            stderr.contains(&format!("`{agent}` is not installed")),
+            "{stderr}"
+        );
+        install(home.path(), agent, old, NEVER);
+        let stderr = refusal(run());
+        let needs = format!("this needs {oldest} or newer");
+        assert!(stderr.contains(&needs), "{stderr}");
+        assert!(proxy.asked.lock().unwrap().is_empty());
+        // One that names no version is started.
+        install(home.path(), agent, "built from source", NEVER);
+        let out = run();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"started\n");
+    }
+}
+
+/// The key is not in the environment of the question an agent is asked before
+/// the launcher knows it will be started.
+#[test]
+fn the_version_question_carries_no_key() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "codex", "$EIDOLA_PROXY_KEY", NEVER);
+    let script = std::fs::read_to_string(home.path().join("codex")).unwrap();
+    let asked = home.path().join("asked");
+    std::fs::write(
+        home.path().join("codex"),
+        script.replace(
+            "echo '$EIDOLA_PROXY_KEY'",
+            &format!(
+                "echo \"key=$EIDOLA_PROXY_KEY home=$CODEX_HOME\" > '{}'",
+                asked.display()
+            ),
+        ),
+    )
+    .unwrap();
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    let out = launch_agent("codex", home.path(), proxy.address)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let asked = std::fs::read_to_string(asked).unwrap();
+    assert!(asked.starts_with("key= home=/"), "{asked}");
+    // Codex writes helper files to its home whatever it is asked.
+    assert!(asked.trim_end().ends_with("eidola-launch/codex"), "{asked}");
+}
+
+/// What a stand-in for Codex prints of how it was started.
+const CODEX: &str = r#"printf '%s\n' "$#" "$@"
+printf '%s\n' "$CODEX_HOME" "token=$CODEX_ACCESS_TOKEN" "api=$CODEX_API_KEY" "state=$CODEX_SQLITE_HOME"
+test "$EIDOLA_PROXY_KEY" = test-only-credential || exit 9
+exit 37"#;
+
+/// The arguments and then the other lines [`CODEX`] printed.
+fn started_codex(out: Output) -> (Vec<String>, Vec<String>) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(37), "{stderr}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains(KEY), "{text}");
+    let mut lines = text.lines().map(str::to_string);
+    let count = lines.next().unwrap().parse().unwrap();
+    let args = lines.by_ref().take(count).collect();
+    (args, lines.collect())
+}
+
+#[test]
+fn codex_is_configured_by_its_arguments_in_a_home_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "codex", "codex-cli 0.180.0", CODEX);
+    let own = home.path().join(".codex");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("config.toml"), "model = \"theirs\"\n").unwrap();
+    std::fs::write(own.join("auth.json"), "{}").unwrap();
+    let proxy = proxy(
+        "200 OK",
+        "",
+        r#"{"id":"fixture@mock","context_length":262144,"max_output_tokens":65536}"#,
+    );
+    let launch = || {
+        let mut cmd = launch_agent("codex", home.path(), proxy.address);
+        cmd.env("CODEX_HOME", &own)
+            .env("CODEX_ACCESS_TOKEN", "theirs")
+            .env("CODEX_API_KEY", "theirs")
+            .env("CODEX_SQLITE_HOME", &own);
+        cmd
+    };
+    let base_url = format!(
+        r#"model_providers.eidola.base_url="http://{}/v1""#,
+        proxy.address
+    );
+    let settings = [
+        r#"model="fixture@mock""#,
+        r#"model_provider="eidola""#,
+        r#"model_providers.eidola.name="Eidola""#,
+        &base_url,
+        r#"model_providers.eidola.env_key="EIDOLA_PROXY_KEY""#,
+        r#"model_providers.eidola.wire_api="responses""#,
+        "model_context_window=262144",
+        r#"web_search="disabled""#,
+        "features.view_image=false",
+        "analytics.enabled=false",
+        "features.statsig_gates=false",
+        "features.plugins=false",
+        "check_for_update_on_startup=false",
+    ]
+    .iter()
+    .flat_map(|setting| ["-c", setting])
+    .collect::<Vec<_>>();
+
+    let (args, rest) = started_codex(launch().output().unwrap());
+    assert_eq!(args, settings);
+    let used = Path::new(&rest[0]);
+    assert!(used.ends_with("eidola-launch/codex") && used.starts_with(home.path()));
+    assert_eq!(rest[1..], ["token=", "api=", "state="]);
+    // Private to this account, and empty: no login, and no settings kept.
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(used), 0o700);
+    assert_eq!(mode(used.parent().unwrap()), 0o700);
+    assert_eq!(used.read_dir().unwrap().count(), 0);
+
+    // A second launch finds the home there. A prompt is one argument, and
+    // never an option or a subcommand.
+    let (args, _) = started_codex(launch().args(["--prompt=--yolo now"]).output().unwrap());
+    assert_eq!(args[0], "exec");
+    assert_eq!(args[1..args.len() - 2], settings);
+    assert_eq!(args[args.len() - 2..], ["--", "--yolo now"]);
+
+    assert_eq!(own.read_dir().unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read_to_string(own.join("config.toml")).unwrap(),
+        "model = \"theirs\"\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(own.join("auth.json")).unwrap(),
+        "{}"
+    );
+}
+
+#[test]
+fn codex_is_not_told_a_context_window_the_proxy_does_not_know() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "codex", "codex-cli 0.180.0", CODEX);
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    let out = launch_agent("codex", home.path(), proxy.address)
+        .output()
+        .unwrap();
+    let (args, _) = started_codex(out);
+    assert!(
+        !args.iter().any(|arg| arg.contains("context_window")),
+        "{args:?}"
+    );
+}
+
+/// An HTTP proxy the environment names is not given the agent's requests, and
+/// the hosts it was already kept from stay so.
+#[test]
+fn an_agent_reaches_the_proxy_directly() {
+    let home = tempfile::tempdir().unwrap();
+    let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
+    for agent in ["codex", "opencode"] {
+        install(
+            home.path(),
+            agent,
+            "9.9.9",
+            r#"printf '%s|%s' "$NO_PROXY" "$no_proxy""#,
+        );
+        for (kept, given) in [
+            (None, "127.0.0.1|127.0.0.1"),
+            (Some("intranet"), "intranet,127.0.0.1|127.0.0.1"),
+            (Some("*"), "*|127.0.0.1"),
+        ] {
+            let mut cmd = launch_agent(agent, home.path(), proxy.address);
+            cmd.env("HTTP_PROXY", "http://127.0.0.1:9");
+            if let Some(kept) = kept {
+                cmd.env("NO_PROXY", kept);
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), given, "{agent}");
+        }
+    }
 }
