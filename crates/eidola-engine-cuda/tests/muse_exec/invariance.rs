@@ -411,7 +411,8 @@ pub fn stepped<D: MuseDevice>(make: &dyn Fn() -> D, path: Path) {
     let plain_next = Run::all(make(), path, 0, 64, &next);
 
     let mut cfg = config(50, 50, steps.widest());
-    (cfg.host_blocks, cfg.draft_steps) = (160, Some(steps.clone()));
+    (cfg.host_blocks, cfg.window_host_blocks) = (160, 120);
+    cfg.draft_steps = Some(steps.clone());
     let all = [&asks[..], &next[..]].concat();
     let mut r = Run::over(make(), path, cfg, 7, &all);
     let (mut waiting, mut of) = (all.iter(), HashMap::<u32, Vec<u32>>::new());

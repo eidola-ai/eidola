@@ -32,10 +32,10 @@ const HEADS: u32 = THREADS / 32;
 /// B200's 148 processors. Up to there its larger blocks each have a processor of their own
 /// and are the faster; from there on they share one, and the smaller blocks are. Both give
 /// the same bits.
-const NORMS_FEW: u32 = 148;
+pub const NORMS_FEW: u32 = 148;
 /// The most rows the other form takes one a block: a B200's 148 processors hold eight of
 /// its blocks each (28 KB of shared memory a block, of 227). Past them, two a block.
-const NORMS_APART: u32 = 148 * 8;
+pub const NORMS_APART: u32 = 148 * 8;
 /// The driver's grid limits.
 const MAX_X: u64 = 0x7fff_ffff;
 const MAX_Y: u32 = 65_535;

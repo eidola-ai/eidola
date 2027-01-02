@@ -190,6 +190,7 @@ fn config(o: &Options, l: &Loaded, exact: bool) -> Res<MuseCudaExecutorConfig> {
         num_blocks: 12_288,
         window_blocks: 12_288,
         host_blocks: 0,
+        window_host_blocks: 0,
         num_state_slots: seqs,
         max_model_len,
         buckets: vec![bucket(1, tokens), bucket(seqs, tokens)],

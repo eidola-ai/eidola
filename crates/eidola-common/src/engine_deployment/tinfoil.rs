@@ -178,20 +178,50 @@ pub struct ModelPack<'a> {
     pub mpk: Option<&'a str>,
 }
 
-/// Whether the weights the node reads are the verified model pack: exactly
-/// one pack, from `<weights_repo>@<weights_revision>` and pinned by its root
-/// hash (`mpk`), granted to the engine container (and only it), with the
-/// node's weights directory inside that pack's mount.
-pub fn check_weights_pack(
+/// A directory of weights the node reads, and where its files came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackUse<'a> {
+    /// The variable that names `dir`, for errors.
+    pub setting: &'a str,
+    pub dir: &'a str,
+    /// The recorded provenance: `<owner>/<name>` and a revision.
+    pub repo: &'a str,
+    pub revision: &'a str,
+}
+
+/// Whether the weights the node reads are verified model packs: exactly one pack for
+/// each of `uses`, in their order (the model's weights, then its drafter's if it has its
+/// own), each from that use's `<repo>@<revision>` and pinned by its root hash (`mpk`),
+/// under a name of its own; exactly those granted to the engine container (and only it),
+/// in the same order; and each use's directory inside its own pack's mount.
+pub fn check_weights_packs(
     packs: &[ModelPack<'_>],
     granted: &[&str],
-    weights_dir: &str,
-    weights_repo: &str,
-    weights_revision: &str,
+    uses: &[PackUse<'_>],
 ) -> Result<(), String> {
-    let [pack] = packs else {
-        return Err("an engine deployment declares exactly one model pack, its weights".into());
-    };
+    if packs.len() != uses.len() {
+        return Err(format!(
+            "an engine deployment declares exactly one model pack for each of {:?}",
+            uses.iter().map(|u| u.setting).collect::<Vec<_>>()
+        ));
+    }
+    for (i, (pack, of)) in packs.iter().zip(uses).enumerate() {
+        check_weights_pack(pack, of)?;
+        if packs[..i].iter().any(|p| p.name == pack.name) {
+            return Err(format!("two model packs are named {:?}", pack.name));
+        }
+    }
+    let names: Vec<&str> = packs.iter().map(|p| p.name).collect();
+    if granted != names {
+        return Err(format!(
+            "the engine container must be granted exactly the weights packs ({names:?})"
+        ));
+    }
+    Ok(())
+}
+
+/// One pack of [`check_weights_packs`].
+fn check_weights_pack(pack: &ModelPack<'_>, of: &PackUse<'_>) -> Result<(), String> {
     let name_ok = {
         let mut bytes = pack.name.bytes();
         bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -204,7 +234,7 @@ pub fn check_weights_pack(
             pack.name
         ));
     }
-    let source = format!("{weights_repo}@{weights_revision}");
+    let source = format!("{}@{}", of.repo, of.revision);
     if pack.repo != Some(source.as_str()) {
         return Err(format!(
             "the model pack's repo must be {source:?}, the weights' recorded provenance"
@@ -215,15 +245,10 @@ pub fn check_weights_pack(
              (`mpk: <64 hex root hash>_<offset>_<uuid>`)"
             .into());
     }
-    if granted != [pack.name] {
-        return Err(format!(
-            "the engine container must be granted exactly the weights pack ({:?})",
-            pack.name
-        ));
-    }
     let mount = format!("{MODEL_MOUNT_ROOT}/{}", pack.name);
-    let inside = weights_dir == mount
-        || weights_dir
+    let inside = of.dir == mount
+        || of
+            .dir
             .strip_prefix(&format!("{mount}/"))
             .is_some_and(|rest| {
                 rest.split('/')
@@ -231,7 +256,8 @@ pub fn check_weights_pack(
             });
     if !inside {
         return Err(format!(
-            "WEIGHTS_DIR must be inside the weights pack's mount, {mount}"
+            "{} must be inside the weights pack's mount, {mount}",
+            of.setting
         ));
     }
     Ok(())
@@ -666,7 +692,13 @@ mod tests {
             mpk: Some(&mpk),
         };
         let ok = |packs: &[ModelPack<'_>], granted: &[&str], dir: &str| {
-            check_weights_pack(packs, granted, dir, "o/m", "4444")
+            let of = PackUse {
+                setting: "WEIGHTS_DIR",
+                dir,
+                repo: "o/m",
+                revision: "4444",
+            };
+            check_weights_packs(packs, granted, &[of])
         };
         assert!(ok(&[pack], &["weights"], "/tinfoil/models/weights").is_ok());
         assert!(ok(&[pack], &["weights"], "/tinfoil/models/weights/original").is_ok());
@@ -689,6 +721,54 @@ mod tests {
         assert!(ok(&[other_repo], &["weights"], "/tinfoil/models/weights").is_err());
         let unpinned = ModelPack { mpk: None, ..pack };
         assert!(ok(&[unpinned], &["weights"], "/tinfoil/models/weights").is_err());
+    }
+
+    /// A drafter's pack stands beside the model's: its own name, source and mount, in
+    /// the same order everywhere, and neither may stand in for the other.
+    #[test]
+    fn a_drafters_pack_stands_beside_the_models() {
+        let mpk = format!(
+            "{}_1000_3892cd2f-a06e-5aee-8276-93140b9f06ec",
+            "d".repeat(64)
+        );
+        let pack = |name, repo| ModelPack {
+            name,
+            repo: Some(repo),
+            mpk: Some(&mpk),
+        };
+        let (model, drafter) = (pack("weights", "o/m@4444"), pack("drafter", "o/d@5555"));
+        let of = |setting, dir, repo, revision| PackUse {
+            setting,
+            dir,
+            repo,
+            revision,
+        };
+        let model_use = of("WEIGHTS_DIR", "/tinfoil/models/weights", "o/m", "4444");
+        let drafter_use = of("DRAFTER_DIR", "/tinfoil/models/drafter", "o/d", "5555");
+        let uses = [model_use, drafter_use];
+        let both = ["weights", "drafter"];
+        check_weights_packs(&[model, drafter], &both, &uses).unwrap();
+        // A pack too few or too many, out of order, or granted otherwise.
+        assert!(check_weights_packs(&[model], &both[..1], &uses).is_err());
+        assert!(check_weights_packs(&[model, drafter], &both, &uses[..1]).is_err());
+        assert!(check_weights_packs(&[drafter, model], &["drafter", "weights"], &uses).is_err());
+        assert!(check_weights_packs(&[model, drafter], &both[..1], &uses).is_err());
+        assert!(check_weights_packs(&[model, drafter], &["drafter", "weights"], &uses).is_err());
+        // Read from the model's mount, or under its name.
+        let inside = PackUse {
+            dir: "/tinfoil/models/weights/drafter",
+            ..drafter_use
+        };
+        let err = check_weights_packs(&[model, drafter], &both, &[model_use, inside]).unwrap_err();
+        assert!(err.contains("DRAFTER_DIR must be inside"), "{err}");
+        let same = pack("weights", "o/d@5555");
+        let at = PackUse {
+            dir: "/tinfoil/models/weights",
+            ..drafter_use
+        };
+        let names = ["weights", "weights"];
+        let err = check_weights_packs(&[model, same], &names, &[model_use, at]).unwrap_err();
+        assert!(err.contains("two model packs are named"), "{err}");
     }
 
     #[test]

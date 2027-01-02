@@ -40,8 +40,7 @@ impl DraftDims {
         2 * self.taps * self.groups
     }
 
-    pub fn of(d: &MuseDrafter, model: &MuseModel, emittable: u32) -> Result<DraftDims> {
-        let (c, m) = (d.config(), model.config());
+    pub fn of(c: &DrafterConfig, m: &MuseConfig, emittable: u32) -> Result<DraftDims> {
         let a = &c.attention;
         let of = |x: usize| narrow(x, "a drafter dimension");
         if c.block_size != BLOCK_ROWS as usize
