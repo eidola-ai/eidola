@@ -6,6 +6,7 @@
 //! Each agent's module turns a [`Session`] into the command that starts it. The
 //! key is never on that command line, which other users can read: the agent
 //! reads [`KEY`] from its environment.
+mod claude;
 mod codex;
 mod goose;
 mod lookup;
@@ -29,6 +30,7 @@ const KEY: &str = "EIDOLA_PROXY_KEY";
 
 #[derive(Clone, ValueEnum)]
 enum Agent {
+    Claude,
     Codex,
     Goose,
     Opencode,
@@ -86,6 +88,7 @@ impl Launch {
             ));
         };
         let mut agent = match self.agent {
+            Agent::Claude => claude::program()?,
             Agent::Codex => codex::program()?,
             Agent::Goose => goose::program()?,
             Agent::Opencode => opencode::program()?,
@@ -98,6 +101,7 @@ impl Launch {
             prompt: self.prompt.as_deref(),
         };
         match self.agent {
+            Agent::Claude => claude::configure(&mut agent, &session, &key)?,
             Agent::Codex => codex::configure(&mut agent, &session),
             Agent::Goose => goose::configure(&mut agent, &session, &key)?,
             Agent::Opencode => opencode::configure(&mut agent, &session)?,

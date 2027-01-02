@@ -67,10 +67,26 @@ The first line reads the key without showing it or leaving it in your shell's hi
 
 | Agent | Command | Needs |
 | --- | --- | --- |
+| Claude Code | `eidola launch claude` | Claude Code 2.1.358 or newer |
 | Codex | `eidola launch codex` | Codex 0.180.0 or newer |
 | goose | `eidola launch goose` | goose 1.64.0 or newer |
 | OpenCode | `eidola launch opencode` | OpenCode 2.x |
 | pi | `eidola launch pi` | pi 1.12.0 or newer |
+
+**Claude Code** needs no Anthropic login. Anthropic does not support running Claude Code on other companies' models, so a new version may stop working here. Launched sessions use a Claude Code folder of their own, so your `~/.claude` is neither read nor changed:
+
+- Your instructions, settings, permission rules, hooks, MCP servers, skills and plugins do not apply. A project's own do, once you have told Claude Code you trust the project.
+- The first launch asks you to choose a theme, shows security notes, and asks whether you trust the project. It asks that once more for each project.
+- Your ordinary Claude Code cannot list or continue launched conversations. Continued by it, one would be sent to Anthropic. `/resume` in a launched session lists launched ones only.
+- The folder is `eidola-launch/claude`, beside Eidola's own data folder. It holds those conversations. Delete it to remove them.
+
+Every model Claude Code can choose, for subagents and background work too, is the one you launched. To change models, launch again. WebFetch and WebSearch are removed, because both send what they look up to Anthropic. Publishing artifacts, background sessions (`/background`), telemetry, error reports and the update check are off.
+
+A launched session starts in the mode that asks you before it edits a file or runs most commands, whatever a project's settings say. Shift+Tab changes the mode. In auto mode, the model you launched approves commands instead of you: no model here has been tested for that, and each check is charged like any other request. With `--prompt` nobody can be asked, so what needs your approval is refused, and the conversation is not saved.
+
+If the key is revoked during a session, Claude Code suggests `/login`, which is for an Anthropic account. Launch again with a new key instead: `/resume` brings the conversation back.
+
+A model on this device needs a key that ignores unknown fields, because Claude Code always sends a reasoning effort.
 
 **Codex** needs no OpenAI login. Launched sessions use a Codex folder of their own, so your `~/.codex` is neither read nor changed:
 
