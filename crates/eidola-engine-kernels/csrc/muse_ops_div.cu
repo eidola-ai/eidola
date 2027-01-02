@@ -1,7 +1,7 @@
 // The Muse Glimmer 1.5 kernels that divide or take a square root: the gates,
-// the query and key heads, the exact attention, the logits' soft cap and the
-// seeded path. Each is its body in `muse_ops.cuh` placed on a grid. (The
-// quantiser and the joined norms are `muse_fused.cu`'s.) The fused multiply-adds
+// the joined norms of few rows, the query and key heads, the exact attention, the
+// logits' soft cap and the seeded path. Each is its body in `muse_ops.cuh` placed on
+// a grid. (The quantiser and the joined norms of many rows are `muse_fused.cu`'s.) The fused multiply-adds
 // in this image's SASS are ptxas's expansions of those divisions and roots; its
 // PTX holds none (`tests/manifest.rs`).
 
@@ -13,6 +13,15 @@ extern "C" __global__ void __launch_bounds__(muk::kThreads)
   muk::gate_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_muse_gate, muk::kThreads, 1, 1, 0, 1, 1, 1, sizeof(MuGateParams));
+
+// A row a block.
+extern "C" __global__ void __launch_bounds__(muk::kThreads)
+    eidola_muse_norms_few(const __grid_constant__ MuNormsParams p) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  muk::norms_block(p, blockIdx.x, ds::Par{}, *reinterpret_cast<muk::NormsShared*>(smem));
+}
+EIDOLA_KERNEL_META(eidola_muse_norms_few, muk::kThreads, 1, 1, sizeof(muk::NormsShared), 1, 1, 1,
+                   sizeof(MuNormsParams));
 
 // A head a warp, eight a block, numbered row by row.
 extern "C" __global__ void __launch_bounds__(muk::kThreads)

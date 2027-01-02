@@ -1176,6 +1176,7 @@ fn muse_kernels_fuse_nothing() {
                 "eidola_muse_cap",
                 "eidola_muse_gate",
                 "eidola_muse_heads",
+                "eidola_muse_norms_few",
                 "eidola_muse_path",
             ],
         ),

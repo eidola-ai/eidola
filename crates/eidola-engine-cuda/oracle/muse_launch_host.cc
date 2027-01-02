@@ -34,16 +34,21 @@ void muse_host_quant(const MuQuantParams* p, uint32_t gx, uint32_t gy) {
     muk::quant_thread_fused(*p, x * muk::kThreads + t);
   });
 }
-// The reference forms of the two kernels in `muse_fused.cuh`, over every row.
+// The reference forms of the two kernels in `muse_fused.cuh`, over every row. The joined
+// norms' is a kernel too, for few rows.
 void muse_host_quant_reference(const MuQuantParams* p, uint32_t, uint32_t) {
   for (uint32_t i = p->rows * (p->k / MU_BLOCK); i-- > 0;) muk::quant_thread(*p, i);
 }
-void muse_host_norms_reference(const MuNormsParams* p, uint32_t, uint32_t) {
-  blocks(p->rows, 1, [&](uint32_t x, uint32_t) {
+void muse_host_norms_few(const MuNormsParams* p, uint32_t gx, uint32_t gy) {
+  blocks(gx, gy, [&](uint32_t x, uint32_t) {
     static thread_local muk::NormsShared sh;
     std::memset(static_cast<void*>(&sh), 0xa5, sizeof sh);
     muk::norms_block(*p, x, ds::Par{muk::kThreads, true}, sh);
   });
+}
+
+void muse_host_norms_reference(const MuNormsParams* p, uint32_t, uint32_t) {
+  muse_host_norms_few(p, p->rows, 1);
 }
 
 void muse_host_gate(const MuGateParams* p, uint32_t gx, uint32_t gy) {

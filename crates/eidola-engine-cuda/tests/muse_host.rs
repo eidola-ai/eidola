@@ -170,6 +170,11 @@ fn a_step_runs_the_target_once() {
         assert!(k == 0 || of("muse_path") > Some(0), "no step drafted");
         let layers = fixture().config().layers.len() as u64;
         assert_eq!(of("muse_quant"), Some(layers * steps), "{path:?} {k}");
-        assert_eq!(of("muse_norms"), Some(2 * layers * steps), "{path:?} {k}");
+        // Every step here has few rows.
+        assert_eq!(
+            of("muse_norms_few"),
+            Some(2 * layers * steps),
+            "{path:?} {k}"
+        );
     }
 }

@@ -282,11 +282,11 @@
     },
     {
       "path": "csrc/muse_ops.cuh",
-      "sha256": "639b6251ed9a43fb6d08415a316aff89e0e3e0a34ee13a53d53c7e72273fc2a6"
+      "sha256": "df8bee27e1047329d393ecbd53a9f1f8b50d122c37462764e2f9de87a6d5d06a"
     },
     {
       "path": "csrc/muse_ops_div.cu",
-      "sha256": "d5ae7b7ced988c19832e244d48115468ef860ec86388783f86d2b214ebe71ef8"
+      "sha256": "9b09436a8f90bb4efbf955b72388861999cb0714340b2bb60657aae7a90eaeb4"
     },
     {
       "path": "csrc/qwen4_abi.cuh",
@@ -4072,8 +4072,8 @@
       "source": "csrc/muse_ops_div.cu",
       "profile": "exact",
       "file": "cubin/muse_ops_div.sm_100a.cubin",
-      "sha256": "f010250686570e68b32586f259970316cb213b1dd487bee6d4437a9b8de66405",
-      "size": 186848,
+      "sha256": "030b836d0fe6d30c7c71c6649b9bf707899deb034391d2a588773d5e0e504cca",
+      "size": 214848,
       "entries": [
         {
           "symbol": "eidola_muse_attn",
@@ -4096,6 +4096,11 @@
           "meta": "eidola_muse_heads_meta"
         },
         {
+          "symbol": "eidola_muse_norms_few",
+          "demangled": "eidola_muse_norms_few",
+          "meta": "eidola_muse_norms_few_meta"
+        },
+        {
           "symbol": "eidola_muse_path",
           "demangled": "eidola_muse_path",
           "meta": "eidola_muse_path_meta"
@@ -4106,6 +4111,7 @@
         "eidola_muse_cap_meta",
         "eidola_muse_gate_meta",
         "eidola_muse_heads_meta",
+        "eidola_muse_norms_few_meta",
         "eidola_muse_path_meta"
       ],
       "mma_sass": {},
@@ -4113,8 +4119,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 1496,
-        "sass_fma": 629
+        "ptx_rounded": 1707,
+        "sass_fma": 671
       }
     },
     {
@@ -4123,8 +4129,8 @@
       "source": "csrc/muse_ops_div.cu",
       "profile": "exact",
       "file": "cubin/muse_ops_div.sm_100f.cubin",
-      "sha256": "48f465a3c8e1b34a5f3c30a558bdd4b482430f816c2b6110e14a643905397a7b",
-      "size": 186848,
+      "sha256": "0e7c451e9edfce05c5fb3595166c722c5e81436f8375f3ab58f31f39e43f71b1",
+      "size": 214848,
       "entries": [
         {
           "symbol": "eidola_muse_attn",
@@ -4147,6 +4153,11 @@
           "meta": "eidola_muse_heads_meta"
         },
         {
+          "symbol": "eidola_muse_norms_few",
+          "demangled": "eidola_muse_norms_few",
+          "meta": "eidola_muse_norms_few_meta"
+        },
+        {
           "symbol": "eidola_muse_path",
           "demangled": "eidola_muse_path",
           "meta": "eidola_muse_path_meta"
@@ -4157,6 +4168,7 @@
         "eidola_muse_cap_meta",
         "eidola_muse_gate_meta",
         "eidola_muse_heads_meta",
+        "eidola_muse_norms_few_meta",
         "eidola_muse_path_meta"
       ],
       "mma_sass": {},
@@ -4164,8 +4176,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 1496,
-        "sass_fma": 629
+        "ptx_rounded": 1707,
+        "sass_fma": 671
       }
     },
     {
@@ -4174,8 +4186,8 @@
       "source": "csrc/muse_ops_div.cu",
       "profile": "exact",
       "file": "cubin/muse_ops_div.sm_103a.cubin",
-      "sha256": "226f1f85750c93c52a11098b99e2e76209b2d74991321c06cc9eaabb92091145",
-      "size": 268944,
+      "sha256": "80de2d4c53728df9cce6e3bfdde3ca15ab74d80d1b4d1b8b9c0260f62befe1b7",
+      "size": 296944,
       "entries": [
         {
           "symbol": "eidola_muse_attn",
@@ -4198,6 +4210,11 @@
           "meta": "eidola_muse_heads_meta"
         },
         {
+          "symbol": "eidola_muse_norms_few",
+          "demangled": "eidola_muse_norms_few",
+          "meta": "eidola_muse_norms_few_meta"
+        },
+        {
           "symbol": "eidola_muse_path",
           "demangled": "eidola_muse_path",
           "meta": "eidola_muse_path_meta"
@@ -4208,6 +4225,7 @@
         "eidola_muse_cap_meta",
         "eidola_muse_gate_meta",
         "eidola_muse_heads_meta",
+        "eidola_muse_norms_few_meta",
         "eidola_muse_path_meta"
       ],
       "mma_sass": {},
@@ -4215,8 +4233,8 @@
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 1496,
-        "sass_fma": 629
+        "ptx_rounded": 1707,
+        "sass_fma": 671
       }
     },
     {
@@ -8353,8 +8371,8 @@
     {
       "name": "muse_ops_div",
       "file": "fatbin/muse_ops_div.fatbin",
-      "sha256": "33dd672ba169395f37803fca2061cb31016b5d99c628da35b4425c2275bd2f0e",
-      "size": 456024,
+      "sha256": "fbe7213e99b2176ce60c6ff09c099fc6869d631fd68c709c9bfc678f2cefc00a",
+      "size": 512024,
       "archs": [
         "sm_100a",
         "sm_103a"

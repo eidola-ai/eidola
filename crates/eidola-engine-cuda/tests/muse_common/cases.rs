@@ -423,13 +423,15 @@ pub fn quant_forms(rig: &dyn Rig, host: &HostRig) {
 }
 
 /// The joined norms on `rig` beside their reference form on the host: rows of numbers from
-/// the smallest to the largest, rows with a NaN or an infinity, and rows of any bits, one a
-/// block and two.
+/// the smallest to the largest, rows with a NaN or an infinity, and rows of any bits; few
+/// rows, which the reference form's own kernel takes, then one a block and two.
 pub fn norms_forms(rig: &dyn Rig, host: &HostRig) {
     let mut rng = Rng(22);
     for (rows, n) in [
         (1usize, 6656usize),
         (7, 6656),
+        (148, 192),
+        (149, 6656),
         (1184, 64),
         (1185, 64),
         (1250, 192),
@@ -486,8 +488,14 @@ pub fn states_forms(rig: &dyn Rig, host: &HostRig, file: std::path::PathBuf) {
 /// launches it stands for: widths to the model's own, into rows and into codes.
 pub fn joins(rig: &dyn Rig) {
     let mut rng = Rng(16);
-    // The last takes its rows two a block, the last block one.
-    for (rows, n) in [(3usize, 64usize), (37, 1664), (5, 6656), (1301, 128)] {
+    // Few rows; more, one a block; and two a block, the last block one.
+    for (rows, n) in [
+        (3usize, 64usize),
+        (37, 1664),
+        (5, 6656),
+        (150, 1664),
+        (1301, 128),
+    ] {
         let weights = [rng.matrix(1, n, 2.0, 5).data, rng.matrix(1, n, 2.0, 5).data];
         let (mut x, mut h) = (rng.matrix(rows, n, 8.0, 20), rng.matrix(rows, n, 8.0, 20));
         // A row of zeros, and rows whose mean square is of epsilon's size.

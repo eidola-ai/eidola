@@ -117,8 +117,8 @@ struct QW_ALIGN16 NormsShared {
   float r;
 };
 
-// The reference form, a row a block; the kernel runs `norms_rows` (`muse_fused.cuh`), which
-// the host check holds to it. Each norm's sum runs on 16 lanes, one after another
+// The form for few rows, a row a block, and the reference of the one for many (`norms_rows`,
+// `muse_fused.cuh`), which the host check holds to it. Each norm's sum runs on 16 lanes, one after another
 // in the model crate's order; the threads past the first warp bring that norm's weight to
 // shared memory meanwhile.
 template <class P>

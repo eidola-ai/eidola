@@ -84,7 +84,7 @@ impl HostRig {
 impl HostRig {
     /// The reference form of a kernel that has one, over the same operands.
     pub fn run_reference(&self, l: &Launch) {
-        let name = format!("muse_host_{}_reference", l.name());
+        let name = format!("muse_host_{}_reference", l.name().trim_end_matches("_few"));
         Self::call(&self.lib, &name, l.params().0, [0, 0, 1]);
     }
 
