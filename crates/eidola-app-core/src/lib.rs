@@ -29405,6 +29405,16 @@ mod tests {
         }
     }
 
+    /// Arguments a provider sends unencoded keep its order: they are replayed
+    /// to the model as their text.
+    #[test]
+    fn unencoded_arguments_keep_their_order() {
+        let text = r#"{"zeta":{"b":1,"a":2},"alpha":3}"#;
+        let sent: serde_json::Value = serde_json::from_str(text).unwrap();
+        let call = parse_tool_call(&blocking_call(Some(sent))).unwrap();
+        assert_eq!(call.arguments, text);
+    }
+
     /// Strict native formats replay exactly the canonical text: Qwen3.5
     /// refuses an empty string and a non-object, and accepts what a call
     /// carrying nothing is replayed as.

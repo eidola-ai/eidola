@@ -674,10 +674,9 @@ If you are uncertain whether you can attest truthfully or whether you are permit
     let paths = resume::attestation_names(&args.attestant_id).map(|name| dir.join(name));
     let [attestation_path, bundle_path, attestation_ml_dsa_path] = &paths;
 
-    // Pretty-printed canonical form with a trailing newline. The signature
-    // is over these exact bytes; the verifier downloads these bytes and
-    // re-hashes them, so any drift breaks verification.
-    let serialized = serde_json::to_string_pretty(&attestation)? + "\n";
+    // The signature is over these exact bytes; the verifier downloads these
+    // bytes and re-hashes them, so any drift breaks verification.
+    let serialized = crate::json_document(attestation)?;
     fs::write(attestation_path, serialized.as_bytes())
         .with_context(|| format!("writing {}", attestation_path.display()))?;
 

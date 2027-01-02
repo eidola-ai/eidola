@@ -64,7 +64,10 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 eidola-tls = { path = "../eidola-tls" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `preserve_order`: a tool's schema and a call's arguments are part of the
+# prompt, in the order they were written. Declared here so that every client
+# sends the same one, whatever else is in its graph.
+serde_json = { version = "1", features = ["preserve_order"] }
 # The installer's detached-signature reconstruction (`updater::install`).
 eidola-apple = { path = "../eidola-apple", optional = true }
 sha2 = "0.11"

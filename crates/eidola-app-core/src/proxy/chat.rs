@@ -511,13 +511,11 @@ impl Reading<Reply> {
         // In the caller's order, which the model is shown them in.
         let mut tool = Map::from_iter([("type".to_string(), "function".into())]);
         for (name, value) in function {
-            if KNOWN.contains(&name.as_str()) && !value.is_null() {
+            // `false` is how every tool is served, and nothing to tell a model.
+            let default = value.is_null() || (name == "strict" && null_or_false(value));
+            if KNOWN.contains(&name.as_str()) && !default {
                 tool.insert(name.clone(), value.clone());
             }
-        }
-        // `false` is how every tool is served, and nothing to tell a model.
-        if tool.get("strict").is_some_and(null_or_false) {
-            tool.remove("strict");
         }
         let tool = Tool::new(Value::Object(tool)).map_err(|_| {
             RequestRefusal::invalid(

@@ -50,7 +50,7 @@
 //! sends the same items again ([`ProxyCacheStore::restore`]): the model is then
 //! shown its answer as it wrote it, and the request may declare a prefix that
 //! reaches past it. So are a call's `arguments`, which a tool that reads them
-//! may send back as the same JSON spaced its own way: the anchor keeps the
+//! may send back as the same JSON written its own way: the anchor keeps the
 //! model's own text of them. Both live as long as the anchor does, and all of
 //! them together are bounded ([`MAX_KEPT_GENERATED`]).
 
@@ -79,8 +79,9 @@ pub(crate) const MAX_LINEAGES_PER_KEY: usize = 128;
 /// The most anchors one lineage keeps.
 pub(crate) const MAX_ANCHORS: usize = 8;
 
-/// The most bytes of token lengths and arguments the store keeps, across every
-/// lineage: lengths are about a byte for each token of an answer that has any.
+/// The most bytes the store keeps of token lengths and arguments, and of the
+/// entries that hold them, across every lineage: lengths are about a byte for
+/// each token of an answer that has any.
 pub(crate) const MAX_KEPT_GENERATED: usize = 16 << 20;
 
 /// The scope a proxied request's prefix-cache key belongs to. See the module
@@ -181,8 +182,8 @@ pub(crate) struct Generated {
     conversations: [(usize, [u8; 32]); 2],
     /// The token lengths of each item that has any, by its index.
     lengths: Vec<(usize, TokenLengths)>,
-    /// The `arguments` of each call that a caller may write otherwise, by its
-    /// index.
+    /// The `arguments` of each call whose are JSON, by its index: a caller may
+    /// write any JSON otherwise, whatever form the model wrote it in.
     arguments: Vec<(usize, String)>,
 }
 
@@ -199,9 +200,7 @@ impl Generated {
                 .collect(),
             arguments: items()
                 .filter_map(|(i, item)| match item {
-                    Item::FunctionCall { arguments, .. }
-                        if compact(arguments).is_some_and(|text| text != *arguments) =>
-                    {
+                    Item::FunctionCall { arguments, .. } if compact(arguments).is_some() => {
                         Some((i, arguments.clone()))
                     }
                     _ => None,
@@ -210,10 +209,15 @@ impl Generated {
         }
     }
 
+    /// What keeping these takes: each text and its entry, which is most of it
+    /// where the texts are short.
     fn bytes(&self) -> usize {
-        let lengths = self.lengths.iter().map(|(_, t)| t.as_str().len());
-        let arguments = self.arguments.iter().map(|(_, text)| text.len());
-        lengths.chain(arguments).sum()
+        fn entries<T>(of: &[(usize, T)], len: impl Fn(&T) -> usize) -> usize {
+            of.iter()
+                .map(|(_, t)| size_of::<(usize, T)>() + len(t))
+                .sum()
+        }
+        entries(&self.lengths, |t| t.as_str().len()) + entries(&self.arguments, String::len)
     }
 
     /// Write the first `items` of this conversation into `input` as they were
@@ -230,9 +234,10 @@ impl Generated {
     }
 }
 
-/// The JSON `arguments` are, written one way: without spaces, and a whole
-/// number without the fraction or exponent a caller that reads numbers as
-/// JavaScript does leaves off. `None` where they are no JSON.
+/// The JSON `arguments` are, written one way: without spaces, an object's
+/// members by name, since a caller may hold them in an order of its own, and a
+/// whole number without the fraction or exponent a caller that reads numbers
+/// as JavaScript does leaves off. `None` where they are no JSON.
 fn compact(arguments: &str) -> Option<String> {
     /// The largest whole number every integer below is one of, as a double.
     const EXACT: f64 = 9_007_199_254_740_992.0;
@@ -253,6 +258,7 @@ fn compact(arguments: &str) -> Option<String> {
     }
     let mut value: Value = serde_json::from_str(arguments).ok()?;
     whole(&mut value);
+    value.sort_all_objects();
     Some(value.to_string())
 }
 
@@ -762,7 +768,7 @@ mod tests {
             store.restore(&l, "w", &scope(), 1_001, &mut input);
             input
         };
-        let wrote = r#"{"path": "a.txt", "lines": [1, 2]}"#;
+        let wrote = r#"{"path": "a.txt", "lines": [1, 2], "in": [{"b": 1, "a": 2}]}"#;
         let point = ResumePoint {
             prompt_digest: [0; 32],
             message_count: 0,
@@ -770,12 +776,52 @@ mod tests {
             answer: None,
         };
         let generated = Generated::of(&[], &call(wrote));
-        store.note_answered(&l, id, Anchor { point, generated });
-        for same in [wrote, r#"{"path":"a.txt","lines":[1,2]}"#] {
+        store.note_answered(
+            &l,
+            id,
+            Anchor {
+                point: point.clone(),
+                generated,
+            },
+        );
+        for same in [
+            wrote,
+            r#"{"path":"a.txt","lines":[1,2],"in":[{"b":1,"a":2}]}"#,
+            r#"{"in":[{"a":2,"b":1}],"lines":[1,2],"path":"a.txt"}"#,
+        ] {
             assert_eq!(restored(same), call(wrote));
         }
-        for other in [r#"{"path":"b.txt","lines":[1,2]}"#, r#"{"path": "a.txt""#] {
+        for other in [
+            r#"{"path":"b.txt","lines":[1,2],"in":[{"b":1,"a":2}]}"#,
+            r#"{"path":"a.txt","lines":[2,1],"in":[{"b":1,"a":2}]}"#,
+            r#"{"path": "a.txt""#,
+        ] {
             assert_eq!(restored(other), call(other));
+        }
+        // Whatever form the model wrote, already the compared one included.
+        for (i, (wrote, sent)) in [
+            (r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#),
+            (r#"{"a":1}"#, r#"{"a": 1.0}"#),
+            (r#"{"a":"é"}"#, r#"{"a":"\u00e9"}"#),
+            ("{}", "{ }"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let l = lineage(Some(&i.to_string()), "s");
+            let (_, id) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, 1_000));
+            let generated = Generated::of(&[], &call(wrote));
+            store.note_answered(
+                &l,
+                id,
+                Anchor {
+                    point: point.clone(),
+                    generated,
+                },
+            );
+            let mut input = call(sent);
+            store.restore(&l, "w", &scope(), 1_001, &mut input);
+            assert_eq!(input, call(wrote), "{sent}");
         }
         for (one, other, same) in [
             ("[1.0, -2.50, 1e5]", "[1,-2.5,100000]", true),
@@ -787,6 +833,20 @@ mod tests {
         ] {
             assert_eq!(compact(one) == compact(other), same, "{one} {other}");
         }
+    }
+
+    /// A kept text counts for its entry too, so many short ones are bounded.
+    #[test]
+    fn a_short_kept_text_counts_for_its_entry() {
+        let calls: Vec<Item> = serde_json::from_value(serde_json::json!(vec![
+            serde_json::json!({"type": "function_call", "call_id": "c", "name": "n", "arguments": "{}"});
+            100
+        ]))
+        .unwrap();
+        let kept = Generated::of(&calls, &[]);
+        assert_eq!(kept.arguments.len(), 100);
+        assert_eq!(kept.bytes(), 100 * (size_of::<(usize, String)>() + 2));
+        assert!(kept.bytes() >= size_of_val(&kept.arguments[..]));
     }
 
     /// The store's token lengths are bounded together, the least recently used

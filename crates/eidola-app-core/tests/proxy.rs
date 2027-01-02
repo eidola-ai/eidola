@@ -6796,6 +6796,56 @@ fn a_request_naming_a_cache_key_is_sent_under_one_of_eidolas_own() {
     });
 }
 
+/// **The model is shown a tool and a call as the caller wrote them**, members
+/// in the caller's order, by every API: the order is part of the prompt. The
+/// bodies here are texts, since a `Value` may have an order of its own.
+#[test]
+fn a_callers_key_order_reaches_the_model() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig::default());
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let schema = r#"{"type":"object","properties":{"zeta":{"type":"string","description":"z"},"alpha":{"type":"integer"}},"required":["zeta","alpha"],"additionalProperties":false}"#;
+        let about = r#""name":"look","description":"d""#;
+        let input = r#"{"zeta":"z","alpha":{"b":1,"a":2}}"#;
+        let quoted = serde_json::to_string(input).unwrap();
+        let common = format!(r#""model":"{MODEL}","max_tokens":4096"#);
+        for (path, body) in [
+            (
+                "/v1/responses",
+                format!(
+                    r#"{{"model":"{MODEL}","max_output_tokens":4096,"input":"hi","tools":[{{"type":"function","strict":false,{about},"parameters":{schema}}}]}}"#
+                ),
+            ),
+            (
+                "/v1/chat/completions",
+                format!(
+                    r#"{{{common},"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"strict":false,{about},"parameters":{schema}}}}}]}}"#
+                ),
+            ),
+            (
+                "/v1/messages",
+                format!(
+                    r#"{{{common},"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"c1","name":"look","input":{input}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"c1","content":"r"}}]}}],"tools":[{{{about},"input_schema":{schema}}}]}}"#
+                ),
+            ),
+        ] {
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post(path, &key, &body)));
+            assert_eq!(status, 200, "{path}: {answer}");
+            let sent = String::from_utf8(mock.chat_raw_bodies().pop().unwrap()).unwrap();
+            let tool = format!(r#""tools":[{{"type":"function",{about},"parameters":{schema}}}]"#);
+            assert!(sent.contains(&tool), "{path}: {sent}");
+            if path == "/v1/messages" {
+                assert!(sent.contains(&format!(r#""arguments":{quoted}"#)), "{sent}");
+            }
+        }
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
 /// **Two tools never share a lineage**, whatever they call their caches: a
 /// lineage is scoped by the proxy key that authenticated it.
 #[test]
