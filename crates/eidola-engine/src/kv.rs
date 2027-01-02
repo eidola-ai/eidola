@@ -191,7 +191,8 @@
 //!   continued again and again needs no more than that as long as each continuation names
 //!   the same point; one that names none gives up nothing behind it, and adds one.
 //!   Within either kind, snapshots are ordered by when they were last attached, resumed
-//!   from or released by the sequence that left them, then by retention point: branch
+//!   from, named by an admitted request as its point to hold, or released by the sequence
+//!   that left them, then by retention point: branch
 //!   first, continuation next, regeneration (where a client's declared prefix rests) last. A
 //!   snapshot a waiting request's hit would resume from is *awaited* ([`KvManager::await_snapshot`])
 //!   and reclaimed after every other: under a backlog the snapshot a queued request will
@@ -1288,7 +1289,13 @@ impl KvManager {
     /// tokens, which `id`'s own begins with. Until a request under the same lineage retains
     /// a point without holding this one, it is a point like a sequence's newest. Called
     /// once `id` is admitted; does nothing for a sequence whose entries do not outlive it.
-    pub fn hold_point(&mut self, id: SeqId, at: u32) {
+    ///
+    /// A snapshot `id`'s own hit found there counts as used `now`: the conversation is
+    /// going on, though nothing resumes from that point until the later request does. That
+    /// orders it among the snapshots of current points, no more. Its window blocks need no
+    /// such mark: they are reclaimed by their entry's own last use, which admission and
+    /// release set for every entry on the chain.
+    pub fn hold_point(&mut self, id: SeqId, at: u32, now: Millis) {
         let bs = self.block_size;
         let seq = self.seqs.get_mut(&id).expect("live sequence");
         let point = legal_block(seq.methods.as_ref(), bs, at.saturating_sub(1) / bs);
@@ -1301,6 +1308,8 @@ impl KvManager {
             if !seq.line.contains(&eid) {
                 seq.line.push(eid);
             }
+            let entry = self.entries.get_mut(&eid).expect("chain entry exists");
+            entry.state_used = now;
             self.retain_point(eid);
             // A prompt cached whole retains no point of its own, so the ones behind it, an
             // earlier request's held one among them, are given up here.
@@ -3879,6 +3888,128 @@ mod tests {
         kv.check_invariants();
         assert_eq!(kv.entries[&regen].state_used, 50);
         assert_eq!(kv.entries[&regen].state_rank, RANK_REGENERATION);
+    }
+
+    /// Serves all of `tokens` but the last, which is its answer, naming the prompt of `held`
+    /// tokens (0 for none), admitted at `now` and released at `now + 1`.
+    fn serve(kv: &mut KvManager, id: SeqId, l: &Lineage, tokens: &[u32], held: u32, now: Millis) {
+        let end = tokens.len() as u32 - 1;
+        let prefix = Prefix::plain(l, &tokens[..end as usize]);
+        kv.admit(id, prefix, true, end, now).expect("a free slot");
+        if held > 0 {
+            kv.hold_point(id, held, now);
+        }
+        assert!(kv.allocate(id, end) && kv.reserve_state(id, end));
+        kv.commit(id, end, tokens, now);
+        kv.release(id, Release::Finish, now + 1);
+        kv.check_invariants();
+    }
+
+    /// Every entry's snapshot age.
+    fn state_ages(kv: &KvManager) -> BTreeMap<EntryId, Millis> {
+        kv.entries.iter().map(|(&e, x)| (e, x.state_used)).collect()
+    }
+
+    /// The entries holding a device snapshot, the first reclaimed first.
+    fn reclaimed(kv: &KvManager, p: usize) -> Vec<EntryId> {
+        kv.state_victims(p, false).iter().map(|v| v.2).collect()
+    }
+
+    /// The entry ending at `l`'s boundary `at` of `tokens`.
+    fn entry_at(kv: &KvManager, l: &Lineage, tokens: &[u32], at: usize) -> EntryId {
+        let (_, chain, _) = kv.match_chain(Prefix::plain(l, tokens), None);
+        chain[at / 4 - 1]
+    }
+
+    /// Naming a prompt makes the snapshot at its boundary used, if the request's own hit
+    /// found it there, and no other: not the same prompt's under another key, not one
+    /// further along, and none at all for a private request, a prompt not cached, or a
+    /// lookup.
+    #[test]
+    fn naming_a_prompt_refreshes_only_its_own_snapshot() {
+        let spec = crate::mock::qwen_like_spec(Geometry::default(), 32);
+        let p = spec.state_pool().unwrap() as usize;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let tokens: Vec<u32> = (0..40).collect();
+        let (a, b) = (lineage(1), lineage(2));
+        for (id, l) in [(1, &a), (2, &b)] {
+            serve(&mut kv, id, l, &tokens[..13], 0, 10);
+            serve(&mut kv, id + 2, l, &tokens[..21], 12, 20);
+        }
+        let named = entry_at(&kv, &a, &tokens, 8);
+        assert!(kv.entries[&named].holds(p));
+
+        let before = state_ages(&kv);
+        let next = Prefix::plain(&a, &tokens[..30]);
+        assert_eq!(kv.lookup(next, 50), 20);
+        assert_eq!(state_ages(&kv), before, "a lookup changes nothing");
+
+        // A name for positions 9 to 12 is one for the boundary at 8; others find nothing
+        // on the hit, or hold nothing for a private request.
+        for (retain, at, refreshed) in [
+            (true, 9, true),
+            (true, 12, true),
+            (true, 4, false),
+            (true, 30, false),
+            (false, 12, false),
+        ] {
+            kv.admit(9, next, retain, 30, 50).expect("a free slot");
+            let before = state_ages(&kv);
+            kv.hold_point(9, at, 60);
+            let mut want = before.clone();
+            if refreshed {
+                want.insert(named, 60);
+            }
+            assert_eq!(state_ages(&kv), want, "retain {retain}, at {at}");
+            // Window blocks go by this, set along the whole hit with or without a name.
+            let (_, hit, _) = kv.match_chain(Prefix::plain(&a, &tokens[..21]), None);
+            let used = |kv: &KvManager, at| hit.iter().all(|e| kv.entries[e].last_used == at);
+            assert!(used(&kv, 50));
+            kv.release(9, Release::Finish, 70);
+            assert!(used(&kv, 70));
+            kv.entries.get_mut(&named).unwrap().state_used = 21;
+        }
+    }
+
+    /// A named point's use orders its snapshot among those of current points, and only
+    /// while it is one: those are reclaimed after every superseded one and before an
+    /// awaited one, whatever their ages, and a request that names another point gives this
+    /// one up.
+    #[test]
+    fn a_named_snapshot_is_ordered_among_current_points_only() {
+        let spec = crate::mock::qwen_like_spec(Geometry::default(), 32);
+        let p = spec.state_pool().unwrap() as usize;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let tokens: Vec<u32> = (0..60).collect();
+        let (a, b) = (lineage(1), lineage(2));
+        serve(&mut kv, 1, &a, &tokens[..13], 0, 10);
+        serve(&mut kv, 2, &b, &tokens[..13], 0, 20);
+        let named = entry_at(&kv, &a, &tokens, 8);
+        let idle = entry_at(&kv, &b, &tokens, 8);
+        assert_eq!(reclaimed(&kv, p)[0], entry_at(&kv, &a, &tokens, 12));
+
+        // Named, it is used later than the other conversation's.
+        serve(&mut kv, 3, &a, &tokens[..21], 12, 30);
+        let place = |kv: &KvManager, eid| reclaimed(kv, p).iter().position(|&e| e == eid);
+        assert!(kv.needed(named));
+        assert!(place(&kv, idle) < place(&kv, named));
+        // What the same request superseded goes before both, although used since.
+        let gone = entry_at(&kv, &a, &tokens, 12);
+        assert!(!kv.needed(gone));
+        assert!(kv.entries[&gone].state_used > kv.entries[&idle].state_used);
+        assert!(place(&kv, gone) < place(&kv, idle));
+
+        // An awaited snapshot goes after it, however old.
+        let claim = kv.await_snapshot(Prefix::plain(&b, &tokens[..10])).unwrap();
+        assert_eq!(reclaimed(&kv, p).last(), Some(&idle));
+        kv.end_await(claim);
+
+        // Another point named, this one is given up at once, the youngest or not.
+        serve(&mut kv, 4, &a, &tokens[..29], 12, 40);
+        assert!(kv.needed(named));
+        serve(&mut kv, 5, &a, &tokens[..37], 21, 50);
+        assert!(!kv.needed(named) && kv.needed(idle));
+        assert!(place(&kv, named) < place(&kv, idle));
     }
 
     /// The snapshot demoted to make room is the first settled one in reclaim order. Two
