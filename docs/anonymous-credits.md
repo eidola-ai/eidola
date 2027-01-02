@@ -141,7 +141,7 @@ But ordinary "automatic cache discounts" break anonymous billing in two ways:
 
 Every request asks for the model's full output limit, unless holding credit for that would take more than $1, the smallest standard token. Then the app steps down a public ladder of limits, which starts at 8,192 tokens and doubles up to the model's maximum, until the hold fits or it reaches the lowest rung. It uses $1 for everyone, whatever size of token the account converts. A model with a lower maximum always uses that lower limit. The usual spending checks still apply.
 
-The credit an answer doesn't use comes back when the request settles. Until then it is set aside, so once your account has no more credit to convert, a nearly empty wallet can be refused a request that a lower limit would have let it pay for. The engine still caps output at the remaining context. If the answer reaches the model's own limit, or the engine says it cannot be resumed exactly, the app keeps it and marks it as truncated.
+The credit an answer doesn't use comes back when the request settles. Until then it is set aside, so once your account has no more credit to convert, a nearly empty wallet can be refused a request that a lower limit would have let it pay for. The engine still caps output at the remaining context. If the answer reaches the model's own limit, or the engine says it cannot be resumed exactly, the app keeps it and marks it as cut off.
 
 When a model reaches a rung below its maximum and the engine confirms the answer can resume exactly, the app continues it under the same prefix-cache key. It declares the original prompt as cached when eligible and joins the output into one answer. If a continuation fails or runs out of funds, the app keeps the answer so far and offers to continue later when possible.
 
@@ -172,6 +172,22 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 3. **Always-streamed settlement.** Every chat answer is streamed from the engine to the gateway and from the gateway to your app. If you close the app, lose your connection, or hit an engine failure partway through an answer, the gateway cancels the engine immediately and settles your bill using the latest counts it received, including queued output. Disconnecting does not erase reported usage. Before any count arrives, an admitted stream pays the prompt-only fallback described above.
 
 *(What still cannot be recovered: if the gateway process itself crashes between recording a nullifier and settling the request, or is stopped before the settlement is written, the provisional refund becomes final and you recover the rest of your token minus that one request's hold; see [Known gaps](gaps.md#expiring-tokens-and-mid-spend-crashes).)*
+
+### Going on with an answer whose connection dropped
+
+**The problem.** A long answer can lose its connection halfway. You have read that part and paid for it, and starting over would charge you for it again. But a request the app makes by itself spends your credit without asking you, and somebody who can cut your connection could use it to choose the moment your app acts.
+
+**How Eidola solves it.** The app keeps the text that arrived and asks the model to go on from its end. These rules limit what that can cost or reveal:
+
+- **The lost request settles first.** While the gateway still calls its refund provisional, the app spends nothing. If the refund isn't final after 90 seconds, the app stops trying.
+- **Only tokens you already hold are spent.** Going on never converts account credit, even when there is plenty.
+- **A turn goes on at most three times**, whatever happens in between, and an attempt that adds no text is the last. Each one is an ordinary request: it holds its worst case and pays the request fee and its prompt, at the cached price where the app can declare it.
+- **Ten minutes after the last text arrived, the app doesn't go on by itself.** A laptop that slept through an answer wakes up to what had arrived.
+- **Nothing is built on text that can't be resumed exactly.** The stream says when an answer can no longer be resumed, and the app drops what came after that point.
+
+When the app stops, it keeps the answer so far, marks it as cut off and offers to continue it when possible. An answer you asked to have rewritten is never replaced by one that a lost connection cut off, unless the new one had already reached an output limit, and then only up to there.
+
+If the end of the answer had arrived and only the refund was lost, the answer is complete, and the app only recovers the refund.
 
 ### A request that never left
 

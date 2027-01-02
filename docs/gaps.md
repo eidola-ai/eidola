@@ -116,7 +116,7 @@ No privacy system is finished on day one. This page catalogues every known gap o
 
 ### Database spend timing
 
-**Why it matters.** Even though anonymous spend rows in Postgres carry no account ID, no amount, and no timestamp column, Postgres runs outside the enclave. Anyone watching live database writes — or reading replication logs and backups — can see *when* a spend row is inserted (request start) and updated (request end), revealing how long each paid request took. Back-to-back requests — such as automatic continuations of a long answer, multi-step tool calls, or an uncached retry after a prefix-cache miss — also appear as tight clusters of database writes that can look linked during quiet periods.
+**Why it matters.** Even though anonymous spend rows in Postgres carry no account ID, no amount, and no timestamp column, Postgres runs outside the enclave. Anyone watching live database writes — or reading replication logs and backups — can see *when* a spend row is inserted (request start) and updated (request end), revealing how long each paid request took. Back-to-back requests — such as automatic continuations of a long answer, going on with an answer whose connection dropped, multi-step tool calls, or an uncached retry after a prefix-cache miss — also appear as tight clusters of database writes that can look linked during quiet periods.
 
 **Where things stand today.** Refunds are stored encrypted under a client-supplied key at a fixed length, nothing written names an account or cost, and duration is the same coarse signal a network observer already sees from response length. Still, because we treat the database as adversarial, this is a real gap.
 

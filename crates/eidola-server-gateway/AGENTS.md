@@ -19,7 +19,7 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 - Is every issuer key still on the public calendar, one per epoch, with its windows bound into its encryption, and does the client still refuse a key that is off the calendar or is not the one it recorded for the epoch?
 - Does the client still check what the issuer chose (context, amount, key) before storing a token?
 - Is no new value made to outlive the key it was issued under?
-- Is every issuance still either ahead of need at a time no request decides, or the just-in-time fallback, and is its amount still the standard size rule? Does a request sent again after a refused declaration still convert nothing?
+- Is every issuance still either ahead of need at a time no request decides, or the just-in-time fallback, and is its amount still the standard size rule? Does a request sent again after a refused declaration, or after a lost stream, still convert nothing?
 - Is the ceiling the client asks for still a function of the request and public numbers alone?
 - Does every debit for an issuance still happen in the account service's transaction that records it, after the stored lookup and a check of the request's proof, under the account lock?
 - Does the gateway still sign an issuance only under an authorization made under a configured authorization key, over this exact request's digest, amount and key, for a key it holds that still accepts spends, whose issue window has opened and that is its epoch's only key, and still persist and log nothing per issuance?
