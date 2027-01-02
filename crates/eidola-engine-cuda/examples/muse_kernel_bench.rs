@@ -12,13 +12,17 @@
 //!   two, by how many rows decode: where two take less time.
 //! - `step`: the above put together for a prefill step of 2,048 rows.
 //!
+//! Each time is the median of several runs, and a run repeats the kernel for a set time: a
+//! fixed count is too short a run of the small kernels, whose times it scatters by a fifth.
+//! The small kernels are timed on both sides of every row count where one changes its form.
+//!
 //! Operands are small random values: no time here depends on them.
 
 // Counts here are small constants.
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 
 use std::any::Any;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eidola_engine_cuda::cutlass::gemm::{Gemm, GemmArgs, GemmKind};
 use eidola_engine_cuda::cutlass::nvfp4::{self, Nvfp4, Nvfp4Args, Nvfp4Tile, scale_bytes};
@@ -27,7 +31,7 @@ use eidola_engine_cuda::fa2::d256::{Fa2Args, own_passes, pass_words};
 use eidola_engine_cuda::fa2::plan::{AttnLayer, AttnRequest, HostPlan, Partials, Reduction};
 use eidola_engine_cuda::memory::DeviceMemory;
 use eidola_engine_cuda::muse::abi::*;
-use eidola_engine_cuda::muse::kernels::{Launch, MuseOps};
+use eidola_engine_cuda::muse::kernels::{Launch, MuseOps, NORMS_APART, NORMS_FEW};
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen::abi::NormParams;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
@@ -45,6 +49,21 @@ const PAGE: u32 = 16;
 const PREFILL: u32 = 2048;
 /// The row counts the products are timed at.
 const ROWS: [u32; 6] = [1, 16, 64, 256, 2048, 8192];
+/// The row counts the small kernels are timed at.
+const SMALL_ROWS: [u32; 12] = [
+    1,
+    16,
+    64,
+    128,
+    NORMS_FEW,
+    NORMS_FEW + 1,
+    256,
+    512,
+    1024,
+    NORMS_APART,
+    NORMS_APART + 1,
+    PREFILL,
+];
 
 fn fail(what: impl std::fmt::Display) -> ! {
     eprintln!("FAILED: {what}");
@@ -56,7 +75,9 @@ struct Bench {
     dev: CudaDevice,
     ops: MuseOps,
     dir: KernelDir,
-    iterations: u32,
+    /// The least a run takes, and the runs the median is of.
+    run: Duration,
+    runs: usize,
     held: Vec<Box<dyn Any>>,
 }
 
@@ -95,17 +116,32 @@ impl Bench {
         self.put(&all)
     }
 
-    /// Seconds of one `f`, the stream drained around a run of them.
+    /// Seconds of one `f`: the median of the runs, the stream drained around each.
     fn time(&self, mut f: impl FnMut(&Bench)) -> f64 {
         let drain = || self.dev.synchronize().unwrap_or_else(|e| fail(e));
-        f(self);
+        let mut run = |n: u32| {
+            let began = Instant::now();
+            for _ in 0..n {
+                f(self);
+            }
+            drain();
+            began.elapsed()
+        };
         drain();
-        let began = Instant::now();
-        for _ in 0..self.iterations {
-            f(self);
+        run(1);
+        let mut n = 1;
+        loop {
+            let took = run(n);
+            if took >= self.run {
+                break;
+            }
+            n = more(n, took, self.run);
         }
-        drain();
-        began.elapsed().as_secs_f64() / f64::from(self.iterations)
+        let mut each: Vec<f64> = (0..self.runs)
+            .map(|_| run(n).as_secs_f64() / f64::from(n))
+            .collect();
+        each.sort_by(f64::total_cmp);
+        each[each.len() / 2]
     }
 
     fn launch(&self, l: &Launch) {
@@ -121,6 +157,15 @@ impl Bench {
         self.dev.synchronize().unwrap_or_else(|e| fail(e));
         self.held.clear();
     }
+}
+
+/// Launches for a run of `least`, from `n` that took `took`: a tenth over, so that the next
+/// run is seldom short, and no more than a hundred times as many, since a few launches say
+/// little.
+fn more(n: u32, took: Duration, least: Duration) -> u32 {
+    let n = u128::from(n);
+    let wanted = n * least.as_nanos() * 11 / (10 * took.as_nanos().max(1));
+    u32::try_from(wanted.clamp(n + 1, n * 100)).unwrap_or(u32::MAX)
 }
 
 fn us(t: f64) -> f64 {
@@ -245,7 +290,7 @@ fn bf16(b: &mut Bench) -> f64 {
 /// The small kernels; a layer's share of a prefill step.
 fn kernels(b: &mut Bench) -> f64 {
     let mut step = 0.0;
-    for rows in [1u32, 64, 256, PREFILL] {
+    for rows in SMALL_ROWS {
         let r = rows as usize;
         let prefill = rows == PREFILL;
         for (name, k, gated) in [("mlp_norm", HIDDEN, false), ("swiglu", INNER, true)] {
@@ -692,15 +737,13 @@ fn main() {
     let dir = KernelDir::new(dir);
     let dev = CudaDevice::open(0, &dir, QwenProfile::Exact).unwrap_or_else(|e| fail(e));
     let ops = MuseOps::load(dev.gpu(), &dir).unwrap_or_else(|e| fail(e));
+    let quick = args.iter().any(|a| a == "--quick");
     let mut b = Bench {
         dev,
         ops,
         dir,
-        iterations: if args.iter().any(|a| a == "--quick") {
-            3
-        } else {
-            20
-        },
+        run: Duration::from_millis(if quick { 2 } else { 20 }),
+        runs: if quick { 1 } else { 5 },
         held: Vec::new(),
     };
     let fp4 = fp4(&mut b);
