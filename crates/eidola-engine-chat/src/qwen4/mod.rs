@@ -33,7 +33,9 @@
 //!
 //! The effort's system turn always comes first and carries the tools; a
 //! client's own system message is a turn of its own after it. A past
-//! assistant turn's reasoning and content are stripped of outer whitespace.
+//! assistant turn's reasoning and content are stripped of outer whitespace; a
+//! last one that is continued is not, and is left open ([`encoding`], A
+//! continued message).
 //!
 //! # When the next turn extends this one
 //!
@@ -57,6 +59,9 @@
 //!   newline after `<tool_call>` its own token, a call's body as its
 //!   arguments render) and no text follows a call. The next prompt goes on
 //!   with `\n` (one id) and the new messages.
+//! - **So they are of a prompt that continues the answer**, for one cut off
+//!   partway that can be ([`OutputParser::resumes_exactly`]), outer whitespace
+//!   and all (`tests/qwen4_continuation.rs`). Its prompt goes on with nothing.
 //! - `preserve_thinking: false` empties the reasoning of the assistant turns
 //!   before the last user message. A new user message therefore cuts the
 //!   reuse at the first assistant turn after the previous user message: the

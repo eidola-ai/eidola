@@ -51,7 +51,7 @@ use eidola_engine::secret::SaltDeriver;
 use eidola_server_engine::items::{self, Answer};
 use eidola_server_engine::model::{Codec, LoadedModel};
 use eidola_server_engine::pipeline::{self, Decoder};
-use eidola_server_engine::replay::{CHECKED_BYTES_PER_TOKEN, Checked};
+use eidola_server_engine::replay::{CHECKED_BYTES_PER_TOKEN, Checked, SentBack};
 use eidola_server_engine::worker::{self, Admission, Output};
 
 // All measurements in this binary share one allocator's counters: every test holds this
@@ -269,7 +269,7 @@ fn item_output(
     let held = CURRENT.load(Ordering::SeqCst);
     PEAK.store(held, Ordering::SeqCst);
     let items = answer.into_items();
-    let replay = checked.replay(model, items, &|| false);
+    let replay = checked.replay(model, items, SentBack::Ended, &|| false);
     let done = replay.map(|replay| serde_json::to_string(&replay).unwrap());
     if let Some(done) = done {
         framer.push(&StreamEvent::Json(done));

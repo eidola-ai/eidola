@@ -19,10 +19,30 @@
 //! `repr`), a lone surrogate, and nesting the crate's JSON parser refuses.
 //! Images, video and audio are refused ([`ChatError::UnsupportedContent`]):
 //! the model is served text only.
+//!
+//! # A continued message
+//!
+//! The reference closes every message and has no way to leave one open;
+//! [`EncodeOptions::continue_final_message`] adds it. The prompt then ends
+//! inside the last message, an answer cut off partway, whose texts are
+//! written after the generation header exactly as they are given, outer
+//! whitespace included, and nothing after them:
+//!
+//! - `<|im_start|>assistant\n<think>{reasoning}` when the reasoning is
+//!   continued (the message then has no content, and the effort reasons);
+//! - `<|im_start|>assistant\n<think>{reasoning}</think>{content}` when the
+//!   content is.
+//!
+//! So it is the prompt that asked for the answer and what the model wrote
+//! after it, wherever [`super::OutputParser::resumes_exactly`] says so. Every
+//! earlier message renders as it does without the option. A message with tool
+//! calls is refused.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
+
+use eidola_common::engine_protocol::ContinueField;
 
 use crate::args::ToolSchemas;
 use crate::error::ChatError;
@@ -72,7 +92,7 @@ impl ReasoningEffort {
     }
 }
 
-/// The reference's keyword arguments.
+/// The reference's keyword arguments, and the field a continuation ends in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodeOptions {
     /// Append `<|im_start|>assistant\n<think>` (and `</think>` when the
@@ -84,6 +104,10 @@ pub struct EncodeOptions {
     /// `false` empties the reasoning of assistant turns before the last user
     /// message.
     pub preserve_thinking: Option<bool>,
+    /// End the prompt inside this field of the last message, its texts as they
+    /// are given (module docs, A continued message). No generation prompt is
+    /// appended.
+    pub continue_final_message: Option<ContinueField>,
 }
 
 impl EncodeOptions {
@@ -117,6 +141,7 @@ impl EncodeOptions {
             enable_thinking: flag(enable_thinking, "enable_thinking")?,
             reasoning_effort,
             preserve_thinking: flag(preserve_thinking, "preserve_thinking")?,
+            continue_final_message: None,
         };
         options.effort()?;
         Ok(options)
@@ -180,8 +205,9 @@ impl Qwen4Prompt {
 
     /// Per earlier assistant turn, the range of [`Qwen4Prompt::segments`] its model
     /// generated after the template's generation prompt, through its closing
-    /// `<|im_end|>`: from its reasoning on when the effort thinks, from its content on
-    /// when it is off (that generation prompt closes the reasoning itself).
+    /// `<|im_end|>`, or for a continued message through the prompt's end: from its
+    /// reasoning on when the effort thinks, from its content on when it is off (that
+    /// generation prompt closes the reasoning itself).
     pub fn generated(&self) -> &[Range<usize>] {
         &self.generated
     }
@@ -287,7 +313,7 @@ impl Qwen4Tokenizer {
     /// Encodes `prompt` onto `out` with the runs `given` has the sampled ids of as
     /// those. Returns the token offset each segment starts at, and the end's; for one
     /// that starts inside a run, the run's (a generated span starts and ends at a
-    /// control token). `None` at `limit`.
+    /// control token, or ends with the prompt). `None` at `limit`.
     fn encode_given(
         &self,
         prompt: &Qwen4Prompt,
@@ -637,11 +663,17 @@ pub fn tool_schemas(tools: Option<&Json>) -> Result<ToolSchemas, ChatError> {
     )?)))
 }
 
-/// Renders a conversation as the reference's `encode` does.
+/// Renders a conversation as the reference's `encode` does; a continuation ends inside
+/// the last message (module docs).
 pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt, ChatError> {
     let effort = options.effort()?;
     let messages = normalize_messages(&input.messages, options.preserve_thinking != Some(false))?;
     let tools = normalize_tools(input.tools.as_ref())?;
+    let continued = match options.continue_final_message {
+        None => None,
+        Some(field) => Some(ContinuedMessage::of(&messages, field, effort)?),
+    };
+    let closed = messages.len() - usize::from(continued.is_some());
     let mut prompt = Qwen4Prompt {
         text: String::new(),
         segments: Vec::new(),
@@ -659,7 +691,7 @@ pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt,
     }
     prompt.scaffolding(&format!("{IM_END}\n"));
 
-    for (i, m) in messages.iter().enumerate() {
+    for (i, m) in messages[..closed].iter().enumerate() {
         let at = format!("messages[{i}]");
         match m.role {
             "system" | "user" => {
@@ -680,7 +712,9 @@ pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt,
         }
     }
 
-    if options.add_generation_prompt {
+    if let Some(message) = continued {
+        message.render(&mut prompt, effort.thinks());
+    } else if options.add_generation_prompt {
         prompt.scaffolding(&format!("{IM_START}assistant\n"));
         prompt.scaffolding(THINK_START);
         if effort == ReasoningEffort::Off {
@@ -790,6 +824,63 @@ fn reasoning_text(reasoning: Option<&Json>, at: &str) -> Result<String, ChatErro
         }
         Some(other) => json::dumps_default(other),
     })
+}
+
+/// The message a continuation ends the prompt in.
+struct ContinuedMessage {
+    reasoning: String,
+    /// `None` where the reasoning is what is continued.
+    content: Option<Vec<String>>,
+}
+
+impl ContinuedMessage {
+    /// The last of `messages`, where a generation under `effort` cut off in `field` could
+    /// have left it.
+    fn of(
+        messages: &[Message<'_>],
+        field: ContinueField,
+        effort: ReasoningEffort,
+    ) -> Result<ContinuedMessage, ChatError> {
+        let refuse = |why: &str| Err(invalid(format!("continue_final_message: {why}")));
+        let Some(m) = messages.last().filter(|m| m.role == "assistant") else {
+            return refuse("the last message must be an assistant's");
+        };
+        if m.get("tool_calls").is_some_and(truthy) {
+            return refuse("a message with tool calls is not continued");
+        }
+        let at = format!("messages[{}]", messages.len() - 1);
+        let reasoning = reasoning_text(m.reasoning, &at)?;
+        let content = content_parts(m.get("content"), &at)?;
+        let content = match field {
+            ContinueField::Content => Some(content),
+            ContinueField::ReasoningContent => {
+                if !effort.thinks() || content.iter().any(|part| !part.is_empty()) {
+                    return refuse(
+                        "continuing the reasoning needs an effort that reasons and no content",
+                    );
+                }
+                None
+            }
+        };
+        Ok(ContinuedMessage { reasoning, content })
+    }
+
+    fn render(&self, prompt: &mut Qwen4Prompt, thinks: bool) {
+        prompt.scaffolding(&format!("{IM_START}assistant\n"));
+        prompt.scaffolding(THINK_START);
+        let mut from = prompt.segments.len();
+        prompt.data(&self.reasoning);
+        if let Some(content) = &self.content {
+            prompt.scaffolding(THINK_END);
+            if !thinks {
+                from = prompt.segments.len();
+            }
+            for part in content {
+                prompt.data(part);
+            }
+        }
+        prompt.generated.push(from..prompt.segments.len());
+    }
 }
 
 fn render_assistant(
