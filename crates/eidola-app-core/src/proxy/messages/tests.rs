@@ -131,12 +131,77 @@ fn a_conversation_is_its_blocks_in_order() {
             {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{\"q\":1.5}"},
             {"type": "function_call", "call_id": "c2", "name": "g", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "c1", "output": "r"},
-            {"type": "function_call_output", "call_id": "c2", "output": "Error"},
+            {"type": "function_call_output", "call_id": "c2", "output": "[This tool call failed.]"},
             {"type": "message", "role": "user", "content": "go on"},
             {"type": "message", "role": "assistant", "content": "Done.", "phase": "final_answer"},
             {"type": "message", "role": "user", "content": "ok"},
         ])
     );
+}
+
+/// **A failed call never reads as one that worked**, whatever it printed.
+#[test]
+fn a_failed_result_says_so_before_its_text() {
+    let output = |result: Value| {
+        let mut block = json!({"type": "tool_result", "tool_use_id": "c"});
+        block
+            .as_object_mut()
+            .unwrap()
+            .extend(result.as_object().unwrap().clone());
+        let request = read_ok(&with(
+            "messages",
+            json!([{"role": "user", "content": [block]}]),
+        ));
+        assert_eq!(left_out(&request), None);
+        serde_json::to_value(&request.input[0]).unwrap()["output"].clone()
+    };
+    let parts = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
+    for (content, failed) in [
+        (
+            json!("3 passed"),
+            json!("[This tool call failed.]\n3 passed"),
+        ),
+        (
+            json!("Error: no"),
+            json!("[This tool call failed.]\nError: no"),
+        ),
+        (
+            parts.clone(),
+            json!([{"type": "text", "text": "[This tool call failed.]\na"}, {"type": "text", "text": "b"}]),
+        ),
+        (json!([]), json!("[This tool call failed.]")),
+    ] {
+        assert_eq!(
+            output(json!({"content": content, "is_error": true})),
+            failed
+        );
+        let worked = output(json!({"content": content}));
+        assert_eq!(
+            output(json!({"content": content, "is_error": false})),
+            worked
+        );
+        assert!(!worked.to_string().contains("failed"), "{worked}");
+    }
+}
+
+/// Messages of one role in a row are one turn, as the API has it, so text is
+/// said before a call whichever message the call is in.
+#[test]
+fn an_assistants_messages_in_a_row_are_one_turn() {
+    let text = json!({"type": "text", "text": "Looking."});
+    let call = json!({"type": "tool_use", "id": "c", "name": "f", "input": {}});
+    let asked = |turn: &[Value]| {
+        let mut messages = vec![json!({"role": "user", "content": "q"})];
+        messages.extend(
+            turn.iter()
+                .map(|content| json!({"role": "assistant", "content": content})),
+        );
+        messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "r"}]}));
+        items(&with("messages", json!(messages)))
+    };
+    let one = asked(&[json!([text, call])]);
+    assert_eq!(one[1]["phase"], "commentary");
+    assert_eq!(asked(&[json!([text]), json!([call])]), one);
 }
 
 /// The same system prompt is one item however it is cut and marked.

@@ -256,6 +256,48 @@ fn a_second_turn_declares_the_answer_before_it() {
     }
 }
 
+/// **The turn after a failed tool hits the cache past it**: what the model is
+/// told of the failure is the same in every turn.
+#[test]
+fn a_failed_tool_is_told_alike_in_every_turn() {
+    run(|| {
+        let answers = vec![tool_turn(r#"{"q":"a"}"#), tool_turn(r#"{"q":"b"}"#)];
+        let (mock, core, _dir) = core_for(scripted(answers, true));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let headers = in_session(&key);
+        let extra = json!({"tools": [{"name": "look", "input_schema": {"type": "object"}}]});
+        let mut messages = vec![json!({"role": "user", "content": long_prompt("one")})];
+        let mut before = 0;
+        for turn in 0..3 {
+            let answer = message(&core, &headers, &body(json!(messages), extra.clone()));
+            let sent = mock.items_bodies().pop().unwrap();
+            if turn > 0 {
+                let told = sent["input"].as_array().unwrap().last().unwrap()["output"].clone();
+                assert_eq!(told, "[This tool call failed.]\n3 passed");
+                let declared = sent["cached_prefix"]["cached_tokens"].as_u64().unwrap();
+                assert!(declared + 256 > before + 1_300, "{declared} of {before}");
+            }
+            before = ["input_tokens", "cache_read_input_tokens"]
+                .iter()
+                .map(|count| answer["usage"][count].as_u64().unwrap())
+                .sum();
+            messages.push(json!({"role": "assistant", "content": answer["content"]}));
+            messages.push(json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": "3 passed", "is_error": true},
+            ]}));
+        }
+        let bodies = mock.items_bodies();
+        let first = bodies[1]["input"].as_array().unwrap();
+        let second = bodies[2]["input"].as_array().unwrap();
+        assert_eq!(second[..first.len()], first[..]);
+        assert_eq!(mock.declaration_mismatches(), 0);
+        assert_eq!(mock.declared_refusals(), 0);
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
 /// A request that names no session is cached only where its key says, and two
 /// sessions are two caches.
 #[test]

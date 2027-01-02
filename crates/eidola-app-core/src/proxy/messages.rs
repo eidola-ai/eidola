@@ -22,9 +22,12 @@
 //! - `system`, and the `system` messages that open the conversation, are one
 //!   system message; a later one stays where it is.
 //! - The API has no place for a message's [`Phase`], so it is worked out by the
-//!   rule an engine gives one by ([`place_phases`]).
+//!   rule an engine gives one by ([`place_phases`]). An assistant's messages in a
+//!   row are one turn, as the API has it.
 //! - A last assistant message is continued, and the answer is what is new.
 //! - An image or a file becomes a note in its place ([`Unseen`]).
+//! - A `tool_result` whose `is_error` is true says so in a line ahead of its text
+//!   ([`FAILED`]).
 //! - A tool that says `defer_loading` is offered from where the conversation
 //!   brings it up: in a `tool_result`'s `tool_reference` or a system message's
 //!   `tool_addition`.
@@ -259,6 +262,10 @@ fn place_phases(items: &mut [Item]) {
 
 const NOT_THE_CALLERS: &str = "this proxy runs no tools of its own, and offers a model only \
                                those the caller runs: leave it out";
+/// The line ahead of a result whose `is_error` is true, which the model is told
+/// no other way. **The same text every time**, whatever the result says: it is
+/// part of the prompt, so the turns after it find the same prefix.
+const FAILED: &str = "[This tool call failed.]";
 const NO_SUCH_BLOCK: &str = "this proxy has no such content block: leave it out";
 
 /// The name of a tool a `tool_reference` refers to: `tool_name` in a result,
@@ -362,15 +369,19 @@ impl Reading<Draft> {
             };
             said(self, &mut parts);
             self.unknown(&at, result, &["type", "tool_use_id", "content", "is_error"]);
-            let output = match result.get("content") {
+            let mut output = match result.get("content") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(content) => self.parts(&format!("{at}.content"), content)?,
             };
-            let output = match (output.is_empty(), result.get("is_error")) {
-                // What failed without saying so.
-                (true, Some(Value::Bool(true))) => Content::Text("Error".into()),
-                (true, _) => Content::Text(String::new()),
-                (false, _) => content_of(output),
+            if result.get("is_error") == Some(&Value::Bool(true)) {
+                match output.first_mut() {
+                    Some(first) => first.text.insert_str(0, &format!("{FAILED}\n")),
+                    None => output.push(part(FAILED.into())),
+                }
+            }
+            let output = match output.is_empty() {
+                true => Content::Text(String::new()),
+                false => content_of(output),
             };
             let item = Item::FunctionCallOutput {
                 call_id: text(&at, result, "tool_use_id")?,
