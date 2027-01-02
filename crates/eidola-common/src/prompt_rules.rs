@@ -82,19 +82,6 @@ impl PromptFormat {
         }
     }
 
-    /// Whether a client's first request for an answer asks for less than the
-    /// model's whole output limit, to hold less credit, and continues the
-    /// answer when that cuts it short. A format that does not must be asked
-    /// for the whole limit at once, and so must one that continues no message
-    /// ([`Self::continues_messages`]): its answers would end there.
-    ///
-    /// A client's rule, which nothing renders by. Separate from whether an
-    /// answer can be continued: one asked for whole is still continued where
-    /// it was cut off sooner.
-    pub const fn starts_below_output_limit(self) -> bool {
-        matches!(self, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41)
-    }
-
     /// Whether a request may end with an unfinished item
     /// ([`crate::items::Item::Unfinished`]) in this format, and so whether a
     /// node gives one out. [`check`] refuses one in every other format: in the
@@ -1139,16 +1126,6 @@ mod tests {
             );
             assert_eq!(continued, Ok(()), "{format:?}");
             assert!(format.continues_messages(), "{format:?}");
-        }
-    }
-
-    /// An answer begun below the limit has to be one that can go on past it.
-    #[test]
-    fn only_a_format_that_continues_starts_below_its_limit() {
-        for format in PromptFormat::ALL {
-            let low = matches!(format, PromptFormat::MimoV26 | PromptFormat::DeepSeekV41);
-            assert_eq!(format.starts_below_output_limit(), low, "{format:?}");
-            assert!(!low || format.continues_messages(), "{format:?}");
         }
     }
 

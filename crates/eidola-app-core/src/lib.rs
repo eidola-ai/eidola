@@ -2245,7 +2245,7 @@ pub struct SpendTrailEntry {
 ///
 /// **The ceiling a paid turn names is fitted to this size for everyone**: it
 /// is lowered until the hold fits or the lowest rung is reached
-/// ([`ladder_ceiling`], [`whole_limit_ceiling`]). It never reads the
+/// ([`whole_limit_ceiling`]). It never reads the
 /// account's own size, which would show the gateway something of the account.
 /// A request is paid when what the wallet holds, or one held credential
 /// drained beside one fresh credential, covers its hold, and refused
@@ -10872,15 +10872,8 @@ impl Inner {
             },
             None => prep.counted_prompt(pricing)?,
         };
-        // The declaration fixes the bound; the rung covers every rate
-        // schedule reachable within it. Every other turn asks for what is left
-        // of the whole limit, fitted by the same rule.
-        let generated = prep.answer.generated;
-        let max_completion_tokens = if prep.starts_below_output_limit() {
-            ladder_ceiling(prep.output_limit, prompt, &pricing, generated)
-        } else {
-            whole_limit_ceiling(prep.output_limit, prompt, &pricing, generated)
-        };
+        let max_completion_tokens =
+            whole_limit_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated);
         // Validate the final projected request (messages, effective tools,
         // flags and continuation) before asking for a local spend hold when
         // the Eidola route's catalog row names a known prompt format.
@@ -18203,8 +18196,8 @@ async fn attached_references(frame: &TurnFrame<'_>) -> Result<Vec<AttachedRefere
 /// ([`Inner::fund_round`]).
 struct Hold {
     /// The ceiling on the current request. Paid turns recalculate it each
-    /// round using [`ladder_ceiling`] or [`whole_limit_ceiling`]. Other routes
-    /// keep the model's declared limit.
+    /// round using [`whole_limit_ceiling`]. Other routes keep the model's
+    /// declared limit.
     max_completion_tokens: u32,
     /// The cached prefix the current round's request declares
     /// ([`TurnPrep::declarable_prefix`]), and is priced by; `None` for a
@@ -19548,27 +19541,6 @@ impl TurnPrep {
             .and_then(|t| u64::try_from(t).ok())
             .unwrap_or(0);
         u64::from(self.hold.max_completion_tokens).max(reported)
-    }
-
-    /// Whether this turn's requests offer the model any tool. A call cut off
-    /// at its ceiling can never be continued, in any format.
-    fn offers_tools(&self) -> bool {
-        !self.context.tool_schemas.is_empty()
-    }
-
-    /// Whether this turn's paid requests climb the ladder ([`ladder_ceiling`])
-    /// rather than ask for the whole limit ([`whole_limit_ceiling`]): its
-    /// model's format starts low, or is one this build does not know, and no
-    /// tool is offered. Apart from whether an answer cut off is continued
-    /// ([`Self::continues_automatically`]): one that asked for the whole limit
-    /// and was given a lower rung, for its price, is.
-    fn starts_below_output_limit(&self) -> bool {
-        use eidola_common::prompt_rules::PromptFormat;
-        !self.offers_tools()
-            && self
-                .route
-                .prompt_format()
-                .is_none_or(PromptFormat::starts_below_output_limit)
     }
 
     /// Only paid Eidola turns continue automatically. A direct engine gets the
@@ -21428,29 +21400,6 @@ mod charge_pricing_tests {
             chargeable_tokens: 4001,
         };
         assert_eq!(pricing.hold(long, 8192), 1000 + 4001 * 2 + 8192 * 8);
-        assert_eq!(
-            ladder_ceiling(
-                32768,
-                Prompt::Counted {
-                    chargeable_tokens: 4000
-                },
-                &pricing,
-                0
-            ),
-            8192
-        );
-        // 4001 * 1 cached credit exceeds 8192 * 0.25 output credits.
-        assert_eq!(
-            ladder_ceiling(
-                32768,
-                Prompt::Counted {
-                    chargeable_tokens: 4001
-                },
-                &pricing,
-                0
-            ),
-            16384
-        );
         for malformed in ["duplicate", "too_many", "inexact", "no_scale"] {
             let mut wire: serde_json::Value = serde_json::from_str(include_str!(
                 "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
@@ -21544,11 +21493,10 @@ mod charge_pricing_tests {
         let hold = estimate_charge_credits(&prompt, 65_536, pricing);
         assert_eq!(hold, FEE + 660_603 + 106_824);
         assert!(hold < DEFAULT_ALLOCATION_CREDITS as u128);
-        // Reading the window at the top tier's cached rate costs what 20,265
-        // output tokens do: the 32,768 rung covers it.
+        // So the whole limit is asked for even there.
         assert_eq!(
-            ladder_ceiling(65_536, counted_prompt(&pricing, &prompt), &pricing, 0),
-            32_768
+            whole_limit_ceiling(65_536, counted_prompt(&pricing, &prompt), &pricing, 0),
+            65_536
         );
         // A prompt within the window is held at its own bound.
         let short = messages("hello");
@@ -22685,9 +22633,8 @@ pub(crate) const FALLBACK_MAX_COMPLETION_TOKENS: u32 = 4096;
 /// apply — it clamps the request to what is left of its window, knowing the
 /// prompt's real token count, where this side has only the pricing contract's
 /// estimate, which is deliberately an over-count and would cut answers short
-/// exactly when a conversation is long. Paid turns use [`ladder_ceiling`]
-/// where their format starts low and no tool is offered, and
-/// [`whole_limit_ceiling`] otherwise ([`TurnPrep::starts_below_output_limit`]).
+/// exactly when a conversation is long. Paid turns fit it to what they may
+/// hold ([`whole_limit_ceiling`]).
 pub(crate) fn completion_ceiling(declared_max_output: Option<u64>, context_length: u64) -> u32 {
     let declared = declared_max_output.unwrap_or(u64::from(FALLBACK_MAX_COMPLETION_TOKENS));
     let ceiling = if context_length == 0 {
@@ -22698,7 +22645,7 @@ pub(crate) fn completion_ceiling(declared_max_output: Option<u64>, context_lengt
     u32::try_from(ceiling).unwrap_or(u32::MAX).max(1)
 }
 
-/// The lowest rung of the ceiling ladder ([`ladder_ceiling`]).
+/// The lowest rung of the ceiling ladder ([`whole_limit_ceiling`]).
 pub const FIRST_CEILING_RUNG: u64 = 8_192;
 
 /// The rungs of the ceiling ladder under a model's declared output limit
@@ -22716,61 +22663,19 @@ fn ceiling_rungs(limit: u64) -> Vec<u64> {
     rungs
 }
 
-/// The completion ceiling a request of a turn that starts below its model's
-/// output limit asks for
-/// ([`eidola_common::prompt_rules::PromptFormat::starts_below_output_limit`],
-/// and no tool is offered): a rung of a short public ladder, chosen by a pure function of the request (`prompt`, the pricing it
-/// states, and `generated`, the output its answer has already produced) and
-/// the model's published numbers (`limit`, its declared output limit within
-/// its window, and `pricing`, its published prices).
+/// The completion ceiling a paid request asks for: what is left of its model's
+/// declared output limit (`limit`, within its window) once its answer has
+/// produced `generated`. A request that would hold more than one standard token
+/// ([`DEFAULT_ALLOCATION_CREDITS`]) at that asks for the highest rung of a short
+/// public ladder that it can hold, and for the lowest whatever it holds: the
+/// funding checks answer for that. An answer cut off there is continued.
 ///
-/// - **Wanted**: the smallest rung that covers the price of reading the
-///   prompt bound at the cached rate (prompt rate when none is sold), at the
-///   completion rate of every reachable schedule, and is at least `generated`.
-///   Use the top rung when none qualifies.
-/// - **Fit**: while the request's hold at that rung exceeds one standard token
-///   ([`DEFAULT_ALLOCATION_CREDITS`]) and a lower rung exists, one rung lower.
-/// - Never more than `limit − generated` (and never zero).
-///
-/// So a continuation never re-reads more than the output it buys, and the
-/// ceiling on the wire says nothing the request does not: it reads no wallet,
-/// history or setting. A model priced per request, or one whose rates cannot
-/// be priced, asks for what remains of its whole limit: its hold does not
-/// depend on the ceiling.
-pub(crate) fn ladder_ceiling(
-    limit: u32,
-    prompt: eidola_common::pricing::Prompt,
-    pricing: &ChargePricing,
-    generated: u64,
-) -> u32 {
-    let limit = u64::from(limit);
-    let remaining = limit.saturating_sub(generated).max(1);
-    let ceiling = |rung: u64| u32::try_from(rung.min(remaining)).unwrap_or(u32::MAX);
-    let Some(schedule) = pricing.token_pricing() else {
-        return ceiling(remaining);
-    };
-    let rungs = ceiling_rungs(limit);
-    let wanted = rungs
-        .iter()
-        .position(|&rung| {
-            rung >= generated
-                && schedule.rates_within_bound(prompt).all(|rates| {
-                    let read = u128::from(prompt.token_limit())
-                        * u128::from(rates.cached_prompt.unwrap_or(rates.prompt));
-                    u128::from(rung) * u128::from(rates.completion) >= read
-                })
-        })
-        .unwrap_or(rungs.len() - 1);
-    let at = fitted_rung(&rungs, wanted, |rung| pricing.hold(prompt, ceiling(rung)));
-    ceiling(rungs[at])
-}
-
-/// Every other paid request asks for what is left of the declared limit once
-/// `generated` is produced: one in a format that starts there, and one that
-/// offers tools, since a call cut off partway is resumed in no format. If that
-/// would exceed one standard token, use the highest public rung that fits. As
-/// in [`ladder_ceiling`], leave an oversized minimum rung for the normal
-/// funding checks. Neither choice consults the wallet.
+/// The ceiling on the wire says nothing the request does not: it is a pure
+/// function of the request and the model's published numbers, and reads no
+/// wallet, history or setting. So a wallet that could pay for a lower ceiling
+/// and not for this one is refused. A model priced per request, or one whose
+/// rates cannot be priced, asks for all that is left: its hold does not depend
+/// on the ceiling.
 pub(crate) fn whole_limit_ceiling(
     limit: u32,
     prompt: eidola_common::pricing::Prompt,
@@ -23060,134 +22965,16 @@ mod ceiling_and_continuation_tests {
         assert_eq!(ceiling_rungs(0), [1]);
     }
 
-    /// The rung follows the price of re-reading the prompt, at the cached
-    /// rate where the model sells one and the prompt rate where it does not.
-    #[test]
-    fn the_rung_grows_with_what_the_prompt_costs_to_read() {
-        let cached = ChargePricing::per_token(SF, Some(SF / 4), SF);
-        let uncached = ChargePricing::per_token(SF, None, SF);
-        assert_eq!(ladder_ceiling(131_072, counted(1_000), &cached, 0), 8_192);
-        // 32,768 at a quarter reads as 8,192: the first rung still buys it.
-        assert_eq!(ladder_ceiling(131_072, counted(32_768), &cached, 0), 8_192);
-        assert_eq!(ladder_ceiling(131_072, counted(32_769), &cached, 0), 16_384);
-        assert_eq!(ladder_ceiling(131_072, counted(70_000), &cached, 0), 32_768);
-        assert_eq!(
-            ladder_ceiling(131_072, counted(8_193), &uncached, 0),
-            16_384
-        );
-        // A declared prompt is read as its whole limit, cached part and budget.
-        let declared = eidola_common::pricing::Prompt::Declared {
-            cached_tokens: 30_000,
-            new_tokens: 4_000,
-        };
-        assert_eq!(ladder_ceiling(131_072, declared, &cached, 0), 16_384);
-        // Past every rung, the top one.
-        assert_eq!(
-            ladder_ceiling(131_072, counted(200_000), &uncached, 0),
-            131_072
-        );
-        // Under a limit below the first rung there is one choice.
-        assert_eq!(ladder_ceiling(4_096, counted(100_000), &uncached, 0), 4_096);
-    }
-
-    /// The rung is at least what the answer has generated, and never more
-    /// than what remains of the model's limit.
-    #[test]
-    fn the_rung_follows_what_the_answer_has_generated_and_stops_at_the_limit() {
-        let pricing = ChargePricing::per_token(SF, Some(SF / 4), SF);
-        assert_eq!(ladder_ceiling(65_536, counted(100), &pricing, 8_192), 8_192);
-        assert_eq!(
-            ladder_ceiling(65_536, counted(100), &pricing, 8_193),
-            16_384
-        );
-        assert_eq!(
-            ladder_ceiling(65_536, counted(100), &pricing, 16_384),
-            16_384
-        );
-        assert_eq!(
-            ladder_ceiling(65_536, counted(100), &pricing, 32_768),
-            32_768
-        );
-        // What remains bounds the rung.
-        assert_eq!(
-            ladder_ceiling(40_000, counted(100), &pricing, 32_768),
-            7_232
-        );
-        assert_eq!(
-            ladder_ceiling(40_000, counted(100), &pricing, 24_576),
-            15_424
-        );
-        // Never zero, even past the limit.
-        assert_eq!(ladder_ceiling(40_000, counted(100), &pricing, 40_000), 1);
-    }
-
-    /// A rung whose hold passes one standard token steps down while a lower
-    /// rung exists; the first rung is kept whatever it holds.
-    #[test]
-    fn a_rung_that_would_hold_more_than_a_standard_token_steps_down() {
-        // 100 credits a token, both sides: a prompt of 9,000 reads at
-        // 900,000, which wants the second rung, held at 2,539,400.
-        let dear = ChargePricing::per_token(100 * SF, None, 100 * SF);
-        assert_eq!(ladder_ceiling(131_072, counted(9_000), &dear, 0), 8_192);
-        assert!(
-            dear.hold(counted(9_000), 8_192) > DEFAULT_ALLOCATION_CREDITS as u128,
-            "the lowest rung is kept even above a standard token"
-        );
-        // Ten credits a token: the second rung is wanted (a prompt reading at
-        // more than 81,920), and held at 1000 + 82,000 + 163,840, under a
-        // standard token, so it stays.
-        let mid = ChargePricing::per_token(10 * SF, None, 10 * SF);
-        assert_eq!(ladder_ceiling(131_072, counted(8_200), &mid, 0), 16_384);
-        // A prompt reading past the top rung at that price wants the top,
-        // whose hold passes a standard token; it steps down to the highest
-        // rung that fits.
-        let wanted_top = counted(200_000);
-        assert!(mid.hold(wanted_top, 8_192) > DEFAULT_ALLOCATION_CREDITS as u128);
-        assert_eq!(ladder_ceiling(131_072, wanted_top, &mid, 0), 8_192);
-        let fits = counted(50_000);
-        // 50,000 reads at 500,000: wants 65,536 (655,360), held at
-        // 1000 + 500,000 + 655,360 = 1,156,360; one lower, 32,768, holds
-        // 828,680.
-        assert_eq!(ladder_ceiling(131_072, fits, &mid, 0), 32_768);
-    }
-
-    /// A model priced per request holds the same whatever its ceiling, so it
-    /// asks for what remains of its limit; so does one that cannot be priced.
-    #[test]
-    fn a_flat_or_unpriceable_model_asks_for_what_remains() {
-        let flat = ChargePricing {
-            rates: Some(eidola_common::pricing::TokenPricing::flat(
-                eidola_common::pricing::TokenRates {
-                    prompt: SF,
-                    cached_prompt: None,
-                    completion: SF,
-                },
-            )),
-            per_request: Some((5, 1)),
-            context_length: u64::MAX,
-        };
-        assert_eq!(ladder_ceiling(131_072, counted(10), &flat, 0), 131_072);
-        assert_eq!(ladder_ceiling(131_072, counted(10), &flat, 1_072), 130_000);
-        let unpriced = ChargePricing {
-            rates: None,
-            per_request: None,
-            context_length: u64::MAX,
-        };
-        assert_eq!(ladder_ceiling(32_768, counted(10), &unpriced, 0), 32_768);
-    }
-
-    /// A turn that does not start below its model's limit asks for the whole of
-    /// it, where the ladder would start low and continue: on the shipped
+    /// A paid request asks for its model's whole limit: on the shipped
     /// Qwen3.8-27B row any prompt in its window holds under one standard
     /// token at 65,536, so every request asks for all of it. A hold past one
-    /// standard token steps down by the ladder's own fit, to the highest rung
-    /// that fits, keeping the lowest whatever it holds; a flat or unpriceable
-    /// model asks for its whole limit.
+    /// standard token steps down to the highest rung that fits, keeping the
+    /// lowest whatever it holds; a flat or unpriceable model asks for its
+    /// whole limit.
     #[test]
     fn a_whole_limit_is_asked_for_fitted_under_a_standard_token() {
         let mut qwen38 = ChargePricing::per_token(150_000, Some(37_500), 2_200_000);
         qwen38.context_length = 262_144;
-        assert_eq!(ladder_ceiling(65_536, counted(100), &qwen38, 0), 8_192);
         assert_eq!(
             whole_limit_ceiling(65_536, counted(100), &qwen38, 0),
             65_536
@@ -23208,7 +22995,6 @@ mod ceiling_and_continuation_tests {
         let mid = ChargePricing::per_token(10 * SF, None, 10 * SF);
         assert!(mid.hold(counted(100), 131_072) > DEFAULT_ALLOCATION_CREDITS as u128);
         assert_eq!(whole_limit_ceiling(131_072, counted(100), &mid, 0), 65_536);
-        assert_eq!(ladder_ceiling(131_072, counted(100), &mid, 0), 8_192);
         assert_eq!(
             whole_limit_ceiling(131_072, counted(50_000), &mid, 0),
             32_768
@@ -23217,6 +23003,10 @@ mod ceiling_and_continuation_tests {
         assert_eq!(
             whole_limit_ceiling(131_072, counted(9_000), &dear, 0),
             8_192
+        );
+        assert!(
+            dear.hold(counted(9_000), 8_192) > DEFAULT_ALLOCATION_CREDITS as u128,
+            "the lowest rung is kept even above a standard token"
         );
         // A limit at or under the first rung is its only rung.
         assert_eq!(whole_limit_ceiling(4_096, counted(100), &mid, 0), 4_096);
