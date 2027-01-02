@@ -2,7 +2,7 @@
 
     uv run python make_synthetic.py [--out <dir>]
 
-For each format writes `config.json`, `model.safetensors` and `drafter/`
+For each size writes `config.json`, `model.safetensors` and `drafter/`
 (seeded random weights in the checkpoint's storage formats,
 `muse_golden/synthetic.py`) and `golden.safetensors`: the released model code's
 outputs, and the rebuilt drafter's, with the unspecified operations pinned
@@ -61,14 +61,14 @@ def planted(model, run: dict, tokens: list[int], fmt: str) -> None:
         assert down.input_scale is not None and min(seen.values()) > 0, seen
 
 
-def draft(golden: dict, name: str, model, drafter, run: dict, n: int, anchor: int | None = None) -> bool:
+def draft(golden: dict, name: str, model, drafter, run: dict, n: int, drafts: int, anchor: int | None = None) -> bool:
     """The drafter after the target ran `n` positions, from `anchor` or the
     target's best token. Whether the tied tokens
     are among a row's candidates."""
     taps = torch.cat([run["streams"][i][:n] for i in synthetic.TAPS], dim=-1)
     context = drafter.context(taps)
     anchor = reference.argmax(run["logits"][n - 1]) if anchor is None else anchor
-    d = drafter.block(anchor, context, synthetic.DRAFTS)
+    d = drafter.block(anchor, context, drafts)
     for i, (k, v) in enumerate(context):
         golden[f"{name}.context.{i}.keys"] = st.entry(k.transpose(0, 1).flatten(1).contiguous())
         golden[f"{name}.context.{i}.values"] = st.entry(v.transpose(0, 1).flatten(1).contiguous())
@@ -84,12 +84,12 @@ def draft(golden: dict, name: str, model, drafter, run: dict, n: int, anchor: in
     return any(set(p) <= set(row) for row in d["candidates"].tolist() for p in pairs)
 
 
-def make(out: Path, fmt: str) -> None:
+def make(out: Path, size: synthetic.Size) -> None:
     (out / "drafter").mkdir(parents=True, exist_ok=True)
-    dump(out / "config.json", synthetic.config(fmt))
-    dump(out / "drafter" / "config.json", synthetic.drafter_config(fmt))
-    st.write_file(out / "model.safetensors", synthetic.weights(fmt))
-    st.write_file(out / "drafter" / "model.safetensors", synthetic.drafter_weights(fmt))
+    dump(out / "config.json", synthetic.config(size))
+    dump(out / "drafter" / "config.json", synthetic.drafter_config(size))
+    st.write_file(out / "model.safetensors", synthetic.weights(size))
+    st.write_file(out / "drafter" / "model.safetensors", synthetic.drafter_weights(size))
     model = reference.load(out)
     drafter = reference.load_drafter(out / "drafter", model)
     tokens = synthetic.tokens()
@@ -97,18 +97,18 @@ def make(out: Path, fmt: str) -> None:
     step = reference.run(model, tokens, [1] * len(tokens))
     same = torch.equal(one["logits"], step["logits"]) and all(map(torch.equal, one["streams"], step["streams"]))
     assert same, "the model code's one-token calls differ from its one call"
-    planted(model, one, tokens, fmt)
+    planted(model, one, tokens, size.fmt)
     golden = {"tokens": i32(tokens), "logits": st.entry(one["logits"]), "normed": st.entry(one["normed"])}
     for i, s in enumerate(one["streams"]):
         golden[f"stream.{i}"] = st.entry(s)
         # One call's cache: a windowed layer keeps the last `window - 1` positions.
         golden[f"cache.{i}.keys"], golden[f"cache.{i}.values"] = map(st.entry, reference.cached(one["cache"], i))
     tied = [
-        draft(golden, "draft", model, drafter, one, len(tokens)),
-        draft(golden, "short", model, drafter, one, synthetic.SHORT),
+        draft(golden, "draft", model, drafter, one, len(tokens), size.block - 1),
+        draft(golden, "short", model, drafter, one, synthetic.SHORT, size.block - 1),
     ]
     at = tokens.index(synthetic.IMAGE_TOKEN)
-    draft(golden, "placeholder", model, drafter, one, at, synthetic.IMAGE_TOKEN)
+    draft(golden, "placeholder", model, drafter, one, at, size.block - 1, synthetic.IMAGE_TOKEN)
     assert any(tied), "no tie among the candidates"
     st.write_file(out / "golden.safetensors", golden)
 
@@ -119,9 +119,9 @@ def main() -> None:
     a = ap.parse_args()
     torch.set_num_threads(1)
     pinned_ops.install()
-    for name, fmt in synthetic.FORMATS.items():
+    for name, size in synthetic.SIZES.items():
         print(name)
-        make(a.out / name, fmt)
+        make(a.out / name, size)
         for file in sorted((a.out / name).rglob("*")):
             if file.is_file():
                 data = file.read_bytes()

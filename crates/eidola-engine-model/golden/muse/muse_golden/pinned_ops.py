@@ -207,10 +207,12 @@ def silu(x, inplace=False):
 
 @_in_parts
 def tanh(x):
-    """`(1 - e) / (1 + e)` with `e = exp(-2|x|)`, and `x`'s sign."""
+    """`(1 - e) / (1 + e)` with `e = exp(-2|x|)`, and `x`'s sign; `x` itself
+    under 2^-12, where that is its rounded value."""
     x64 = x.to(F64)
     e = det_exp(-2.0 * x64.abs())
-    return _float_out(torch.copysign((1.0 - e) / (1.0 + e), x64), x)
+    y = torch.copysign((1.0 - e) / (1.0 + e), x64)
+    return _float_out(torch.where(x64.abs() < 2.0**-12, x64, y), x)
 
 
 def sqrt32(x: torch.Tensor) -> torch.Tensor:
@@ -460,6 +462,8 @@ def self_test() -> None:
     t = tanh(v.float())
     err = (t.to(F64) - v.to(F64).tanh()).abs()
     assert bool((err <= 1e-7).all()) and torch.equal(torch.signbit(t), torch.signbit(v)), "tanh"
+    small = v[v.abs() < 2.0**-11]
+    assert torch.equal(tanh(small.float()).to(BF16), small.to(F64).tanh().to(F32).to(BF16)), "tanh of a small value"
 
 
 def check_environment() -> None:

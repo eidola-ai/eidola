@@ -1,8 +1,8 @@
 //! The Muse reference forward and drafter against the committed synthetic
-//! fixtures (`tests/fixtures/muse_tiny`, NVFP4, and `muse_tiny_bf16`), whose
-//! goldens are Transformers' `muse_glimmer` model code, and a rebuild of
-//! vLLM's DFlash-2 drafter, run with their unspecified operations pinned (see
-//! `golden/muse/README.md`). Every comparison is exact.
+//! fixtures (`tests/fixtures/muse_tiny` and `muse_tiny_d128`, NVFP4, and
+//! `muse_tiny_bf16`), whose goldens are Transformers' `muse_glimmer` model
+//! code, and a rebuild of vLLM's DFlash-2 drafter, run with their unspecified
+//! operations pinned (see `golden/muse/README.md`). Every comparison is exact.
 
 use std::path::PathBuf;
 
@@ -13,8 +13,9 @@ use eidola_engine_model::muse::{
 };
 use eidola_engine_model::tensor::Matrix;
 
-const FIXTURES: [(&str, WeightFormat); 2] = [
+const FIXTURES: [(&str, WeightFormat); 3] = [
     ("muse_tiny", WeightFormat::Nvfp4),
+    ("muse_tiny_d128", WeightFormat::Nvfp4),
     ("muse_tiny_bf16", WeightFormat::Bf16),
 ];
 
@@ -52,6 +53,11 @@ impl Fixture {
     fn ids(&self, name: &str) -> Vec<u32> {
         let v = self.golden.get(name).unwrap().to_i64(name).unwrap();
         v.into_iter().map(|t| t as u32).collect()
+    }
+
+    /// The drafts of a whole block.
+    fn most(&self) -> usize {
+        self.drafter.config().block_size - 1
     }
 
     /// Bit equality, reporting the first differing element.
@@ -221,7 +227,7 @@ fn the_drafter_matches_the_reference_exactly() {
             let vocab = f.model.config().vocab_size as u32;
             let d = f
                 .drafter
-                .draft(&f.model, &context, anchor, 7, vocab)
+                .draft(&f.model, &context, anchor, f.most(), vocab)
                 .unwrap();
             f.same(&format!("{name}.normed"), &d.normed.data);
             assert_eq!(d.candidates.concat(), f.ids(&format!("{name}.candidates")));
@@ -263,7 +269,7 @@ fn candidates_are_the_best_emittable_ids() {
         let anchor = f.ids("draft.anchor")[0];
         let draft = |emittable| {
             (f.drafter)
-                .draft(&f.model, &context, anchor, 7, emittable)
+                .draft(&f.model, &context, anchor, f.most(), emittable)
                 .unwrap()
         };
         let whole = draft(f.model.config().vocab_size as u32);
@@ -275,7 +281,8 @@ fn candidates_are_the_best_emittable_ids() {
             let row = &logits.row(r)[..limit as usize];
             let mut ids: Vec<u32> = (0..limit).collect();
             ids.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
-            assert_eq!(got[..], ids[..4], "{} row {r}", f.name);
+            assert_eq!(got[..], ids[..got.len()], "{} row {r}", f.name);
+            assert_eq!(got.len(), f.drafter.config().top_k);
         }
         assert_ne!(d.candidates, whole.candidates);
         assert!(d.drafts.iter().all(|&t| t < limit));
@@ -314,6 +321,19 @@ fn a_cache_of_the_wrong_length_is_refused_and_nothing_changes() {
         assert!(run.is_err());
         assert!(given == before, "a refused call changed its state");
     }
+    // The attention block alone refuses them too, and a position no cache can reach.
+    let (c, w) = (f.model.config(), &f.model.weights.layers[0].attention);
+    let x = Matrix::zeros(1, c.hidden_size);
+    let refused = |cache: &KvCache, start: usize| {
+        let mut given = cache.clone();
+        let run = (f.model).attention(w, c.layers[0].kind, &mut given, &x, start);
+        run.is_err() && given == *cache
+    };
+    for layers in broken(&state.layers[..1]) {
+        assert!(refused(&layers[0], state.position));
+    }
+    let wraps = usize::MAX / c.attention.kv_width() + 1;
+    assert!(refused(&KvCache::default(), wraps));
     let taps = f.drafter.config().target_layers.iter();
     let taps: Vec<Matrix> = taps.map(|&l| out.streams[l].select_rows(&[0])).collect();
     let v = f.model.config().vocab_size as u32;
