@@ -18,4 +18,4 @@ pub mod template;
 
 pub use crate::reasoning;
 pub use crate::tool_call::xml as tool_call;
-pub use template::{ChatTemplate, RenderOptions, TemplateKind};
+pub use template::{ChatTemplate, ContinuedPrompt, RenderOptions, TemplateKind};

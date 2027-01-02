@@ -10873,10 +10873,10 @@ impl Inner {
             None => prep.counted_prompt(pricing)?,
         };
         // The declaration fixes the bound; the rung covers every rate
-        // schedule reachable within it. A turn whose answers might not be
-        // continued asks for the whole limit, fitted by the same rule.
+        // schedule reachable within it. Every other turn asks for what is left
+        // of the whole limit, fitted by the same rule.
         let generated = prep.answer.generated;
-        let max_completion_tokens = if prep.continues_automatically() && !prep.offers_tools() {
+        let max_completion_tokens = if prep.starts_below_output_limit() {
             ladder_ceiling(prep.output_limit, prompt, &pricing, generated)
         } else {
             whole_limit_ceiling(prep.output_limit, prompt, &pricing, generated)
@@ -19259,11 +19259,12 @@ impl TurnPrep {
     fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
         // A continuation carries the setting its answer began under: MiMo's
         // template renders none on a continuation (its prompt ends inside the
-        // final message), while DeepSeek's encoder still picks the generation
-        // header by it. Either node refuses one that turns reasoning off while
-        // the reasoning is what is continued. An answer begun with reasoning
-        // off should have none to continue; where a server gave some anyway,
-        // its continuation is sent without a setting.
+        // final message), while DeepSeek's and the Qwen formats still pick the
+        // generation header by it, and Qwen3.8 and Qwen4 write it in the system
+        // turn. Each node refuses one that turns reasoning off while the
+        // reasoning is what is continued. An answer begun with reasoning off
+        // should have none to continue; where a server gave some anyway, its
+        // continuation is sent without a setting.
         let continues_reasoning = self.context.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
@@ -19549,24 +19550,31 @@ impl TurnPrep {
         u64::from(self.hold.max_completion_tokens).max(reported)
     }
 
-    /// A known format must allow the request that would resume the answer.
-    /// With older catalogs or unknown formats, defer to the engine's verdict.
-    fn format_allows_continuation(&self) -> bool {
-        self.route
-            .prompt_format()
-            .is_none_or(eidola_common::prompt_rules::PromptFormat::continues_messages)
-    }
-
     /// Whether this turn's requests offer the model any tool. A call cut off
     /// at its ceiling can never be continued, in any format.
     fn offers_tools(&self) -> bool {
         !self.context.tool_schemas.is_empty()
     }
 
+    /// Whether this turn's paid requests climb the ladder ([`ladder_ceiling`])
+    /// rather than ask for the whole limit ([`whole_limit_ceiling`]): its
+    /// model's format starts low, or is one this build does not know, and no
+    /// tool is offered. Apart from whether an answer cut off is continued
+    /// ([`Self::continues_automatically`]): one that asked for the whole limit
+    /// and was given a lower rung, for its price, is.
+    fn starts_below_output_limit(&self) -> bool {
+        use eidola_common::prompt_rules::PromptFormat;
+        !self.offers_tools()
+            && self
+                .route
+                .prompt_format()
+                .is_none_or(PromptFormat::starts_below_output_limit)
+    }
+
     /// Only paid Eidola turns continue automatically. A direct engine gets the
     /// whole limit up front and can still offer manual continuation.
     fn continues_automatically(&self) -> bool {
-        self.route.upstream.pricing().is_some() && self.format_allows_continuation()
+        self.route.upstream.pricing().is_some()
     }
 
     /// Whether an answer that just stopped at its ceiling, exactly
@@ -20307,14 +20315,7 @@ impl TurnPrep {
                         .pricing()
                         .map(|_| (answer.credits + this_credits) as i64),
                     ending: if truncated {
-                        db::Ending::Truncated {
-                            // Never offer a continuation that paid prompt
-                            // preflight would refuse. Direct engines decide
-                            // for themselves.
-                            resumable: resumable
-                                && (self.route.upstream.pricing().is_none()
-                                    || self.format_allows_continuation()),
-                        }
+                        db::Ending::Truncated { resumable }
                     } else {
                         db::Ending::Finished
                     },
@@ -22685,8 +22686,8 @@ pub(crate) const FALLBACK_MAX_COMPLETION_TOKENS: u32 = 4096;
 /// prompt's real token count, where this side has only the pricing contract's
 /// estimate, which is deliberately an over-count and would cut answers short
 /// exactly when a conversation is long. Paid turns use [`ladder_ceiling`]
-/// where an answer can be continued and [`whole_limit_ceiling`] where it might
-/// not be: on formats known to reject a continuation, and with tools offered.
+/// where their format starts low and no tool is offered, and
+/// [`whole_limit_ceiling`] otherwise ([`TurnPrep::starts_below_output_limit`]).
 pub(crate) fn completion_ceiling(declared_max_output: Option<u64>, context_length: u64) -> u32 {
     let declared = declared_max_output.unwrap_or(u64::from(FALLBACK_MAX_COMPLETION_TOKENS));
     let ceiling = if context_length == 0 {
@@ -22715,9 +22716,10 @@ fn ceiling_rungs(limit: u64) -> Vec<u64> {
     rungs
 }
 
-/// The completion ceiling a request of a turn that continues its answers
-/// automatically, and offers no tool, asks for: a rung of a short public
-/// ladder, chosen by a pure function of the request (`prompt`, the pricing it
+/// The completion ceiling a request of a turn that starts below its model's
+/// output limit asks for
+/// ([`eidola_common::prompt_rules::PromptFormat::starts_below_output_limit`],
+/// and no tool is offered): a rung of a short public ladder, chosen by a pure function of the request (`prompt`, the pricing it
 /// states, and `generated`, the output its answer has already produced) and
 /// the model's published numbers (`limit`, its declared output limit within
 /// its window, and `pricing`, its published prices).
@@ -22763,13 +22765,12 @@ pub(crate) fn ladder_ceiling(
     ceiling(rungs[at])
 }
 
-/// A request whose answer might not be resumable asks for what is left of the
-/// declared limit once `generated` is produced: one in a format known not to
-/// resume an answer, and one that offers tools, since a call cut off partway is
-/// resumed in no format. If that would exceed one standard token, use the
-/// highest public rung that fits. As in [`ladder_ceiling`], leave an oversized
-/// minimum rung for the normal funding checks. Neither choice consults the
-/// wallet.
+/// Every other paid request asks for what is left of the declared limit once
+/// `generated` is produced: one in a format that starts there, and one that
+/// offers tools, since a call cut off partway is resumed in no format. If that
+/// would exceed one standard token, use the highest public rung that fits. As
+/// in [`ladder_ceiling`], leave an oversized minimum rung for the normal
+/// funding checks. Neither choice consults the wallet.
 pub(crate) fn whole_limit_ceiling(
     limit: u32,
     prompt: eidola_common::pricing::Prompt,
@@ -23175,15 +23176,15 @@ mod ceiling_and_continuation_tests {
         assert_eq!(ladder_ceiling(32_768, counted(10), &unpriced, 0), 32_768);
     }
 
-    /// A turn whose answers cannot be continued asks for its whole declared
-    /// limit, where the ladder would start low and continue: on the shipped
+    /// A turn that does not start below its model's limit asks for the whole of
+    /// it, where the ladder would start low and continue: on the shipped
     /// Qwen3.8-27B row any prompt in its window holds under one standard
     /// token at 65,536, so every request asks for all of it. A hold past one
     /// standard token steps down by the ladder's own fit, to the highest rung
     /// that fits, keeping the lowest whatever it holds; a flat or unpriceable
     /// model asks for its whole limit.
     #[test]
-    fn a_turn_that_cannot_continue_asks_for_its_whole_limit_fitted_under_a_standard_token() {
+    fn a_whole_limit_is_asked_for_fitted_under_a_standard_token() {
         let mut qwen38 = ChargePricing::per_token(150_000, Some(37_500), 2_200_000);
         qwen38.context_length = 262_144;
         assert_eq!(ladder_ceiling(65_536, counted(100), &qwen38, 0), 8_192);
@@ -28799,12 +28800,11 @@ mod tests {
             );
         }
 
-        // Continuation: accepted on MiMo-V2.6 and DeepSeek-V4.1, refused on
-        // the Qwen formats; turning off reasoning while continuing reasoning is
-        // refused on both that accept one.
+        // Continuation: accepted on every format, where it does not turn off
+        // the reasoning it continues.
         let begun = json!({"type": "reasoning", "content": "thought", "status": "incomplete"});
         let continued = build(json!([says("user", "hi"), begun]), Value::Null);
-        for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
+        for format in PromptFormat::ALL {
             assert!(
                 preflight_eidola_prompt(format, &continued).is_ok(),
                 "{format:?}"
@@ -28817,15 +28817,6 @@ mod tests {
                 err.to_string().contains("reasoning_effort"),
                 "{format:?}: {err}"
             );
-        }
-        for format in [
-            PromptFormat::Qwen35,
-            PromptFormat::Qwen38,
-            PromptFormat::Qwen4,
-        ] {
-            let err =
-                preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
-            assert!(err.to_string().contains("status"), "{format:?}: {err}");
         }
         // No format goes on from an unfinished item yet.
         let raw = json!({"type": "unfinished", "content": "<tool_call>"});

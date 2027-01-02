@@ -40,6 +40,14 @@
 //! output inside an id, a control token's name included: the bytes before it
 //! are text where the parser is ([`OutputParser::push_text_bytes`]), as a
 //! parser of decoded text reads a partial tag.
+//!
+//! An output cut off at its limit can be continued where the texts given out,
+//! sent back open-ended
+//! ([`EncodeOptions::continue_final_message`](super::EncodeOptions::continue_final_message)),
+//! are what was read ([`OutputParser::resumes_exactly`]). The output of a
+//! continued message is read from the field its prompt ends in: by a parser
+//! that thinks when that is the reasoning, and by one that does not when it is
+//! the content.
 
 use crate::args::{ToolSchemas, arguments_object};
 use crate::error::ChatError;
@@ -264,6 +272,13 @@ pub struct OutputParser {
     tools: Option<ToolSchemas>,
     ids: Box<dyn CallIdSource>,
     calls: usize,
+    /// Every id read was ordinary, but for the `</think>` that ended the
+    /// reasoning: the texts alone say what they were.
+    plain: bool,
+    /// Something was read in the current state.
+    begun: bool,
+    /// [`OutputParser::resumes_exactly`].
+    resumes: bool,
 }
 
 impl std::fmt::Debug for OutputParser {
@@ -276,8 +291,10 @@ impl std::fmt::Debug for OutputParser {
 }
 
 impl OutputParser {
-    /// A parser for the output of a prompt rendered with effort `thinks`
-    /// ([`super::ReasoningEffort::thinks`]); `tools` are the request's
+    /// A parser for the output of a prompt that leaves the reasoning open when
+    /// `thinks`: one rendered with an effort that does
+    /// ([`super::ReasoningEffort::thinks`]), unless it continues a message's
+    /// content. `tools` are the request's
     /// ([`super::tool_schemas`]), `None` (or empty) when calls are not
     /// parsed.
     pub fn new(
@@ -301,6 +318,9 @@ impl OutputParser {
             tools: tools.filter(|t| !t.is_empty()),
             ids: Box::new(ids),
             calls: 0,
+            plain: true,
+            begun: false,
+            resumes: false,
         })
     }
 
@@ -328,17 +348,23 @@ impl OutputParser {
             State::Reasoning if id == c.think_end => {
                 self.end_span(&mut delta);
                 self.state = State::Content;
+                self.begun = false;
             }
             State::Content | State::AfterBlock if id == c.call_start && self.tools.is_some() => {
                 self.end_span(&mut delta);
                 self.block.clear();
+                self.plain = false;
                 self.state = State::Block;
             }
             State::Block if id == c.call_end => {
                 self.close_block(&mut delta);
                 self.state = State::AfterBlock;
             }
-            _ => self.text(&mut delta, bytes),
+            _ => {
+                self.plain &= !tokenizer.is_special(id);
+                self.begun = true;
+                self.text(&mut delta, bytes);
+            }
         }
         Ok(delta)
     }
@@ -350,6 +376,7 @@ impl OutputParser {
     pub fn push_text_bytes(&mut self, bytes: &[u8]) -> ChatDelta {
         let mut delta = ChatDelta::default();
         if !self.ended {
+            self.plain = false;
             self.text(&mut delta, bytes);
         }
         delta
@@ -440,7 +467,10 @@ impl OutputParser {
     /// Ends the response: flushes what is held and maps the finish reason.
     pub fn finish(&mut self, cause: StopCause) -> (ChatDelta, FinishReason) {
         let mut delta = ChatDelta::default();
+        let open = !self.ended && cause == StopCause::MaxTokens;
         self.end_span(&mut delta);
+        // After the span's end: a character left unfinished is lossy too.
+        self.resumes = open && self.plain && self.begun && !self.detok.is_lossy();
         match self.state {
             State::Block => {
                 self.release_gap(&mut delta, false);
@@ -454,6 +484,20 @@ impl OutputParser {
         self.ended = true;
         self.state = State::AfterBlock;
         (delta, finish_reason(cause, self.calls > 0))
+    }
+
+    /// After [`Self::finish`]: whether the output was cut off where it can be
+    /// continued from what was given out. The texts, sent back as an open-ended
+    /// final message, are then the text that was read with its control tokens in
+    /// their places, and the next id goes on in the field it would have.
+    ///
+    /// Not where a control token was read as text, which comes back spelled in
+    /// ordinary ids; where bytes that are not UTF-8 were replaced; once a tool
+    /// call has begun, whether or not it became one; before anything was read of
+    /// the field, which a message sent back does not have; nor after an output
+    /// that ended, by its end-of-sequence or a stop sequence.
+    pub fn resumes_exactly(&self) -> bool {
+        self.resumes
     }
 
     /// Calls given out so far.

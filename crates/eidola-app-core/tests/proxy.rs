@@ -1039,7 +1039,7 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
 /// (`eidola_common::prompt_rules`), read from the architecture its catalog row
 /// names (here Qwen3.5): a `system` message after the first, a conversation
 /// holding no user's query, a replayed tool call whose arguments are no
-/// object, and a continuation the format does not do. Each is answered `400` naming the
+/// object, and a reasoning continued with reasoning turned off. Each is answered `400` naming the
 /// member in `param`, blocking and streaming alike, with no credential issued
 /// and no completion sent, and the Record keeps it. A setting the model
 /// renders is sent, in the members the gateway reads.
@@ -1086,10 +1086,11 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
             (
                 serde_json::json!([
                     {"role": "user", "content": "hi"},
-                    {"role": "assistant", "content": "The answer is", "status": "incomplete"},
+                    {"type": "reasoning", "status": "incomplete",
+                     "content": [{"type": "reasoning_text", "text": "Let me"}]},
                 ]),
-                serde_json::json!({}),
-                "input[1].status",
+                serde_json::json!({"reasoning": {"effort": "none"}}),
+                "reasoning.effort",
             ),
         ];
         for (messages, extra, param) in &refused {

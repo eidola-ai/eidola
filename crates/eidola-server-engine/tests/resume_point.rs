@@ -145,21 +145,31 @@ fn a_next_turn_parts_from_a_loop_where_its_rounds_said() {
 }
 
 /// An answer cut short and continued within a loop ends inside a message, and names the
-/// same prompt.
+/// same prompt: also where what it reasoned begins with a line break, which the Qwen3.8 and
+/// Qwen3.5 tokenizers write in one token with the one that ends the prompt.
 #[test]
 fn a_continuation_names_the_same_prompt() {
-    for (name, model) in &models()[..2] {
+    for (name, model) in &models() {
         let mut messages = vec![user("go")];
         let (first, _) = prepared(model, &messages, json!({}));
         for id in ["c1", "c2"] {
-            for field in ["reasoning_content", "content"] {
-                let mut partial = json!({"role": "assistant", "reasoning_content": "I won"});
-                if field == "content" {
-                    partial["content"] = "So f".into();
+            for (reasoning, merges) in [("I won", false), ("\nI won", true), ("\n", true)] {
+                for field in ["reasoning_content", "content"] {
+                    let mut partial = json!({"role": "assistant", "reasoning_content": reasoning});
+                    if field == "content" {
+                        partial["content"] = "So f".into();
+                    }
+                    let cut = [&messages[..], &[partial]].concat();
+                    let (prompt, resumed) =
+                        prepared(model, &cut, json!({"continue_final_message": field}));
+                    let case = format!("{name}: {reasoning:?}, {field} before {id}");
+                    assert_eq!(resumed, first.len(), "{case}");
+                    if id == "c1" {
+                        let same = prompt.iter().zip(&first).take_while(|(a, b)| a == b);
+                        let merged = usize::from(merges && name.starts_with("qwen3"));
+                        assert_eq!(same.count(), first.len() - merged, "{case}");
+                    }
                 }
-                let cut = [&messages[..], &[partial]].concat();
-                let (_, resumed) = prepared(model, &cut, json!({"continue_final_message": field}));
-                assert_eq!(resumed, first.len(), "{name}: {field} before {id}");
             }
             messages.extend(round(id, "I wonder"));
         }
@@ -197,9 +207,9 @@ fn the_cost_of_naming_it() {
         };
         // The last answer: the whole prompt is read.
         let took = match model.codec() {
-            Codec::Qwen4(t) => time(&|| asked_by(&**t, black_box(&prompt), black_box(50), false)),
+            Codec::Qwen4(t) => time(&|| asked_by(&**t, black_box(&prompt), black_box(50), None)),
             Codec::Text { tokenizer: t, .. } => {
-                time(&|| asked_by(&**t, black_box(&prompt), black_box(50), false))
+                time(&|| asked_by(&**t, black_box(&prompt), black_box(50), None))
             }
         };
         println!(

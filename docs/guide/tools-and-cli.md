@@ -62,8 +62,7 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 - On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses.
 - A replayed tool call whose `name` or `arguments` its model's format cannot read, such as `arguments` that are not a JSON object.
 - On DeepSeek, a conversation ending in an assistant message or made of one system message, and a message that spells the model's image placeholder. A continued assistant message must directly follow a user message, tool results or a `system` message after the first.
-- Continuing an `incomplete` item on a model whose answers cannot be continued exactly. Of Eidola's hosted models, MiMo and DeepSeek continue one. On DeepSeek, send the `reasoning.effort` the answer began with: the setting still chooses how the continued message is rendered.
-- Turning reasoning off while continuing an item of reasoning.
+- Turning reasoning off while continuing an `incomplete` item of reasoning. Except on MiMo, send the `reasoning.effort` the answer began with: the setting still chooses how the prompt is rendered.
 
 ### Errors from a model's server
 

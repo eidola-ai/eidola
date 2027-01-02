@@ -216,10 +216,11 @@ pub fn prepare_checked(
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.codec() {
         Codec::Qwen4(tokenizer) => {
-            let (prompt, tools) = render_qwen4(messages, tools, parse_tools, thinks)?;
+            let (prompt, tools) = render_qwen4(messages, tools, parse_tools, continuation, thinks)?;
             let output = Decoding::Qwen4 {
                 tokenizer: tokenizer.clone(),
-                thinks: prompt.effort().thinks(),
+                // A continued answer's prompt has closed its reasoning.
+                thinks: prompt.effort().thinks() && continuation != Some(ContinueField::Content),
                 tools,
             };
             match tokenizer
@@ -239,7 +240,7 @@ pub fn prepare_checked(
                     render_deepseek(messages, tools, parse_tools, continuation, thinks)?
                 }
                 TextPrompt::Qwen(template) => {
-                    render_qwen(template, messages, tools, parse_tools, thinks)?
+                    render_qwen(template, messages, tools, parse_tools, continuation, thinks)?
                 }
             };
             let tokens = tokenizer
@@ -259,11 +260,10 @@ pub fn prepare_checked(
             "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
         )))?;
     let prompt_tokens = tokens.len() as u32;
+    let continued = continuation.map(|_| reasoning_header(model.codec().format()));
     let resumed = reasoned.and_then(|answer| match model.codec() {
-        Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continuation.is_some()),
-        Codec::Text { tokenizer, .. } => {
-            asked_by(&**tokenizer, &tokens, answer, continuation.is_some())
-        }
+        Codec::Qwen4(tokenizer) => asked_by(&**tokenizer, &tokens, answer, continued),
+        Codec::Text { tokenizer, .. } => asked_by(&**tokenizer, &tokens, answer, continued),
     });
     // The declaration prices the prompt at `cached_tokens + new_tokens` at most: a longer
     // one is refused here, before the engine sees it.
@@ -297,6 +297,17 @@ pub fn prepare_checked(
         window_bound,
         declared: cached_prefix.is_some(),
     })
+}
+
+/// What the prompt for a new answer that reasons ends with in `format`, after the tokens that
+/// open the assistant's turn.
+fn reasoning_header(format: PromptFormat) -> &'static str {
+    match format {
+        // The model writes its own `<think>`.
+        PromptFormat::MimoV26 => "",
+        PromptFormat::DeepSeekV41 | PromptFormat::Qwen4 => "<think>",
+        PromptFormat::Qwen38 | PromptFormat::Qwen35 => "<think>\n",
+    }
 }
 
 /// The first assistant message of the running turn whose reasoning the request sends,
@@ -520,16 +531,19 @@ pub fn qwen_options(thinks: Option<Thinks>) -> qwen::RenderOptions {
 }
 
 /// A Qwen model: its template over the request (string tool-call arguments decoded by
-/// the template's own rule), opening a new assistant turn, and its output parsed in the
-/// template's format. The template trims the field a continuation would continue, so none
-/// of its answers is continuable, and the shared rules refuse a continuation.
+/// the template's own rule), opening a new assistant turn, or for a continuation going on
+/// from that prompt with the final message's texts as they were sent, up to the field it
+/// continues; and its output parsed in the template's format, from there. The thinking
+/// setting renders on a continuation too, so it must be the one the answer began under.
 fn render_qwen(
     template: &qwen::ChatTemplate,
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    continuation: Option<ContinueField>,
     thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
+    let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let schemas = if parse_tools {
         tools.as_ref().map(ToolSchemas::from_tools)
     } else {
@@ -537,14 +551,24 @@ fn render_qwen(
     };
     let options = qwen_options(thinks);
     let input = ChatInput { messages, tools };
-    let prompt = template
-        .render_prompt(&input, &options)
-        .map_err(|e| ApiError::invalid(e.to_string()))?;
     let output = match template.kind() {
         qwen::TemplateKind::Qwen3_8 => OutputConfig::qwen3_8(options.enable_thinking, schemas),
         qwen::TemplateKind::Qwen3_5 => OutputConfig::qwen3_5(options.enable_thinking, schemas),
     };
-    Ok((prompt, output))
+    Ok(match continuation {
+        None => (
+            template.render_prompt(&input, &options).map_err(invalid)?,
+            output,
+        ),
+        Some(field) => {
+            let continued = template
+                .render_continued(&input, &options, field)
+                .map_err(invalid)?;
+            let existing = &continued.prompt.text()[continued.field];
+            let output = output.continuing_after(field.field(), existing);
+            (continued.prompt, output)
+        }
+    })
 }
 
 /// Qwen4's encoder options for a request's thinking setting: the format's request
@@ -572,13 +596,15 @@ pub fn qwen4_options(thinks: Option<Thinks>) -> Result<qwen4::EncodeOptions, Api
 }
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
-/// opening a new assistant turn, with the schemas its output's calls are parsed by. The encoder strips a
-/// past answer's outer whitespace, so none of its answers is continuable: the shared
-/// rules refuse a continuation.
+/// opening a new assistant turn, or for a continuation ending inside the final message, at
+/// the field it continues, its texts as they were sent; with the schemas its output's calls
+/// are parsed by. The thinking setting renders on a continuation too, in the first system
+/// turn, so it must be the one the answer began under.
 fn render_qwen4(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    continuation: Option<ContinueField>,
     thinks: Option<Thinks>,
 ) -> Result<(qwen4::Qwen4Prompt, Option<ToolSchemas>), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
@@ -588,7 +614,11 @@ fn render_qwen4(
         None
     };
     let input = ChatInput { messages, tools };
-    let prompt = qwen4::encode(&input, &qwen4_options(thinks)?).map_err(invalid)?;
+    let options = qwen4::EncodeOptions {
+        continue_final_message: continuation,
+        ..qwen4_options(thinks)?
+    };
+    let prompt = qwen4::encode(&input, &options).map_err(invalid)?;
     Ok((prompt, schemas))
 }
 
@@ -598,19 +628,23 @@ pub enum RenderedAnswer {
     Qwen4(qwen4::Qwen4Prompt),
 }
 
-/// Renders `messages`, which end with an answer, as an earlier turn of a prompt of
-/// `model`'s is: with the same `tools` and thinking setting, and nothing after it.
+/// Renders `messages`, which end with an answer, as a prompt of `model`'s that holds the
+/// answer does, with the same `tools` and thinking setting: as an earlier turn, nothing
+/// after it; or, with a `continuation`, as the last, open at the end of that field, which is
+/// what [`prepare`] renders for a request that continues it.
 pub fn render_answer(
     model: &LoadedModel,
     messages: Json,
     tools: Option<Json>,
     reasoning_effort: Option<ReasoningEffort>,
+    continuation: Option<ContinueField>,
 ) -> Result<RenderedAnswer, ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let thinking = Thinking {
         reasoning_effort,
-        continuation: None,
+        continuation,
     };
+    let continuing = continuation.map(|field| field.field());
     let thinks = prompt_rules::thinking(model.codec().format(), thinking)
         .map_err(|refusal| ApiError::invalid(refusal.to_string()))?;
     let mut input = ChatInput { messages, tools };
@@ -618,6 +652,7 @@ pub fn render_answer(
         Codec::Qwen4(_) => {
             let options = qwen4::EncodeOptions {
                 add_generation_prompt: false,
+                continue_final_message: continuation,
                 ..qwen4_options(thinks)?
             };
             RenderedAnswer::Qwen4(qwen4::encode(&input, &options).map_err(invalid)?)
@@ -629,17 +664,28 @@ pub fn render_answer(
                     let options = RenderOptions {
                         add_generation_prompt: false,
                         enable_thinking: enable_thinking(thinks),
-                        continue_final_message: None,
+                        continue_final_message: continuing,
                     };
                     template.render_prompt(&input, options)
                 }
-                TextPrompt::DeepSeek => deepseek::encode(&input, deepseek_options(thinks)?),
+                TextPrompt::DeepSeek => {
+                    let options = EncodeOptions {
+                        continue_final_message: continuing,
+                        ..deepseek_options(thinks)?
+                    };
+                    deepseek::encode(&input, options)
+                }
                 TextPrompt::Qwen(template) => {
                     let options = qwen::RenderOptions {
                         add_generation_prompt: false,
                         ..qwen_options(thinks)
                     };
-                    template.render_prompt(&input, &options)
+                    match continuation {
+                        None => template.render_prompt(&input, &options),
+                        Some(field) => template
+                            .render_continued(&input, &options, field)
+                            .map(|continued| continued.prompt),
+                    }
                 }
             }
             .map_err(invalid)?,
@@ -664,8 +710,9 @@ pub struct Step {
     pub stopped_by_sequence: bool,
     /// On a `length` finish, whether the response can be continued exactly from what
     /// it gave out: the same text and control tokens
-    /// (`OutputParser::resumes_exactly_as_tokens`), with room left to do so; `None` on
-    /// any other ending.
+    /// (`OutputParser::resumes_exactly_as_tokens`,
+    /// `qwen4::OutputParser::resumes_exactly`), with room left to do so; `None` on any
+    /// other ending.
     pub continuable: Option<bool>,
     /// On a `length` finish, the same but for whether there is room to continue.
     pub resumes: bool,
@@ -861,6 +908,7 @@ impl Qwen4Reading {
         let tokenizer = self.tokenizer.clone();
         let mut step = Step::default();
         let mut ending = None;
+        let mut stop_held = false;
         for (i, &t) in tokens.iter().enumerate() {
             *completion_tokens += 1;
             // The EOS that ends the response is not output.
@@ -886,8 +934,12 @@ impl Qwen4Reading {
             && let Some(f) = finish
         {
             ending = Some(finish_cause(f)?);
-            // Held back as a possible stop's beginning, and none came.
-            for id in self.stop.flush() {
+            // Held back as a possible stop's beginning, and none came. A resumed
+            // request's matcher starts with nothing held and would miss one spanning
+            // the cut.
+            let held = self.stop.flush();
+            stop_held = !held.is_empty();
+            for id in held {
                 append(&mut step.delta, self.parse(id)?);
             }
         }
@@ -897,8 +949,7 @@ impl Qwen4Reading {
             }
             let (tail, reason) = self.parser.finish(cause);
             append(&mut step.delta, tail);
-            // `resumes` stays false: the encoder strips a past answer's outer whitespace,
-            // so no continuation is exact.
+            step.resumes = !stop_held && self.parser.resumes_exactly();
             step.stopped_by_sequence = cause == StopCause::StopSequence;
             step.finish = Some(reason);
         }

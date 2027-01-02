@@ -102,6 +102,7 @@ fn options(case: &serde_json::Value) -> Option<EncodeOptions> {
         enable_thinking: flag(&case["enable_thinking"]).ok()?,
         reasoning_effort,
         preserve_thinking: flag(&case["preserve_thinking"]).ok()?,
+        continue_final_message: None,
     })
 }
 

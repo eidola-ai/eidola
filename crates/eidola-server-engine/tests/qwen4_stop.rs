@@ -246,7 +246,15 @@ proptest! {
         }
         let got = decode(model.clone(), qwen4_output(thinks, with_tools), &refs, &tokens, &chunks, finish);
         let expected = match first_match(&stops, &stream) {
-            None => decode(model.clone(), qwen4_output(thinks, with_tools), &[], &tokens, &chunks, finish),
+            None => {
+                let mut plain = decode(model.clone(), qwen4_output(thinks, with_tools), &[], &tokens, &chunks, finish);
+                // Cut off where a stop has begun, it is not continued.
+                let begun = stops.iter().any(|stop| {
+                    (1..stop.len()).any(|n| stream.ends_with(&stop.as_bytes()[..n]))
+                });
+                plain.continuable = plain.continuable.map(|continuable| continuable && !begun);
+                plain
+            }
             Some((start, end)) => {
                 // The ids before the match, then the cut id's bytes before it, as text.
                 let mut cut = Vec::new();
@@ -428,6 +436,34 @@ fn where_a_stop_falls() {
     // the output too.
     assert_eq!(run(&["</tool_call> then less"]), plain);
     assert_eq!(run(&["more and"]), plain);
+}
+
+/// An answer cut off inside what may be a stop sequence is given out whole and is not
+/// continuable: the request that went on with it would not see the sequence end. One cut
+/// off where none has begun is.
+#[test]
+fn an_answer_cut_inside_a_stop_is_not_continued() {
+    let model = qwen4_loaded();
+    for (output, stop, continuable) in [
+        ("plan it</think>An answer", "swer and", false),
+        ("plan it", " it</think>An", false),
+        ("plan it</think>An answer", "swears", true),
+        ("plan it", "</think>", true),
+    ] {
+        let ids = tokenizer().encode_with_specials(output).unwrap();
+        let o = decode(
+            model.clone(),
+            qwen4_output(true, true),
+            &[stop],
+            &ids,
+            &[1],
+            EngineFinish::Length,
+        );
+        assert_eq!(o.finish, Some("length"));
+        assert_eq!(o.continuable, Some(continuable), "{output:?} {stop:?}");
+        let (reasoning, content) = output.split_once("</think>").unwrap_or((output, ""));
+        assert_eq!((&*o.reasoning, &*o.content), (reasoning, content));
+    }
 }
 
 /// On the node: a stop taken from the middle of the model's reasoning ends the answer

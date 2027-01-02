@@ -854,13 +854,14 @@ fn a_refusal_names_the_item() {
         let refusal = check_prompt(PromptFormat::DeepSeekV41, &items(input), None, None);
         assert_eq!(refusal.unwrap_err().param, param);
     }
-    let last = check_prompt(
-        PromptFormat::Qwen4,
-        &items(json!([user("q"), assistant("a")])),
+    // One about the order of the items names them all.
+    let order = check_prompt(
+        PromptFormat::DeepSeekV41,
+        &items(json!([{"type": "message", "role": "system", "content": "s"}, assistant("a")])),
         None,
         Some(ContinueField::Content),
     );
-    assert_eq!(last.unwrap_err().param, "input[1].status");
+    assert_eq!(order.unwrap_err().param, "input");
     let tools = [Tool::new(json!({"type": "function", "name": "a::b::c"})).unwrap()];
     let refusal = check_prompt(
         PromptFormat::DeepSeekV41,

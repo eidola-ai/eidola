@@ -89,7 +89,7 @@ use crate::error::ApiError;
 use crate::items::{self, Answer, ValidRequest};
 use crate::model::LoadedModel;
 use crate::pipeline::{self, Decoder, Prepared};
-use crate::replay::{Check, Checked};
+use crate::replay::{Check, Checked, SentBack};
 use crate::worker::{Admission, EngineHandle, Output, Refused, RequestGuard};
 
 /// The request header carrying the weights hash the gateway expects.
@@ -909,13 +909,17 @@ impl ItemEvents {
             output_tokens: decoder.completion_tokens(),
             reasoning_tokens: decoder.reasoning_tokens(),
         };
-        // A matched stop sequence was generated and not given out; and where the format
-        // continues an answer cut off, one that would not resume as it was being read
-        // (half a tag, half a stop sequence) is not checked either.
-        let continues = self.run.state.model.codec().format().continues_messages();
-        let whole = !step.stopped_by_sequence
-            && (status == Status::Completed || step.resumes || !continues);
+        // A matched stop sequence was generated and not given out; and an answer cut off
+        // that would not resume as it was being read (half a tag, half a stop sequence) is
+        // not checked either.
+        let whole = !step.stopped_by_sequence && (status == Status::Completed || step.resumes);
         let items = std::mem::take(&mut self.answer).into_items();
+        // One that can be continued is sent back to be.
+        let sent_back = if step.continuable == Some(true) {
+            SentBack::ToContinue
+        } else {
+            SentBack::Ended
+        };
         let draining = self.run.state.drain.draining();
         let check = self
             .checked
@@ -925,7 +929,7 @@ impl ItemEvents {
                 let state = self.run.state.clone();
                 let permit = self.run.guard.permit();
                 Check::start(state.checks.clone(), permit, move |cancelled| {
-                    checked.replay(&state.model, items, cancelled)
+                    checked.replay(&state.model, items, sent_back, cancelled)
                 })
             });
         self.ending = Some(Ending {

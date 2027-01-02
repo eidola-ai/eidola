@@ -7,6 +7,10 @@
 //! prefix cache that holds them still does. Where anything differs there is none, and
 //! the client sends the answer as its text.
 //!
+//! An answer that can be continued is checked as it is sent back to be, its last item
+//! open-ended ([`SentBack`]): a format may write a message that ended otherwise than the
+//! model wrote it.
+//!
 //! **The check is never in the way.** It starts once the engine has finished the request,
 //! whose seat and KV are then another's, and runs on the blocking pool, at most
 //! [`CONCURRENT_CHECKS`] at once, while the answer's frames go on being written. The
@@ -27,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use eidola_common::engine_protocol::ContinueField;
 use eidola_common::items::events::Replay;
 use eidola_common::items::{Content, Item};
 use eidola_engine_chat::json::Json;
@@ -52,6 +57,32 @@ pub const CONCURRENT_CHECKS: usize = 4;
 /// output (`engine_deployment::live_request_bytes`). Ordinary text is four or five bytes
 /// a token.
 pub const CHECKED_BYTES_PER_TOKEN: usize = 32;
+
+/// How an answer's items are sent back in the request its `replay` is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentBack {
+    /// As an answer that ended, whatever ended it.
+    Ended,
+    /// The last one `incomplete`, for the request to continue.
+    ToContinue,
+}
+
+impl SentBack {
+    /// The field the prompt ends in, `None` where it ends after the answer. `Err` for an
+    /// answer whose last item no request continues.
+    fn continuation(self, items: &[Item]) -> Result<Option<ContinueField>, NotContinued> {
+        match (self, items.last()) {
+            (SentBack::Ended, _) => Ok(None),
+            (SentBack::ToContinue, Some(Item::Message { .. })) => Ok(Some(ContinueField::Content)),
+            (SentBack::ToContinue, Some(Item::Reasoning { .. })) => {
+                Ok(Some(ContinueField::ReasoningContent))
+            }
+            (SentBack::ToContinue, _) => Err(NotContinued),
+        }
+    }
+}
+
+struct NotContinued;
 
 /// What a request keeps for its answer's check.
 pub struct Checked {
@@ -84,11 +115,13 @@ impl Checked {
         self.turn.extend_from_slice(ids);
     }
 
-    /// The `replay` of the answer, given out as `items`.
+    /// The `replay` of the answer, given out as `items`, for the request that has them as
+    /// `sent_back` says.
     pub fn replay(
         self,
         model: &LoadedModel,
         items: Vec<Item>,
+        sent_back: SentBack,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Replay> {
         let Checked {
@@ -103,6 +136,7 @@ impl Checked {
         // A continued message's reasoning is not among them: it is the prompt's, which is
         // not compared.
         let slots = slots(&items)?;
+        let continuation = sent_back.continuation(&items).ok()?;
         let mut messages = chat_messages(&items);
         drop(items);
         // More than one message is an order no prompt format writes as one turn.
@@ -123,6 +157,7 @@ impl Checked {
             Json::Array(messages),
             tools,
             request.reasoning_effort,
+            continuation,
         )
         .ok()?;
         let lengths = match (model.codec(), rendered) {

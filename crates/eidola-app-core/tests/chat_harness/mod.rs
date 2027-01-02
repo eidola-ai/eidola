@@ -587,6 +587,9 @@ pub enum Cut {
     /// (an unfinished tool call): the same text as [`Cut::Answer`], reported
     /// `continuable: false`.
     Dropped,
+    /// Before any text, which was all held back: nothing was given out, and is
+    /// reported `continuable: false`.
+    BeforeText,
 }
 
 /// The rest of a continued reasoning.
@@ -4111,6 +4114,7 @@ async fn handle_chat(
                 None => match cut {
                     Cut::Reasoning => (TRUNCATED_REASONING, "", "length"),
                     Cut::Answer | Cut::Dropped => (TRUNCATED_REASONING, STREAM_CONTENT, "length"),
+                    Cut::BeforeText => ("", "", "length"),
                 },
                 Some(serde_json::Value::String(field)) if field == "reasoning_content" => {
                     if again && hit == 2 {
@@ -4125,7 +4129,8 @@ async fn handle_chat(
                     if again && hit == 2 { "length" } else { "stop" },
                 ),
             };
-            let exact = !(cut == Cut::Dropped && request.get("continue_final_message").is_none());
+            let exact = !(matches!(cut, Cut::Dropped | Cut::BeforeText)
+                && request.get("continue_final_message").is_none());
             write_ending(
                 stream,
                 request,

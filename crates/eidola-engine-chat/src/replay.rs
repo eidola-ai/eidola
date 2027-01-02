@@ -320,16 +320,16 @@ pub fn last_turn<C: Codec>(codec: &C, prompt: &[u32]) -> Option<usize> {
 /// messages, the one at `answer`. That prompt ended where the answer's turn opens and the
 /// template's header for a new answer follows, and `prompt` begins with it.
 ///
-/// The header is the one `prompt` itself ends with, or, where it `continues` an answer and
-/// so ends inside one, what opens a turn whose answer is begun: the turn's own tokens,
-/// through `<think>` in the format that always writes one there. Read from the ids, which no
-/// text can spell a turn's in. `None` if there is no such message, or it opens no turn of
+/// The header is the one `prompt` itself ends with, or, where it continues an answer and so
+/// ends inside one, the tokens that open the assistant's turn and then `continued`: what the
+/// format's template writes after them for an answer that reasons. Read from the ids, which
+/// no text can spell a turn's in. `None` if there is no such message, or it opens no turn of
 /// its own.
 pub fn asked_by<C: Codec>(
     codec: &C,
     prompt: &[u32],
     answer: usize,
-    continues: bool,
+    continued: Option<&str>,
 ) -> Option<usize> {
     let marks = &codec.marks().0;
     let mut answers = 0;
@@ -340,7 +340,7 @@ pub fn asked_by<C: Codec>(
         };
         let begun = match marks.get(id) {
             Some(Mark::Open) => named_assistant(codec, &prompt[at + 1..]).map(|name| 1 + name),
-            Some(Mark::OpenAssistant) => Some(2),
+            Some(Mark::OpenAssistant) => Some(1),
             Some(Mark::OpenOther) => None,
             Some(mark @ (Mark::End | Mark::EndAssistant)) => {
                 answers += usize::from(assistant);
@@ -351,15 +351,33 @@ pub fn asked_by<C: Codec>(
         };
         assistant = begun.is_some();
         if let Some(begun) = begun.filter(|_| answers == answer) {
-            let header = if continues {
-                begun
-            } else {
-                prompt.len() - last_turn(codec, prompt)?
+            let header = match continued {
+                Some(text) => begun + spelled(codec, &prompt[at + begun..], text),
+                None => prompt.len() - last_turn(codec, prompt)?,
             };
             return Some(at + header).filter(|&end| end <= prompt.len());
         }
     }
     None
+}
+
+/// How many of `ids` spell the start of `text`, control tokens by their names. One that
+/// spells the end of it and more is counted: the last of `text` and what was written after it
+/// may encode to one token, in the place of the one that ends `text` alone.
+fn spelled<C: Codec>(codec: &C, ids: &[u32], text: &str) -> usize {
+    let mut left = text.as_bytes();
+    ids.iter()
+        .take_while(|&&id| {
+            let rest = codec
+                .token(id)
+                .filter(|_| !left.is_empty())
+                .and_then(|(bytes, _)| {
+                    let past = bytes.starts_with(left).then_some(&[][..]);
+                    past.or_else(|| left.strip_prefix(bytes))
+                });
+            rest.inspect(|rest| left = rest).is_some()
+        })
+        .count()
 }
 
 /// The ids that name an assistant as the author of the turn `ids` begin, if they do.

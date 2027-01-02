@@ -30,7 +30,7 @@ use eidola_engine_chat::json as chat_json;
 use eidola_engine_chat::{ChatInput, deepseek, mimo, qwen, qwen4};
 use eidola_server_engine::error::ApiError;
 use eidola_server_engine::items::{ValidRequest, parse_request as parse};
-use eidola_server_engine::model::{Codec, LoadedModel, Served, TextPrompt};
+use eidola_server_engine::model::{Codec, LoadedModel, TextPrompt};
 use eidola_server_engine::pipeline;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
@@ -82,26 +82,15 @@ fn verdicts(
         }
     };
     let rules = pipeline::check_format(model, &req);
-    let continues = req.continuation.is_some();
     let stops = req.stop.clone();
     // A window no generated prompt fills: the length of a prompt is not its format's
     // to refuse.
     let rendered = match pipeline::prepare_checked(model, salts, 1 << 24, 1, req) {
-        // What a renderer can do at all: only MiMo's template and DeepSeek's encoder
-        // take a continuation (their options name the field). A prompt rendered without
-        // what the request asks for is not the request's. Every decoding ends at a stop
-        // sequence: the prepared request carries the request's, for the decoder.
+        // Every decoding ends at a stop sequence: the prepared request carries the
+        // request's, for the decoder.
         Ok(prepared) => {
-            let continued = matches!(
-                model.served(),
-                Served::Mimo { .. } | Served::DeepSeek { .. }
-            );
-            if continues && !continued {
-                Err(ApiError::invalid("the renderer cannot do what is asked"))
-            } else {
-                assert_eq!(prepared.stop, stops, "the stop sequences reach the decoder");
-                Ok(())
-            }
+            assert_eq!(prepared.stop, stops, "the stop sequences reach the decoder");
+            Ok(())
         }
         Err(ApiError::ContextLengthExceeded(_)) => Ok(()),
         Err(e) => Err(e),
