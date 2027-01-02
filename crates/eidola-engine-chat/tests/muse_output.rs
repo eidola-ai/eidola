@@ -51,9 +51,10 @@ fn shown_of(ids: &[u32], tools: Option<&Json>, cause: StopCause) -> (String, Fin
                 Part::End(None) => out.push(']'),
                 Part::End(Some(Phase::Commentary)) => out.push_str("]c"),
                 Part::End(Some(Phase::FinalAnswer)) => out.push_str("]f"),
-                Part::Call(call) => {
+                Part::Call { call, namespace } => {
                     assert!(call.id.starts_with('c'));
-                    out.push_str(&format!("[{} {}]", call.name, call.arguments));
+                    let within = namespace.map(|name| name + "/").unwrap_or_default();
+                    out.push_str(&format!("[{within}{} {}]", call.name, call.arguments));
                 }
             }
         }
@@ -104,6 +105,24 @@ fn a_header_in_a_tools_message_leaves_what_is_before_it() {
         // A call before it is still one.
         let (got, _) = shown_of(&ids(&call), Some(&tools), StopCause::EndOfSequence);
         assert!(got.starts_with("![f {}]"), "{}: {got}", body.escape_ascii());
+    }
+}
+
+/// A call is given back as its tool was declared: in its namespace, or by a name that
+/// has a dot itself.
+#[test]
+fn a_call_is_given_back_as_its_tool_was_declared() {
+    let said = |tools: serde_json::Value| {
+        let tools = json::parse(&tools.to_string()).unwrap();
+        let text = format!(" to=n.f<|message|>{}<|eot|>", call("n.f", ""));
+        shown(&text, Some(&tools), StopCause::EndOfSequence).0
+    };
+    let plain = json!([{"type": "function", "function": {"name": "n.f"}}]);
+    assert_eq!(said(plain), "[n.f {}]");
+    for namespace in [json!("n"), json!({"name": "n", "description": "d"})] {
+        let function = json!({"name": "f"});
+        let tool = json!({"type": "function", "namespace": namespace, "function": function});
+        assert_eq!(said(json!([tool])), "[n/f {}]");
     }
 }
 
@@ -175,7 +194,7 @@ fn what_does_not_come_back_is_said_first() {
         ),
         (
             format!(" to=a.g<|message|>{}", call("a.g", "")),
-            "[a.g {}]".into(),
+            "[a/g {}]".into(),
         ),
         (
             format!(" to=f<|message|>{}", value("{\"a\": [1, null]}")),
@@ -257,7 +276,7 @@ fn what_does_not_come_back_is_said_first() {
         ),
     ];
     for (text, expected) in cases {
-        let calls = expected.contains("[f ") || expected.contains("[a.g ");
+        let calls = expected.contains("[f ") || expected.contains("[a/g ");
         let reason = if calls {
             FinishReason::ToolCalls
         } else {

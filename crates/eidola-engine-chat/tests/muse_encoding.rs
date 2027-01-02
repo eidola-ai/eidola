@@ -202,9 +202,22 @@ fn what_it_does_not_render_is_refused() {
             r#"[{"function": {"name": "f"}, "namespace": {"name": "n", "description": 1}}]"#,
             "tools[0].namespace",
         ),
+        // Two tools the model would call by one name.
+        (
+            r#"[{"function": {"name": "n.f"}}, {"function": {"name": "f"}, "namespace": "n"}]"#,
+            "tools[1]",
+        ),
+        (
+            r#"[{"function": {"name": "b.f"}, "namespace": "a"}, {"function": {"name": "f"}, "namespace": "a.b"}]"#,
+            "tools[1]",
+        ),
     ] {
         assert!(refused(json!([]), Some(tools)).contains(at), "{tools}");
     }
+    // One tool declared twice is called as itself.
+    let twice = r#"[{"function": {"name": "f"}, "namespace": "n"}, {"function": {"name": "f"}, "namespace": "n"}]"#;
+    let twice = json::parse(twice).unwrap();
+    assert!(muse::encode(&[], Some(&twice), &EncodeOptions::default()).is_ok());
 }
 
 proptest! {

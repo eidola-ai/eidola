@@ -43,7 +43,7 @@ mod grammar;
 pub mod output;
 pub mod replay;
 
-pub use encoding::{EncodeOptions, MusePrompt, ReasoningEffort, encode, tool_schemas};
+pub use encoding::{EncodeOptions, MusePrompt, ReasoningEffort, Tools, encode, tool_schemas};
 pub use grammar::controls;
 pub use output::{Begun, Finished, OutputParser, Part};
 pub use replay::Answered;

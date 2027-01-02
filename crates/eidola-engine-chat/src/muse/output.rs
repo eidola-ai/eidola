@@ -33,7 +33,7 @@
 
 use eidola_common::items::Phase;
 
-use crate::args::{ToolSchemas, arguments_object};
+use crate::args::arguments_object;
 use crate::error::ChatError;
 use crate::json;
 use crate::output::{FinishReason, StopCause, finish_reason};
@@ -41,7 +41,7 @@ use crate::prompt::Writer;
 use crate::tokenizer::{Detokenizer, Tokenizer};
 use crate::tool_call::{CallIdSource, ToolCall};
 
-use super::encoding::{Ending, MusePrompt, call_message};
+use super::encoding::{Ending, MusePrompt, Tools, call_message};
 use super::{EOM, EOT, MESSAGE, START, grammar};
 
 /// More of an answer, in order.
@@ -56,8 +56,11 @@ pub enum Part {
     Text(String),
     /// That item ends: of a message, as what.
     End(Option<Phase>),
-    /// A whole call.
-    Call(ToolCall),
+    /// A whole call, by the name its tool was declared with and in the namespace.
+    Call {
+        call: ToolCall,
+        namespace: Option<String>,
+    },
 }
 
 /// How an answer ended.
@@ -194,7 +197,7 @@ pub struct OutputParser {
     severed: bool,
     /// The output was cut off.
     cut: bool,
-    tools: Option<ToolSchemas>,
+    tools: Option<Tools>,
     ids: Box<dyn CallIdSource>,
     calls: usize,
     /// Ids of the current message, and those of finished reasoning.
@@ -218,7 +221,7 @@ impl OutputParser {
     pub fn new(
         tokenizer: &Tokenizer,
         begun: Begun,
-        tools: Option<ToolSchemas>,
+        tools: Option<Tools>,
         ids: impl CallIdSource + 'static,
     ) -> Result<OutputParser, ChatError> {
         let id = |name: &str| {
@@ -246,7 +249,7 @@ impl OutputParser {
             ended: false,
             severed: false,
             cut: false,
-            tools: tools.filter(|tools| !tools.is_empty()),
+            tools: tools.filter(|tools| !tools.schemas.is_empty()),
             ids: Box::new(ids),
             calls: 0,
             sampled: 0,
@@ -405,7 +408,7 @@ impl OutputParser {
         let declared = |name: &str| {
             self.tools
                 .as_ref()
-                .is_some_and(|tools| tools.contains(name))
+                .is_some_and(|tools| tools.schemas.contains(name))
         };
         let body = match recipient.as_deref() {
             Some("self") => Body::Reasoning,
@@ -489,7 +492,7 @@ impl OutputParser {
         stray(found.before, false, out);
         for call in &found.calls {
             let arguments = call.arguments.iter().map(|(key, value)| {
-                let value = tools.convert(name, key, value);
+                let value = tools.schemas.convert(name, key, value);
                 (key.clone(), value)
             });
             let arguments = json::dumps_default(&arguments_object(arguments));
@@ -499,12 +502,19 @@ impl OutputParser {
                 back.strip_prefix(opened)
                     .is_none_or(|back| back.as_bytes() != &raw[self.message_at..])
             });
-            out.push(Part::Call(ToolCall {
-                index: self.calls,
-                id: self.ids.call_id(self.calls),
-                name: name.to_string(),
-                arguments,
-            }));
+            let (namespace, name) = match tools.within.get(name) {
+                Some((namespace, name)) => (Some(namespace.clone()), name.as_str()),
+                None => (None, name),
+            };
+            out.push(Part::Call {
+                call: ToolCall {
+                    index: self.calls,
+                    id: self.ids.call_id(self.calls),
+                    name: name.to_string(),
+                    arguments,
+                },
+                namespace,
+            });
             self.calls += 1;
         }
         stray(found.after, turn, out);

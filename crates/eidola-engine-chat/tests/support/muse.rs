@@ -12,7 +12,7 @@ use eidola_engine_chat::muse::{
     self, Begun, EncodeOptions, Finished, MusePrompt, OutputParser, Part, ReasoningEffort,
 };
 use eidola_engine_chat::replay::Codec as _;
-use eidola_engine_chat::{ChatFormat, PrefixedCallIds, StopCause, Tokenizer, ToolSchemas};
+use eidola_engine_chat::{ChatFormat, PrefixedCallIds, StopCause, Tokenizer};
 use serde_json::Value;
 
 fn fixtures() -> PathBuf {
@@ -253,12 +253,12 @@ impl Answer {
                     self.open = false;
                     continue;
                 }
-                Part::Call(call) => {
+                Part::Call { call, namespace } => {
                     self.items.push(Item::FunctionCall {
                         call_id: call.id,
                         name: call.name,
                         arguments: call.arguments,
-                        namespace: None,
+                        namespace,
                         tokens: None,
                     });
                     continue;
@@ -280,7 +280,7 @@ pub fn read(
 ) -> Answer {
     let t = tokenizer();
     let begun = Begun::after(t, prompt, &self::ids(prompt));
-    let schemas: Option<ToolSchemas> = tools.map(|tools| muse::tool_schemas(Some(tools)).unwrap());
+    let schemas = tools.map(|tools| muse::tool_schemas(Some(tools)).unwrap());
     let calls = PrefixedCallIds(format!("call-{}-", self::ids(prompt).len()));
     let mut parser = OutputParser::new(t, begun, schemas, calls).unwrap();
     let mut answer = Answer::continuing(last);

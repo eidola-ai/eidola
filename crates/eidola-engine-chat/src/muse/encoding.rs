@@ -597,7 +597,8 @@ struct Namespace<'a> {
 }
 
 /// The request's tools. The ones of a namespace are together, where its first one is, and
-/// the first description given for it is its own.
+/// the first description given for it is its own. Two that differ and that the model would
+/// call by one name are refused: nobody could say whose a call is.
 fn declared(tools: Option<&Json>) -> Result<Vec<Declared<'_>>, ChatError> {
     let invalid = |t: usize, what: &str| ChatError::InvalidInput(format!("tools[{t}]{what}"));
     let tools = match tools {
@@ -606,6 +607,7 @@ fn declared(tools: Option<&Json>) -> Result<Vec<Declared<'_>>, ChatError> {
         Some(_) => return Err(ChatError::InvalidInput("tools must be an array".into())),
     };
     let mut out: Vec<Declared<'_>> = Vec::new();
+    let mut names = HashMap::new();
     for (t, tool) in tools.iter().enumerate() {
         let function = tool
             .get("function")
@@ -636,6 +638,10 @@ fn declared(tools: Option<&Json>) -> Result<Vec<Declared<'_>>, ChatError> {
                 (name, optional(namespace, "description"))
             }
         };
+        let own = (namespace, name);
+        if *names.entry(qualified(Some(namespace), name)).or_insert(own) != own {
+            return Err(invalid(t, " is called by the name of another tool"));
+        }
         let tool = Tool {
             name,
             description: optional(function, "description"),
@@ -700,8 +706,17 @@ pub(super) fn call_message(name: &str, arguments: &str) -> Option<String> {
 
 /// The tools a request declares, by the names the model calls them by: what
 /// [`super::OutputParser`] takes calls of.
-pub fn tool_schemas(tools: Option<&Json>) -> Result<ToolSchemas, ChatError> {
+#[derive(Clone, Debug)]
+pub struct Tools {
+    pub(super) schemas: ToolSchemas,
+    /// The namespace and the name each tool of a namespace is declared with.
+    pub(super) within: HashMap<String, (String, String)>,
+}
+
+/// The request's `tools`, for the parser.
+pub fn tool_schemas(tools: Option<&Json>) -> Result<Tools, ChatError> {
     let mut functions = Vec::new();
+    let mut within = HashMap::new();
     let mut add = |name: Cow<'_, str>, tool: &Tool<'_>| {
         let mut function = vec![("name".to_string(), Json::Str(name.into_owned()))];
         if let Some(parameters) = tool.parameters {
@@ -715,12 +730,18 @@ pub fn tool_schemas(tools: Option<&Json>) -> Result<ToolSchemas, ChatError> {
             Declared::Tool { tool, .. } => add(Cow::Borrowed(tool.name), tool),
             Declared::Namespace(namespace) => {
                 for tool in &namespace.tools {
-                    add(qualified(Some(namespace.name), tool.name), tool);
+                    let name = qualified(Some(namespace.name), tool.name);
+                    let declared = (namespace.name.to_string(), tool.name.to_string());
+                    within.insert(name.to_string(), declared);
+                    add(name, tool);
                 }
             }
         }
     }
-    Ok(ToolSchemas::from_tools(&Json::Array(functions)))
+    Ok(Tools {
+        schemas: ToolSchemas::from_tools(&Json::Array(functions)),
+        within,
+    })
 }
 
 /// The name the model calls a tool by.
