@@ -2,7 +2,7 @@
 
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only, on one Blackwell GPU, with the DFlash-2 drafter of `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`.
 
-**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on either executor, drafting; on a GPU it has not run yet. No catalog row or deployment names it.
+**Status: the reference forward equals Transformers' unmodified model code bit for bit, run over our own port of vLLM's NVFP4 arithmetic, and the drafter equals our rebuild of vLLM's, on synthetic fixtures and on the released NVFP4 checkpoint, which passes its health check. Against vLLM and Transformers on a GPU it is as far from each as they are from one another. The CPU executor equals that forward bit for bit through the real scheduler, and drafts with the block drafter. A CUDA executor runs the model and its drafter on one GPU.** The node (`Architecture::MuseGlimmer15Dense30B`) writes its prompts and reads its answers, and serves it on either executor, drafting. On one B200 the released model ran behind it at every draft width it is served at, with the same answers at each, and every answer that was cut and resumed (565) ended as the uncut one. No catalog row or deployment names it.
 
 ## The model
 
@@ -116,4 +116,4 @@ Its host tests run the same planner and, for our own kernels, the same bodies wi
 
 - Draft steps in its deployment (`DRAFT_STEPS`, `Architecture::draft_follows_load`): a node drafts at most 8 tokens on the CPU and 7 on CUDA (`Architecture::max_draft_tokens`).
 - A sizing model of its own: how the sliding and global pools, and the host tier, share memory.
-- Serving on a GPU: a run of the node there, a catalog row and a deployment.
+- Serving on a GPU: a catalog row and a deployment.
