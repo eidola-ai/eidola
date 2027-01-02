@@ -749,7 +749,7 @@ fn an_unfinished_item_places_only_its_formats_tags() {
         "<tool_call>\n<function=f>\n<parameter=a>\n",
         "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">",
     ];
-    for dev in [&DEEPSEEK, &QWEN4] {
+    for dev in [&DEEPSEEK, &QWEN, &QWEN35, &QWEN4] {
         let model = dev.loaded();
         // The prompt's text, and where in it is which control token.
         let prompt = |before: &[serde_json::Value],

@@ -269,8 +269,15 @@ fn a_half_written_call_names_the_prompt_that_asked_for_it() {
                 for raw in ["", "<tool_call>\n<fun", "\n\n<｜DSML｜ calls>\n"] {
                     let unfinished = json!({"type": "unfinished", "content": raw});
                     let (prompt, resumed) = tokens(&[&before[..], &[unfinished]].concat(), effort);
-                    assert!(prompt.starts_with(&first));
-                    assert_eq!(resumed, first.len(), "{name}, {effort}: {before:?} {raw:?}");
+                    let case = format!("{name}, {effort}: {before:?} {raw:?}");
+                    let same = prompt.iter().zip(&first).take_while(|(a, b)| a == b);
+                    // As above: a line break is one token with the header's own.
+                    let merged = raw.starts_with('\n')
+                        && before.is_empty()
+                        && name.starts_with("qwen3")
+                        && effort == "none";
+                    assert_eq!(same.count(), first.len() - usize::from(merged), "{case}");
+                    assert_eq!(resumed, first.len(), "{case}");
                 }
             }
         }

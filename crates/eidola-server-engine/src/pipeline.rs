@@ -258,12 +258,18 @@ pub fn prepare_checked(
                 TextPrompt::DeepSeek => {
                     render_deepseek(messages, tools, parse_tools, continuation, raw, thinks)?
                 }
-                _ if raw.is_some() => return Err(NOT_TAKEN),
+                TextPrompt::Qwen(template) => render_qwen(
+                    template,
+                    messages,
+                    tools,
+                    parse_tools,
+                    continuation,
+                    raw,
+                    thinks,
+                )?,
+                TextPrompt::Mimo(_) if raw.is_some() => return Err(NOT_TAKEN),
                 TextPrompt::Mimo(template) => {
                     render_mimo(template, messages, tools, parse_tools, continuation, thinks)?
-                }
-                TextPrompt::Qwen(template) => {
-                    render_qwen(template, messages, tools, parse_tools, continuation, thinks)?
                 }
             };
             let tokens = tokenizer
@@ -606,7 +612,8 @@ pub fn qwen_options(thinks: Option<Thinks>) -> qwen::RenderOptions {
 /// A Qwen model: its template over the request (string tool-call arguments decoded by
 /// the template's own rule), opening a new assistant turn, or for a continuation going on
 /// from that prompt with the final message's texts as they were sent, up to the field it
-/// continues; and its output parsed in the template's format, from there. The thinking
+/// continues or the raw text of an `unfinished` call after them; and its output parsed in
+/// the template's format, from there. The thinking
 /// setting renders on a continuation too, so it must be the one the answer began under.
 fn render_qwen(
     template: &qwen::ChatTemplate,
@@ -614,6 +621,7 @@ fn render_qwen(
     tools: Option<Json>,
     parse_tools: bool,
     continuation: Option<ContinueField>,
+    unfinished: Option<&str>,
     thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
@@ -628,20 +636,21 @@ fn render_qwen(
         qwen::TemplateKind::Qwen3_8 => OutputConfig::qwen3_8(options.enable_thinking, schemas),
         qwen::TemplateKind::Qwen3_5 => OutputConfig::qwen3_5(options.enable_thinking, schemas),
     };
-    Ok(match continuation {
-        None => (
-            template.render_prompt(&input, &options).map_err(invalid)?,
-            output,
+    let (continued, field) = match (unfinished, continuation) {
+        (Some(raw), _) => (
+            template.render_unfinished(&input, &options, raw),
+            ContinueField::Content,
         ),
-        Some(field) => {
-            let continued = template
-                .render_continued(&input, &options, field)
-                .map_err(invalid)?;
-            let existing = &continued.prompt.text()[continued.field];
-            let output = output.continuing_after(field.field(), existing);
-            (continued.prompt, output)
+        (None, Some(field)) => (template.render_continued(&input, &options, field), field),
+        (None, None) => {
+            let prompt = template.render_prompt(&input, &options).map_err(invalid)?;
+            return Ok((prompt, output));
         }
-    })
+    };
+    let continued = continued.map_err(invalid)?;
+    let existing = &continued.prompt.text()[continued.field];
+    let output = output.continuing_after(field.field(), existing);
+    Ok((continued.prompt, output))
 }
 
 /// Qwen4's encoder options for a request's thinking setting: the format's request
@@ -754,7 +763,7 @@ pub fn render_answer(
                         None => deepseek::encode(&input, options),
                     }
                 }
-                _ if unfinished.is_some() => return Err(NOT_TAKEN),
+                TextPrompt::Mimo(_) if unfinished.is_some() => return Err(NOT_TAKEN),
                 TextPrompt::Mimo(template) => {
                     input.normalize_tool_call_arguments().map_err(invalid)?;
                     let options = RenderOptions {
@@ -769,12 +778,17 @@ pub fn render_answer(
                         add_generation_prompt: false,
                         ..qwen_options(thinks)
                     };
-                    match continuation {
-                        None => template.render_prompt(&input, &options),
-                        Some(field) => template
-                            .render_continued(&input, &options, field)
-                            .map(|continued| continued.prompt),
-                    }
+                    let continued = match (unfinished, continuation) {
+                        (Some(raw), _) => template.render_unfinished(&input, &options, raw),
+                        (None, Some(field)) => template.render_continued(&input, &options, field),
+                        (None, None) => template.render_prompt(&input, &options).map(|prompt| {
+                            qwen::ContinuedPrompt {
+                                prompt,
+                                field: 0..0,
+                            }
+                        }),
+                    };
+                    continued.map(|continued| continued.prompt)
                 }
             }
             .map_err(invalid)?,

@@ -35,14 +35,26 @@
 //! are emitted whole because typing a parameter needs its complete value and
 //! deciding whether a block is a call needs its complete structure.
 //!
+//! # A call cut off
+//!
+//! For the formats that send a call back as the model wrote it
+//! ([`ToolCallParser::sent_back_by`]), a block that the template writes the same from
+//! the call read out of it, after what the template writes before one, is told of as
+//! such ([`ToolCallDelta::blocks`]), and an output cut off in a block or after a call
+//! is continued from the raw text since the last one ([`ToolCallParser::cut`]).
+//!
 //! All scanning is linear in the input, however many blocks one chunk holds;
 //! no input can make the parser panic.
 
 use crate::args::{ToolSchemas, arguments_object};
+use crate::deepseek::output::Cut;
 use crate::json;
+use crate::output::is_nfc;
 use crate::pysem::py_strip;
+use crate::qwen::template::{self, TemplateKind};
+use crate::qwen4::call_start;
 use crate::tool_call::{
-    CallIdSource, ParsedToolCalls, ToolCall, ToolCallDelta, UnparsedText, partial_suffix,
+    CallBlock, CallIdSource, ParsedToolCalls, ToolCall, ToolCallDelta, UnparsedText, partial_suffix,
 };
 
 const CALL_START: &str = "<tool_call>";
@@ -246,6 +258,10 @@ pub struct ToolCallParser {
     /// The last closed block was a call.
     after_call: bool,
     emitted: usize,
+    /// The template whose calls come back as the model wrote them.
+    sent_back_by: Option<TemplateKind>,
+    /// Bytes of the text fed in that are no longer in `buf`.
+    passed: usize,
 }
 
 impl std::fmt::Debug for ToolCallParser {
@@ -275,7 +291,45 @@ impl ToolCallParser {
             buf: String::new(),
             after_call: false,
             emitted: 0,
+            sent_back_by: None,
+            passed: 0,
         }
+    }
+
+    /// A call is sent back as `kind` writes it, and the raw text of one cut off as it is.
+    pub fn sent_back_by(mut self, kind: TemplateKind) -> ToolCallParser {
+        self.sent_back_by = Some(kind);
+        self
+    }
+
+    /// Nothing is fed yet, and the turn already has a call.
+    pub fn resume_after_calls(&mut self) {
+        self.after_call = true;
+        self.state = State::Between { scanned: 0 };
+    }
+
+    /// Ends a stream that was cut off in a block, or after a call: what was read past
+    /// what was given out. `None` where it was cut off anywhere else, which
+    /// [`Self::finish`] ends.
+    pub fn cut(&mut self) -> Option<Cut> {
+        let start = match self.state {
+            State::Block { .. } | State::Between { .. } if self.after_call => 0,
+            State::Block { start, .. } => start,
+            State::Content | State::Prose | State::Between { .. } => return None,
+        };
+        let mut content = std::mem::take(&mut self.buf);
+        let raw = content.split_off(start);
+        let from = self.passed + start;
+        Some(Cut {
+            content,
+            block: CallBlock {
+                at: from..from + raw.len(),
+                controls: (call_start(&raw).into_iter())
+                    .map(|tag| from + tag.start..from + tag.end)
+                    .collect(),
+            },
+            raw,
+        })
     }
 
     /// Number of calls emitted so far.
@@ -330,12 +384,36 @@ impl ToolCallParser {
                     let body_end = scanned + e;
                     let end = body_end + CALL_END.len();
                     let gap = &buf[pos..start];
-                    delta.past_block = true;
-                    match parse_block(
+                    let parsed = parse_block(
                         &buf[start + CALL_START.len()..body_end],
                         &self.schemas,
                         self.markup,
-                    ) {
+                    );
+                    // What the template writes between two calls; what is before the first
+                    // is the answer's.
+                    let between = if self.after_call { "\n" } else { "" };
+                    let raw = &buf[start..end];
+                    let comes_back = match (&parsed, self.sent_back_by) {
+                        (Block::Call { name, arguments }, Some(kind)) => {
+                            gap == between
+                                && template::written_as(kind, name, arguments, raw)
+                                && is_nfc(raw.chars())
+                        }
+                        _ => false,
+                    };
+                    if comes_back {
+                        let at = |at: usize| self.passed + at;
+                        delta.blocks.push(CallBlock {
+                            at: at(pos)..at(end),
+                            controls: vec![
+                                at(start)..at(start + CALL_START.len()),
+                                at(body_end)..at(end),
+                            ],
+                        });
+                    } else {
+                        delta.past_block = true;
+                    }
+                    match parsed {
                         Block::Call { name, arguments } => {
                             if !sglang && gap_is_content(gap, self.after_call, true) {
                                 delta.content.push_str(gap);
@@ -390,6 +468,7 @@ impl ToolCallParser {
         }
         // Positions become relative to the text kept.
         self.buf.drain(..pos);
+        self.passed += pos;
         match &mut self.state {
             State::Content | State::Prose => {}
             State::Block { start, scanned } => {

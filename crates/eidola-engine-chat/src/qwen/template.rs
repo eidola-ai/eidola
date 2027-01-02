@@ -42,6 +42,12 @@
 //! the answer was given to; then it writes what the model wrote after that, its
 //! whitespace included: the reasoning, and for an answer the `</think>` and the
 //! content. Nothing the template does to an earlier answer happens to it.
+//!
+//! [`ChatTemplate::render_unfinished`] does the same for an answer cut off in a tool
+//! call or after one. The calls it finished are written as the template writes them
+//! (`write_call`, held to the template by `tests/qwen_unfinished.rs`), one newline
+//! between two, and then the raw text that was cut off, in which only the `<tool_call>`
+//! that [`call_start`] finds is the format's own.
 
 use std::ops::Range;
 use std::path::Path;
@@ -56,6 +62,7 @@ use crate::jinja::{self, data_marks, mark, mark_in_place, to_value};
 use crate::json::{self, Json, py_float_repr};
 use crate::prompt::{ChatInput, Prompt, sha256_hex};
 use crate::pysem::is_py_space;
+use crate::qwen4::call_start;
 
 pub use crate::mimo::template::CHAT_TEMPLATE_FILE;
 
@@ -280,13 +287,44 @@ impl ChatTemplate {
         options: &RenderOptions,
         field: ContinueField,
     ) -> Result<ContinuedPrompt, ChatError> {
+        self.render_open(input, options, Ending::Field(field))
+    }
+
+    /// Renders the prompt that goes on from `raw`, the raw text an answer was cut off in
+    /// after all it gave out, which the last message holds: as
+    /// [`Self::render_continued`], its reasoning over, and then its calls and `raw`
+    /// (module docs). [`ContinuedPrompt::field`] is the content where `raw` follows it,
+    /// and empty where a call comes between.
+    pub fn render_unfinished(
+        &self,
+        input: &ChatInput,
+        options: &RenderOptions,
+        raw: &str,
+    ) -> Result<ContinuedPrompt, ChatError> {
+        self.render_open(input, options, Ending::Raw(raw))
+    }
+
+    fn render_open(
+        &self,
+        input: &ChatInput,
+        options: &RenderOptions,
+        ending: Ending<'_>,
+    ) -> Result<ContinuedPrompt, ChatError> {
         let Json::Array(messages) = &input.messages else {
             return Err(ChatError::InvalidInput("messages must be an array".into()));
         };
         let Some((last, before)) = messages.split_last() else {
             return Err(ChatError::InvalidInput("messages must not be empty".into()));
         };
-        let (reasoning, content) = continued_texts(last, before.len(), field)?;
+        let (reasoning, content) = continued_texts(last, before.len(), ending)?;
+        let calls = match ending {
+            Ending::Field(_) => Vec::new(),
+            Ending::Raw(_) => open_calls(self.kind, last, before.len())?,
+        };
+        let field = match ending {
+            Ending::Field(field) => field,
+            Ending::Raw(_) => ContinueField::Content,
+        };
         let reasons = field == ContinueField::ReasoningContent;
         if reasons && options.enable_thinking == Some(false) {
             return Err(ChatError::InvalidInput(
@@ -330,9 +368,33 @@ impl ChatTemplate {
                 write(&mut text, part);
             }
         }
-        let end = text.len();
+        let mut end = text.len();
+        let Ending::Raw(raw) = ending else {
+            return Ok(ContinuedPrompt {
+                prompt: Prompt::from_parts(text, data),
+                field: from..end,
+            });
+        };
+        for (at, (name, arguments)) in calls.iter().enumerate() {
+            if at > 0 {
+                text.push('\n');
+            }
+            write_call(self.kind, name, arguments, |piece, given| {
+                if given {
+                    write(&mut text, piece);
+                } else {
+                    text.push_str(piece);
+                }
+            });
+            (from, end) = (text.len(), text.len());
+        }
+        let cut = text.len();
+        let tag = call_start(raw).unwrap_or(0..0);
+        write(&mut text, &raw[..tag.start]);
+        text.push_str(&raw[tag.clone()]);
+        write(&mut text, &raw[tag.end..]);
         Ok(ContinuedPrompt {
-            prompt: Prompt::from_parts(text, data),
+            prompt: Prompt::from_parts(text, data).ending_in(cut),
             field: from..end,
         })
     }
@@ -415,13 +477,21 @@ impl ChatTemplate {
     }
 }
 
+/// What a prompt that ends inside an answer goes on with.
+#[derive(Clone, Copy)]
+enum Ending<'a> {
+    Field(ContinueField),
+    /// The raw text after everything the answer gave out.
+    Raw(&'a str),
+}
+
 /// The reasoning and the content's parts of `message`, the conversation's at
-/// `index` and its last, whose `field` a continuation extends.
-fn continued_texts(
-    message: &Json,
+/// `index` and its last, which a continuation extends as `ending` says.
+fn continued_texts<'a>(
+    message: &'a Json,
     index: usize,
-    field: ContinueField,
-) -> Result<(&str, Vec<&str>), ChatError> {
+    ending: Ending<'_>,
+) -> Result<(&'a str, Vec<&'a str>), ChatError> {
     let refuse = |why: &str| {
         Err(ChatError::InvalidInput(format!(
             "messages[{index}] cannot be continued: {why}"
@@ -433,6 +503,7 @@ fn continued_texts(
     match message.get("tool_calls") {
         None | Some(Json::Null) => {}
         Some(Json::Array(calls)) if calls.is_empty() => {}
+        Some(_) if matches!(ending, Ending::Raw(_)) => {}
         Some(_) => return refuse("it has tool calls"),
     }
     let reasoning = match message.get("reasoning_content") {
@@ -453,6 +524,9 @@ fn continued_texts(
             })
         }
     };
+    let Ending::Field(field) = ending else {
+        return Ok((reasoning.unwrap_or(""), content.unwrap_or_default()));
+    };
     match field {
         ContinueField::Content if content.is_none() => refuse("it has no content"),
         ContinueField::ReasoningContent if reasoning.is_none() => refuse("it has no reasoning"),
@@ -463,6 +537,95 @@ fn continued_texts(
         }
         _ => Ok((reasoning.unwrap_or(""), content.unwrap_or_default())),
     }
+}
+
+/// A tool call's name and arguments.
+type OpenCall = (String, Vec<(String, Json)>);
+
+/// The name and arguments of each call of `message`, the conversation's at `index` and its
+/// last, decoded and checked as the template's are.
+fn open_calls(
+    kind: TemplateKind,
+    message: &Json,
+    index: usize,
+) -> Result<Vec<OpenCall>, ChatError> {
+    let calls = match message.get("tool_calls") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Array(calls)) => calls,
+        Some(_) => {
+            return Err(ChatError::InvalidInput(format!(
+                "messages[{index}].tool_calls must be an array"
+            )));
+        }
+    };
+    (calls.iter().enumerate())
+        .map(|(c, call)| {
+            let mut call = call.clone();
+            decode_call_arguments(&mut call, index, c)?;
+            validate_tool_call(kind, &call, &format!("messages[{index}].tool_calls[{c}]"))?;
+            let (mut name, mut arguments) = (String::new(), Vec::new());
+            for (key, value) in tool_call_body(&mut call).into_iter().flatten() {
+                match (key.as_str(), std::mem::replace(value, Json::Null)) {
+                    ("name", Json::Str(given)) => name = given,
+                    ("arguments", Json::Object(given)) => arguments = given,
+                    _ => {}
+                }
+            }
+            Ok((name, arguments))
+        })
+        .collect()
+}
+
+/// Gives `write` a call as the template `kind` writes it, piece by piece, each with
+/// whether it is request data.
+fn write_call(
+    kind: TemplateKind,
+    name: &str,
+    arguments: &[(String, Json)],
+    mut write: impl FnMut(&str, bool),
+) {
+    write("<tool_call>\n<function=", false);
+    write(name, true);
+    write(">\n", false);
+    for (key, value) in arguments {
+        write("<parameter=", false);
+        write(key, true);
+        write(">\n", false);
+        match (kind, value) {
+            (_, Json::Str(text)) => write(text, true),
+            (TemplateKind::Qwen3_8, value) | (_, value @ (Json::Array(_) | Json::Object(_))) => {
+                write(&json::dumps_default(value), true);
+            }
+            (TemplateKind::Qwen3_5, value) => write(&py_str_of(value), true),
+        }
+        write("\n</parameter>\n", false);
+    }
+    write("</function>\n</tool_call>", false);
+}
+
+/// Python's `str()` of a value that is no string, object or array.
+fn py_str_of(value: &Json) -> String {
+    match value {
+        Json::Null => "None".into(),
+        Json::Bool(true) => "True".into(),
+        Json::Bool(false) => "False".into(),
+        Json::Float(f) => py_float_repr(*f),
+        value => json::dumps_default(value),
+    }
+}
+
+/// Whether the template `kind` writes the call of `arguments`, an object's JSON text, to
+/// `name` as `raw`. It is held against `raw` as it is written: a call can be nearly all of
+/// an answer, and what reading one may hold is reserved.
+pub(crate) fn written_as(kind: TemplateKind, name: &str, arguments: &str, raw: &str) -> bool {
+    let Ok(Json::Object(arguments)) = json::parse(arguments) else {
+        return false;
+    };
+    let mut left = Some(raw);
+    write_call(kind, name, &arguments, |piece, _| {
+        left = left.and_then(|left| left.strip_prefix(piece));
+    });
+    left == Some("")
 }
 
 /// Which member of a tool call holds its body, as the template selects it:
@@ -499,31 +662,35 @@ fn decode_tool_call_arguments(messages: &mut Json) -> Result<(), ChatError> {
             continue;
         };
         for (c, call) in calls.iter_mut().enumerate() {
-            let Some(body) = tool_call_body(call) else {
-                continue;
-            };
-            let Some((_, arguments)) = body.iter_mut().find(|(k, _)| k == "arguments") else {
-                continue;
-            };
-            let Json::Str(text) = arguments else {
-                continue;
-            };
-            if text.is_empty() {
-                continue;
-            }
-            let parsed = json::parse(text).map_err(|e| {
-                ChatError::InvalidInput(format!(
-                    "messages[{m}].tool_calls[{c}] arguments are not valid JSON: {e}"
-                ))
-            })?;
-            if !matches!(parsed, Json::Object(_)) {
-                return Err(ChatError::InvalidInput(format!(
-                    "messages[{m}].tool_calls[{c}] arguments must be a JSON object"
-                )));
-            }
-            *arguments = parsed;
+            decode_call_arguments(call, m, c)?;
         }
     }
+    Ok(())
+}
+
+/// [`decode_tool_call_arguments`] for `call`, the one at `c` of the message at `m`.
+fn decode_call_arguments(call: &mut Json, m: usize, c: usize) -> Result<(), ChatError> {
+    let arguments = tool_call_body(call)
+        .and_then(|body| body.iter_mut().find(|(k, _)| k == "arguments"))
+        .map(|(_, arguments)| arguments);
+    let Some(arguments) = arguments else {
+        return Ok(());
+    };
+    let text = match arguments {
+        Json::Str(text) if !text.is_empty() => text,
+        _ => return Ok(()),
+    };
+    let parsed = json::parse(text).map_err(|e| {
+        ChatError::InvalidInput(format!(
+            "messages[{m}].tool_calls[{c}] arguments are not valid JSON: {e}"
+        ))
+    })?;
+    if !matches!(parsed, Json::Object(_)) {
+        return Err(ChatError::InvalidInput(format!(
+            "messages[{m}].tool_calls[{c}] arguments must be a JSON object"
+        )));
+    }
+    *arguments = parsed;
     Ok(())
 }
 

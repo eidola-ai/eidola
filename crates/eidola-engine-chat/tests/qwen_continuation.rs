@@ -6,7 +6,9 @@
 //! (`qwen::ChatTemplate::render_continued`). What is held here, for an answer cut
 //! after any of its tokens, however they split its text: where the parser says
 //! the cut can be continued, that prompt is the first one and the tokens sampled,
-//! and what follows is parsed into what the uncut answer would have been.
+//! and what follows is parsed into what the uncut answer would have been. An answer
+//! cut in a call, after one or right after its reasoning goes on from its raw text
+//! (`render_unfinished`).
 
 use std::io::Read;
 use std::ops::Range;
@@ -70,15 +72,19 @@ struct Said {
     reasoning: String,
     content: String,
     calls: Vec<(String, String)>,
+    /// The raw text it was cut off in.
+    raw: Option<String>,
 }
 
 impl Said {
-    /// The answer of which `self` came first and `rest` after.
+    /// The answer of which `self` came first and `rest`, which begins with what its raw
+    /// text became, after.
     fn then(&self, rest: &Said) -> Said {
         Said {
             reasoning: format!("{}{}", self.reasoning, rest.reasoning),
             content: format!("{}{}", self.content, rest.content),
             calls: [&self.calls[..], &rest.calls].concat(),
+            raw: rest.raw.clone(),
         }
     }
 
@@ -95,6 +101,10 @@ impl Said {
         let mut message = json!({"role": "assistant", "content": self.content});
         if !self.reasoning.is_empty() {
             message["reasoning_content"] = json!(self.reasoning);
+        }
+        if !self.calls.is_empty() {
+            let call = |(name, arguments): &(String, String)| json!({"function": {"name": name, "arguments": arguments}});
+            message["tool_calls"] = self.calls.iter().map(call).collect();
         }
         message
     }
@@ -138,14 +148,13 @@ impl Request {
     }
 
     fn continued(&self, said: &Said) -> ContinuedPrompt {
-        self.model
-            .template
-            .render_continued(
-                &self.input(Some(said.message())),
-                &self.options(),
-                said.field(),
-            )
-            .unwrap()
+        let (input, options) = (self.input(Some(said.message())), self.options());
+        let template = &self.model.template;
+        match &said.raw {
+            Some(raw) => template.render_unfinished(&input, &options, raw),
+            None => template.render_continued(&input, &options, said.field()),
+        }
+        .unwrap()
     }
 
     /// Parses output: a new answer's, or what goes on from `before`. The verdict is
@@ -161,18 +170,28 @@ impl Request {
         if let Some(before) = before {
             let continued = self.continued(before);
             let existing = &continued.prompt.text()[continued.field];
-            config = config.continuing_after(before.field().field(), existing);
+            let field = match before.raw {
+                Some(_) => ContinueField::Content,
+                None => before.field(),
+            };
+            config = config.continuing_after(field.field(), existing);
         }
         let tokenizer = &self.model.tokenizer;
         let mut parser = OutputParser::of_tokens(config, PrefixedCallIds("call_".into()));
         let mut detok = Detokenizer::new(true);
         let (mut said, mut decoded) = (Said::default(), 0);
+        let resumed = before.and_then(|before| {
+            let raw = before.raw.as_ref()?;
+            decoded = raw.len();
+            Some(parser.resume(raw, !before.calls.is_empty()))
+        });
         let mut give = |delta: eidola_engine_chat::ChatDelta| {
             said.reasoning.push_str(&delta.reasoning_content);
             said.content.push_str(&delta.content);
             let calls = delta.tool_calls.into_iter();
             said.calls.extend(calls.map(|c| (c.name, c.arguments)));
         };
+        resumed.into_iter().for_each(&mut give);
         for &id in ids {
             let text = detok.push(tokenizer, id).unwrap();
             decoded += text.len();
@@ -195,6 +214,7 @@ impl Request {
         give(parser.finish(StopCause::MaxTokens).0);
         let exact = parser.resumes_exactly();
         assert_eq!(exact, !parser.is_severed());
+        said.raw = parser.unfinished().map(str::to_string);
         (said, exact)
     }
 
@@ -209,9 +229,10 @@ impl Request {
         assert_eq!(text, format!("{prompt}{cut}"));
         assert_eq!(
             &text[continued.field],
-            match said.field() {
-                ContinueField::Content => &said.content,
-                ContinueField::ReasoningContent => &said.reasoning,
+            match (&said.raw, said.field()) {
+                (Some(_), _) if !said.calls.is_empty() => "",
+                (Some(_), _) | (None, ContinueField::Content) => &said.content,
+                (None, ContinueField::ReasoningContent) => &said.reasoning,
             }
         );
 
@@ -238,7 +259,11 @@ impl Request {
             match slot {
                 Slot::Reasoning => turn.reasoning = Some(lengths),
                 Slot::Content => turn.content = Some(lengths),
-                Slot::Call(_) | Slot::Unfinished => panic!("a call in a continued answer"),
+                Slot::Call(at) => {
+                    turn.calls.resize(at + 1, None);
+                    turn.calls[at] = Some(lengths);
+                }
+                Slot::Unfinished => turn.unfinished = Some(lengths),
             }
         }
         let answers = self.messages.iter().filter(|m| m["role"] == "assistant");
@@ -263,11 +288,26 @@ impl Request {
         };
         let inside = |tag: &str| (1..tag.len()).any(|k| text.ends_with(&tag[..k]));
         let reasoning = self.thinks() && !text.contains("</think>");
+        // After its calls, one newline between two, whitespace or another's beginning; and
+        // before one, no more than the beginning of its tag.
+        let calls = || match text.rsplit_once("</tool_call>") {
+            Some((before, after)) => {
+                let begun = after.trim_start();
+                before
+                    .replace("</tool_call>\n<tool_call>", "")
+                    .matches("<tool_call>")
+                    .count()
+                    == 1
+                    && (begun.is_empty()
+                        || "<tool_call>".starts_with(begun)
+                        || begun.starts_with("<tool_call>"))
+            }
+            None => text.contains("<tool_call>") || !inside("<tool_call>"),
+        };
         !text.is_empty()
-            && !(self.thinks() && text.ends_with("</think>"))
             && !(reasoning && inside("</think>"))
             && !(reasoning && inside("<think>") && "<think>".starts_with(&text))
-            && !(self.tools && (text.contains("<tool_call>") || inside("<tool_call>")))
+            && (!self.tools || calls())
     }
 }
 
@@ -465,29 +505,41 @@ fn an_answer_that_went_on_is_checked_by_its_content_alone() {
     }
 }
 
-/// A cut before a call goes on into it; one inside it, or after it, does not go on.
+/// A cut before a call, inside it, after it, in the next and after both goes on, and once
+/// cut there, cut again; one in text after a call does not.
 #[test]
-fn an_answer_goes_on_up_to_its_first_call() {
-    const CALL: &str = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+fn an_answer_goes_on_through_its_calls() {
+    const CALL: &str = "<tool_call>\n<function=bash>\n<parameter=command>\nls -l \"é\"\n\n</parameter>\n</function>\n</tool_call>";
     for request in requests().into_iter().filter(|request| request.tools) {
-        let content = format!("\n\nChecking.\n\n{CALL}\nand more");
-        let ids = sampled(&request, ("Look.\n", &content), false);
-        let (whole, exact) = request.parse(None, &ids);
-        assert_eq!(whole.calls.len(), 1);
-        assert!(!exact, "text after a call");
-        let open = request.model.tokenizer.token_to_id("<tool_call>").unwrap();
-        let call = ids.iter().position(|id| *id == open).unwrap();
-        for cut in 1..ids.len() {
-            let (said, exact) = request.parse(None, &ids[..cut]);
-            assert_eq!(exact, request.can_go_on(&ids[..cut]), "{cut}");
-            assert!(!exact || cut <= call);
-            if exact {
-                request.goes_on_from(&said, &ids[..cut]);
-                let (rest, _) = request.parse(Some(&said), &ids[cut..]);
-                assert_eq!(said.then(&rest), whole, "{cut}");
+        for content in ["\n\nChecking.\n\n", "", "\n\n", " \n"] {
+            for bytes in [false, true] {
+                let text = format!("{content}{CALL}\n{CALL}\n");
+                let ids = sampled(&request, ("Look.\n", &text), bytes);
+                let (whole, exact) = request.parse(None, &ids);
+                assert!(exact && whole.calls.len() == 2 && whole.raw.as_deref() == Some("\n"));
+                let more = [&ids[..], &request.model.tokenizer.encode("and").unwrap()].concat();
+                assert!(!request.parse(None, &more).1, "text after a call");
+                let mut in_calls = 0;
+                for cut in 1..ids.len() {
+                    let (said, exact) = request.parse(None, &ids[..cut]);
+                    assert_eq!(exact, request.can_go_on(&ids[..cut]), "{cut} {said:?}");
+                    if !exact {
+                        continue;
+                    }
+                    in_calls += usize::from(said.raw.is_some());
+                    request.goes_on_from(&said, &ids[..cut]);
+                    let (rest, _) = request.parse(Some(&said), &ids[cut..]);
+                    assert_eq!(said.then(&rest), whole, "{cut}");
+                    for second in cut + 1..ids.len() {
+                        let (more, exact) = request.parse(Some(&said), &ids[cut..second]);
+                        let joined = said.then(&more);
+                        let once = request.parse(None, &ids[..second]);
+                        assert_eq!((joined, exact), once, "{cut}, {second}");
+                    }
+                }
+                assert!(in_calls > 30, "{in_calls}");
             }
         }
-        assert!(request.parse(None, &ids[..call]).1);
     }
 }
 
@@ -602,7 +654,7 @@ fn a_continued_message_is_data() {
         let said = |reasoning: &str, content: &str| Said {
             reasoning: reasoning.into(),
             content: content.into(),
-            calls: Vec::new(),
+            ..Said::default()
         };
         let names: Vec<String> = (0..tokenizer.vocab_size() as u32)
             .filter(|id| tokenizer.is_added(*id))

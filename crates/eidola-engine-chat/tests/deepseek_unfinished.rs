@@ -342,6 +342,9 @@ fn what_resumes() {
         (with(&parameter(true, "a｜DSML｜b")), false),
         (with(&parameter(true, "a</think>b")), false),
         (open.replace(">x<", ">x</think><"), false),
+        // Its tokenizer composes nothing.
+        (with(&parameter(true, "cafe\u{301}")), true),
+        (open.replace(">x<", ">cafe\u{301}<"), true),
     ];
     let tools = || Some(declaring(NAMED));
     for (text, expected) in cases {

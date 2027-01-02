@@ -737,6 +737,28 @@ fn random(dev: &DevModel, seeds: Range<u64>) {
     assert!(seen.warned > 10 && seen.warned_at_end > 3, "{seen:?}");
 }
 
+/// Bytes that are no text at every token of a call, and at places in one whose tags are spelled:
+/// the text read is longer than what was sampled from there on.
+fn broken(dev: &DevModel) {
+    let model = dev.loaded();
+    let asked = request(dev, Some("none"), None);
+    let call = call(model.codec().format(), "weather", "Zürich");
+    let mut seen = Seen::default();
+    let strays = [&[0xff][..], &[0xe2, 0x82]];
+    for (ids, apart) in [
+        (tagged(&model, &call), 1),
+        (spelled(&model, call.as_bytes()), 9),
+    ] {
+        for at in (0..=ids.len()).step_by(apart) {
+            let stray = spelled(&model, strays[at % 2]);
+            let answer = [&ids[..at], &stray, &ids[at..]].concat();
+            hold(&model, &asked, &answer, 0, &mut seen);
+        }
+    }
+    eprintln!("{}: {seen:?}", dev.id);
+    assert!(seen.warned + seen.warned_at_end > 20, "{seen:?}");
+}
+
 macro_rules! held {
     ($($name:ident: $dev:ident;)*) => {$(
         mod $name {
@@ -750,6 +772,11 @@ macro_rules! held {
             #[test]
             fn what_came_before_the_event_resumes_in_random_answers() {
                 random(&$dev, 0..60);
+            }
+
+            #[test]
+            fn what_came_before_the_event_resumes_around_broken_bytes() {
+                broken(&$dev);
             }
         }
     )*};

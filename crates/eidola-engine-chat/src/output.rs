@@ -21,9 +21,9 @@
 //!
 //! A response cut off by `length` keeps the calls already completed; a call
 //! whose closing tag never arrived is given out as content (see
-//! [`crate::tool_call::xml`] and [`crate::deepseek::output`]), but for
-//! DeepSeek-V4.1's, whose block is kept apart as raw text that a later request goes
-//! on from ([`OutputParser::unfinished`]).
+//! [`crate::tool_call::xml`] and [`crate::deepseek::output`]), but in the formats
+//! that take one back (all but MiMo-V2.6), where its block is kept apart as raw text
+//! that a later request goes on from ([`OutputParser::unfinished`]).
 
 use std::ops::Range;
 
@@ -36,6 +36,8 @@ use crate::args::ToolSchemas;
 use crate::deepseek::IMAGE_PLACEHOLDER;
 use crate::deepseek::output::{Cut, DsmlParser, ReasoningSplitter, call_controls};
 use crate::error::ChatError;
+use crate::qwen::template::TemplateKind;
+use crate::qwen4::call_start;
 use crate::reasoning::{ReasoningDelta, ReasoningExtent, ReasoningParser};
 use crate::tokenizer::{Detokenizer, Tokenizer};
 use crate::tool_call::xml::{Markup, ToolCallParser};
@@ -100,9 +102,16 @@ pub struct OutputConfig {
 /// there, inside the reasoning or in the answer. `None` for a new assistant turn.
 #[derive(Clone, Debug)]
 enum Format {
-    Mimo { continuing: Option<Composing> },
-    DeepSeek { continuing: Option<Continued> },
-    Qwen { continuing: Option<Composing> },
+    Mimo {
+        continuing: Option<Composing>,
+    },
+    DeepSeek {
+        continuing: Option<Continued>,
+    },
+    Qwen {
+        kind: TemplateKind,
+        continuing: Option<Composing>,
+    },
 }
 
 /// The field a MiMo-V2.6, Qwen3.8 or Qwen3.5 output continues, whose tokenizers put a
@@ -153,7 +162,10 @@ impl OutputConfig {
     /// [`crate::qwen::RenderOptions::enable_thinking`] as `enable_thinking`;
     /// `tools` are the request's, from [`ToolSchemas::from_tools`].
     pub fn qwen3_8(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
-        let format = Format::Qwen { continuing: None };
+        let format = Format::Qwen {
+            kind: TemplateKind::Qwen3_8,
+            continuing: None,
+        };
         OutputConfig::of(format, enable_thinking != Some(false), tools)
     }
 
@@ -162,7 +174,10 @@ impl OutputConfig {
     /// Qwen3.8's markup and parsers, the output in the reasoning only when the
     /// prompt opened it (`Some(true)`; Qwen3.5 does not think by default).
     pub fn qwen3_5(enable_thinking: Option<bool>, tools: Option<ToolSchemas>) -> OutputConfig {
-        let format = Format::Qwen { continuing: None };
+        let format = Format::Qwen {
+            kind: TemplateKind::Qwen3_5,
+            continuing: None,
+        };
         OutputConfig::of(format, enable_thinking == Some(true), tools)
     }
 
@@ -206,7 +221,7 @@ impl OutputConfig {
                     image_prefix,
                 });
             }
-            Format::Mimo { continuing } | Format::Qwen { continuing } => {
+            Format::Mimo { continuing } | Format::Qwen { continuing, .. } => {
                 *continuing = Some(Composing {
                     field,
                     tail: is_nfc(existing.chars()).then(|| composable_tail(existing).to_string()),
@@ -339,11 +354,18 @@ impl Tools {
         }
     }
 
-    /// [`DsmlParser::cut`]; `None` for the formats that take no raw text back.
+    /// [`ToolCallParser::cut`] and [`DsmlParser::cut`].
     fn cut(&mut self) -> Option<Cut> {
         match self {
-            Tools::Xml(_) => None,
+            Tools::Xml(parser) => parser.cut(),
             Tools::DeepSeek(parser) => parser.cut(),
+        }
+    }
+
+    fn resume_after_calls(&mut self) {
+        match self {
+            Tools::Xml(parser) => parser.resume_after_calls(),
+            Tools::DeepSeek(parser) => parser.resume_after_calls(),
         }
     }
 }
@@ -435,7 +457,7 @@ impl GivenOut {
         let (field, new_turn) = match format {
             Format::Mimo { continuing } => (continuing.as_ref().map(|c| c.field), 1),
             Format::DeepSeek { continuing } => (continuing.map(|c| c.field), 0),
-            Format::Qwen { continuing } => (continuing.as_ref().map(|c| c.field), 0),
+            Format::Qwen { continuing, .. } => (continuing.as_ref().map(|c| c.field), 0),
         };
         let mut severed = false;
         // The spelling of a field whose text in the prompt is the continued one's, or is
@@ -448,7 +470,7 @@ impl GivenOut {
                 severed |= begun == IMAGE_PLACEHOLDER.len();
                 Spelling::NoImage(IMAGE_PLACEHOLDER[..begun].to_string())
             }
-            Format::Mimo { continuing } | Format::Qwen { continuing } => {
+            Format::Mimo { continuing } | Format::Qwen { continuing, .. } => {
                 let tail = match continuing.as_ref().filter(|_| continued) {
                     Some(continued) => continued.tail.clone(),
                     None => Some(String::new()),
@@ -469,7 +491,7 @@ impl GivenOut {
             severed,
             whole: false,
             after_calls: false,
-            in_calls: matches!(format, Format::DeepSeek { .. }).then(Vec::new),
+            in_calls: (!matches!(format, Format::Mimo { .. })).then(Vec::new),
         }
     }
 
@@ -600,12 +622,14 @@ impl OutputParser {
             }
             | Format::Qwen {
                 continuing: Some(Composing { field, .. }),
+                ..
             } => think(ReasoningParser::resuming(
                 *field == ContinueField::ReasoningContent,
             )),
-            Format::Mimo { continuing: None } | Format::Qwen { continuing: None } => {
-                think(ReasoningParser::new(thinking))
-            }
+            Format::Mimo { continuing: None }
+            | Format::Qwen {
+                continuing: None, ..
+            } => think(ReasoningParser::new(thinking)),
             Format::DeepSeek { continuing } => {
                 let thinking =
                     continuing.map_or(thinking, |c| c.field == ContinueField::ReasoningContent);
@@ -617,9 +641,9 @@ impl OutputParser {
             reasoning,
             tools: tools.map(|schemas| match &format {
                 Format::Mimo { .. } => Tools::Xml(ToolCallParser::new(schemas, ids)),
-                Format::Qwen { .. } => {
-                    Tools::Xml(ToolCallParser::in_markup(Markup::Newlines, schemas, ids))
-                }
+                Format::Qwen { kind, .. } => Tools::Xml(
+                    ToolCallParser::in_markup(Markup::Newlines, schemas, ids).sent_back_by(*kind),
+                ),
                 Format::DeepSeek { .. } => Tools::DeepSeek(DsmlParser::new(schemas, ids)),
             }),
             tool_calls_emitted: false,
@@ -638,12 +662,17 @@ impl OutputParser {
     pub fn resume(&mut self, raw: &str, after_calls: bool) -> ChatDelta {
         self.opened = true;
         self.given.after_calls = after_calls;
-        if !after_calls {
-            for at in call_controls(raw) {
-                self.added_token(at);
-            }
-        } else if let Some(Tools::DeepSeek(parser)) = &mut self.tools {
-            parser.resume_after_calls();
+        let controls = match self.reasoning {
+            Reasoning::Think(_) => call_start(raw).into_iter().collect(),
+            // The format writes one block a turn.
+            Reasoning::DeepSeek(_) if after_calls => Vec::new(),
+            Reasoning::DeepSeek(_) => call_controls(raw),
+        };
+        for at in controls {
+            self.added_token(at);
+        }
+        if let Some(tools) = self.tools.as_mut().filter(|_| after_calls) {
+            tools.resume_after_calls();
         }
         self.push_text(raw)
     }
@@ -696,23 +725,24 @@ impl OutputParser {
     /// prompt, nothing dropped and nothing added, so that a resumed parse of the rest
     /// splits exactly as an uninterrupted one would. Each of these makes it false:
     ///
-    /// - a tool call, or a tool-call block begun; but for DeepSeek-V4.1, where the calls
-    ///   and the raw text after them ([`Self::unfinished`]) are sent back too, a block the
-    ///   encoder writes otherwise, or with other control tokens than were sampled, one of
-    ///   no calls, one that is none, and anything but whitespace after a block;
+    /// - in MiMo-V2.6's, a tool call, or a tool-call block begun. In the other formats
+    ///   the calls and the raw text after them ([`Self::unfinished`]) are sent back too:
+    ///   there, a block the format writes otherwise, or after other whitespace, or with
+    ///   other control tokens than were sampled, one of no calls, one that is none, and
+    ///   anything but whitespace after a block;
     /// - a token skipped by `push_token`, and lossy UTF-8 anywhere (invalid bytes
     ///   mid-stream or a final character left incomplete);
     /// - nothing given out at all;
     /// - a repeated or (MiMo's, which no prompt writes) missing `<think>`, except
     ///   DeepSeek's repeated one, which is text; reasoning ended by a tool-call block
-    ///   instead of `</think>`, and, but for DeepSeek-V4.1, a `</think>` with no answer
-    ///   after it;
+    ///   instead of `</think>`, and, in MiMo-V2.6's, a `</think>` with no answer after
+    ///   it;
     /// - an ending inside a possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`): its
     ///   text is byte-exact, but a resumed parser would not know it is mid-delimiter;
     /// - DeepSeek reasoning or content that spells its image placeholder (its encoder
     ///   refuses that text in the message sent back, however the model wrote it);
-    /// - text of any other format that is not in NFC (their tokenizers compose a
-    ///   prompt's).
+    /// - text of any other format, a call's too, that is not in NFC (their tokenizers
+    ///   compose a prompt's).
     ///
     /// **With the same control tokens as well as the same text**, where the parser is
     /// told of them ([`Self::push_token`], [`Self::added_token`]). A continued prompt
@@ -854,13 +884,15 @@ impl OutputParser {
         };
         // Text before a block that is given out only now follows one that was not calls.
         self.given.severed |= !cut.content.is_empty();
+        let composes = matches!(self.given.content.spelling, Spelling::Nfc(_));
+        self.given.severed |= composes && !is_nfc(cut.raw.chars());
         self.given.take_block(&self.reasoning, from, &cut.block);
         Some(cut)
     }
 }
 
 /// Whether NFC leaves `text` as it is.
-fn is_nfc(text: impl Iterator<Item = char> + Clone) -> bool {
+pub(crate) fn is_nfc(text: impl Iterator<Item = char> + Clone) -> bool {
     match is_nfc_quick(text.clone()) {
         IsNormalized::Yes => true,
         IsNormalized::No => false,

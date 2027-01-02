@@ -116,7 +116,7 @@ fn asked() -> Value {
 }
 
 /// `asked` with `items` as its answer, their lengths where `replay` has them, and what
-/// follows it: each call's result, or the user.
+/// follows it: the result of each call since the question, or the user.
 fn next(asked: &Value, items: &[Item], replay: Option<&Replay>) -> Value {
     let mut next = asked.clone();
     let input = next["input"].as_array_mut().unwrap();
@@ -127,13 +127,11 @@ fn next(asked: &Value, items: &[Item], replay: Option<&Replay>) -> Value {
         }
         input.push(item);
     }
-    let calls: Vec<Value> = items
+    let calls: Vec<Value> = input
         .iter()
-        .filter_map(|item| match item {
-            Item::FunctionCall { call_id, .. } => {
-                Some(json!({"type": "function_call_output", "call_id": call_id, "output": "sun"}))
-            }
-            _ => None,
+        .filter(|item| item["type"] == "function_call")
+        .map(|call| {
+            json!({"type": "function_call_output", "call_id": call["call_id"], "output": "sun"})
         })
         .collect();
     if calls.is_empty() {
