@@ -60,7 +60,8 @@ pub enum Key {
         mode: Fields,
     },
     /// Which of a key's requests reuse the work done on their earlier turns:
-    /// `auto` every one, `named` only those that send a `prompt_cache_key`.
+    /// `auto` every one, `named` only those that name a cache, with a
+    /// `prompt_cache_key` or the session header Claude Code sends.
     Cache {
         id: String,
         #[arg(value_enum)]

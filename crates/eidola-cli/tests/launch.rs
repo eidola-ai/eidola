@@ -276,6 +276,7 @@ fn an_agent_that_cannot_be_started_is_named_before_the_key_is_sent() {
         ("opencode", "1.18.0", "2.0.0"),
         ("pi", "1.11.9", "1.12.0"),
         ("goose", "1.63.2", "1.64.0"),
+        ("claude", "2.1.357 (Claude Code)", "2.1.358"),
     ] {
         let home = tempfile::tempdir().unwrap();
         let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
@@ -706,13 +707,125 @@ fn goose_reads_the_settings_the_user_has() {
     }
 }
 
+/// What a stand-in for Claude Code prints of how it was started: its arguments,
+/// then every variable of its environment that is its own.
+const CLAUDE: &str = r#"printf '%s\n' "$#" "$@"
+/usr/bin/env | /usr/bin/grep -E '^(ANTHROPIC|CLAUDE|ENABLE)_' | /usr/bin/sed 's/=test-only-credential$/=the key/'
+exit 37"#;
+
+#[test]
+fn claude_code_is_configured_twice_but_for_the_key_in_a_home_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    let own = home.path().join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    install(home.path(), "claude", "2.1.358 (Claude Code)", CLAUDE);
+    let launch = |proxy: &Proxy, prompt: &[&str]| {
+        let mut cmd = launch_agent("claude", home.path(), proxy.address);
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_SCOPES",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CONFIG_DIR",
+        ] {
+            cmd.env(name, "theirs");
+        }
+        started(cmd.args(prompt).output().unwrap())
+    };
+    let folder = own_folder(home.path(), "claude");
+    for (published, limits) in [
+        (
+            r#"{"id":"fixture@mock","context_length":262144,"max_output_tokens":65536}"#,
+            &[
+                ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "262144"),
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "65536"),
+            ][..],
+        ),
+        (r#"{"id":"fixture@mock"}"#, &[]),
+    ] {
+        let proxy = proxy("200 OK", "", published);
+        let (args, environment) = launch(&proxy, &[]);
+        let address = format!("http://{}", proxy.address);
+        let mut shared = vec![
+            ("ANTHROPIC_BASE_URL", address.as_str()),
+            ("ANTHROPIC_DEFAULT_FABLE_MODEL", "fixture@mock"),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "fixture@mock"),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "fixture@mock"),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "fixture@mock"),
+            ("ANTHROPIC_MODEL", "fixture@mock"),
+            ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
+            ("CLAUDE_CODE_AUTO_MODE_MODEL", "fixture@mock"),
+            ("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1"),
+            ("CLAUDE_CODE_DISABLE_ARTIFACT", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
+            ("CLAUDE_CODE_SUBAGENT_MODEL", "fixture@mock"),
+            ("CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "1"),
+            ("ENABLE_TOOL_SEARCH", "false"),
+        ];
+        shared.extend(limits);
+        let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "env": shared.iter().copied().collect::<std::collections::BTreeMap<_, _>>(),
+                "permissions": {
+                    "defaultMode": "default",
+                    "deny": ["WebFetch", "WebSearch"],
+                },
+            })
+        );
+        assert_eq!(args[0], "--settings");
+        assert_eq!(args[2..], ["--model", "fixture@mock"]);
+
+        // Only the environment holds the key, and what has Claude Code take
+        // the address and the key from nowhere else.
+        shared.extend([
+            ("ANTHROPIC_AUTH_TOKEN", "the key"),
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("CLAUDE_CONFIG_DIR", folder.to_str().unwrap()),
+        ]);
+        let mut expected: Vec<String> = shared.iter().map(|(n, v)| format!("{n}={v}")).collect();
+        expected.sort();
+        let mut environment = environment;
+        environment.sort();
+        assert_eq!(environment, expected);
+
+        let (args, _) = launch(&proxy, &["--prompt=--version now"]);
+        assert_eq!(
+            args[4..],
+            ["--print", "--no-session-persistence", "--", "--version now"]
+        );
+    }
+    // Private to this account, and empty: what Claude Code asks at its first
+    // start, such as whether a project is trusted, is not answered for the user.
+    let mode = folder.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(folder.read_dir().unwrap().count(), 0);
+    assert_eq!(own.read_dir().unwrap().count(), 0);
+}
+
 /// An HTTP proxy the environment names is not given the agent's requests, and
 /// the hosts it was already kept from stay so.
 #[test]
 fn an_agent_reaches_the_proxy_directly() {
     let home = tempfile::tempdir().unwrap();
     let proxy = proxy("200 OK", "", r#"{"id":"fixture@mock"}"#);
-    for agent in ["codex", "goose", "opencode", "pi"] {
+    for agent in ["claude", "codex", "goose", "opencode", "pi"] {
         install(
             home.path(),
             agent,
