@@ -480,6 +480,7 @@ enum ModelCommand {
     },
     /// Download a model from a `.gguf` URL (direct, or a Hugging Face file
     /// page) into Eidola's models directory; the finished download is added.
+    /// For a model in several files, a link to any of them downloads them all.
     /// Waits with a progress line.
     Download {
         /// The model's URL

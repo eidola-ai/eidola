@@ -24,6 +24,12 @@ pub enum LocalModelFailure {
     DownloadInterrupted { detail: String },
     /// The server stopped sending for this long.
     DownloadStalled { seconds: u64 },
+    /// The server answered an error status for one file of a split model.
+    DownloadPartRefused { file_name: String, status: u16 },
+    /// One file of a split model is not the part its name says.
+    DownloadPartWrong { file_name: String },
+    /// The model needs more bytes of disk than are free.
+    DownloadTooLarge { needed: u64, available: u64 },
     /// What arrived could not be kept on disk.
     DownloadNotSaved { step: SaveStep, detail: String },
     /// A file of the download's name turned up while it was under way.
@@ -186,6 +192,25 @@ impl fmt::Display for LocalModelFailure {
             Self::DownloadStalled { seconds } => {
                 write!(f, "{LEAD}download stalled: nothing received for {seconds}s")
             }
+            Self::DownloadPartRefused { file_name, status } => write!(
+                f,
+                "{LEAD}download failed: the server answered HTTP {status} for `{file_name}`, a \
+                 part of this model"
+            ),
+            Self::DownloadPartWrong { file_name } => write!(
+                f,
+                "{LEAD}download failed: what the server sent for `{file_name}` is not that part \
+                 of this model"
+            ),
+            Self::DownloadTooLarge { needed, available } => {
+                let gib = |b: &u64| *b as f64 / (1u64 << 30) as f64;
+                write!(
+                    f,
+                    "{LEAD}not enough disk space: the model needs {:.1} GiB and {:.1} GiB is free",
+                    gib(needed),
+                    gib(available)
+                )
+            }
             Self::DownloadNotSaved { step, detail } => {
                 let step = match step {
                     SaveStep::CreateFolder => "create models directory",
@@ -257,6 +282,14 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "local model error: download failed: HTTP 404"
+        );
+        let large = LocalModelFailure::DownloadTooLarge {
+            needed: 31 << 30,
+            available: 3 << 29,
+        };
+        assert_eq!(
+            large.to_string(),
+            "local model error: not enough disk space: the model needs 31.0 GiB and 1.5 GiB is free"
         );
         let unsaved = LocalModelFailure::DownloadNotSaved {
             step: SaveStep::Write,

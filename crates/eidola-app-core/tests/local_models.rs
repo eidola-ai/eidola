@@ -2661,3 +2661,567 @@ fn a_local_answer_records_its_hash_and_an_accepted_change_is_an_update() {
         assert!(agent().model_notices.is_empty());
     });
 }
+
+// ===========================================================================
+// Split models: one model in several files
+// ===========================================================================
+
+/// How the part server answers for one file.
+#[derive(Clone)]
+enum Served {
+    Whole(Vec<u8>),
+    /// A head that declares all of these bytes, this many of them, silence.
+    Stalls(Vec<u8>, usize),
+    /// A head that declares all of these bytes, this many of them, the end.
+    Cut(Vec<u8>, usize),
+    /// The whole file, once the test lets it go.
+    Held(Vec<u8>),
+    /// A size in answer to a range, and a refusal of the file itself.
+    SizeOnly(u64, u16),
+    Status(u16),
+}
+
+/// A file host: what it serves for each path, whether it answers a range with
+/// one, and every request it had (its target, and whether it was for a range).
+struct PartServer {
+    base: String,
+    files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Served>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sizes {
+    /// `206` and `Content-Range`.
+    Range,
+    /// The range is ignored: `200` and the whole `Content-Length`.
+    Length,
+    /// No length at all, for any file.
+    Unsaid,
+}
+
+impl PartServer {
+    fn start(rt: &tokio::runtime::Runtime, sizes: Sizes) -> Self {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let server = PartServer {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            files: Default::default(),
+            asked: Default::default(),
+            release: Default::default(),
+        };
+        let (files, asked) = (server.files.clone(), server.asked.clone());
+        let release = server.release.clone();
+        rt.spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let (files, asked) = (files.clone(), asked.clone());
+                let release = release.clone();
+                tokio::spawn(async move {
+                    let mut sock = tokio::io::BufReader::new(sock);
+                    let (mut target, mut range) = (String::new(), false);
+                    loop {
+                        let mut line = String::new();
+                        if sock.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if target.is_empty() {
+                            target = line.split(' ').nth(1).unwrap().to_string();
+                        }
+                        range |= line.to_ascii_lowercase().starts_with("range:");
+                    }
+                    asked.lock().unwrap().push((target.clone(), range));
+                    let path = target.split('?').next().unwrap();
+                    let served = files.lock().unwrap().get(path).cloned();
+                    if matches!(served, Some(Served::Held(_))) && !range {
+                        release.notified().await;
+                    }
+                    let (status, size, body, stays) = match served.unwrap_or(Served::Status(404)) {
+                        Served::Whole(b) | Served::Held(b) => (200, b.len() as u64, b, false),
+                        Served::Stalls(b, n) => (200, b.len() as u64, b[..n].to_vec(), true),
+                        Served::Cut(b, n) => (200, b.len() as u64, b[..n].to_vec(), false),
+                        Served::SizeOnly(size, _) if range => (200, size, vec![0], false),
+                        Served::SizeOnly(_, status) | Served::Status(status) => {
+                            (status, 0, Vec::new(), false)
+                        }
+                    };
+                    let head = match sizes {
+                        Sizes::Range if range && status == 200 => format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{size}\r\n\
+                             Content-Length: 1\r\n"
+                        ),
+                        Sizes::Unsaid => format!("HTTP/1.1 {status} X\r\n"),
+                        _ => format!("HTTP/1.1 {status} X\r\nContent-Length: {size}\r\n"),
+                    };
+                    let body = if head.contains(" 206 ") {
+                        &[0]
+                    } else {
+                        &body[..]
+                    };
+                    let _ = sock
+                        .write_all(format!("{head}Connection: close\r\n\r\n").as_bytes())
+                        .await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.flush().await;
+                    if stays && !head.contains(" 206 ") {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        server
+    }
+
+    fn serve(&self, name: &str, served: Served) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(format!("/repo/{name}"), served);
+    }
+
+    fn url(&self, name: &str) -> String {
+        format!("{}/repo/{name}", self.base)
+    }
+
+    /// The files asked for whole, in order.
+    fn fetched(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|(_, range)| !range)
+            .map(|(target, _)| target.clone())
+            .collect()
+    }
+}
+
+fn big(index: u16) -> String {
+    format!("big-{index:05}-of-00003.gguf")
+}
+
+/// Part `index` of `count` as a splitter writes it: what the part is comes
+/// after the model's own keys.
+fn part_of(index: u16, count: u16) -> Vec<u8> {
+    let mut bytes = b"GGUF\x03\0\0\0".to_vec();
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    let text = |bytes: &mut Vec<u8>, s: &str| {
+        bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(s.as_bytes());
+    };
+    let first = index == 1;
+    bytes.extend_from_slice(&(if first { 4u64 } else { 2 }).to_le_bytes());
+    if first {
+        for (key, value) in [
+            ("general.architecture", "llama"),
+            ("general.name", "Big Model"),
+        ] {
+            text(&mut bytes, key);
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            text(&mut bytes, value);
+        }
+    }
+    for (key, value) in [("split.no", index - 1), ("split.count", count)] {
+        text(&mut bytes, key);
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(&vec![index as u8; 1000 * usize::from(index)]);
+    bytes
+}
+
+fn whole_model() -> Vec<u8> {
+    (1..=3).flat_map(|k| part_of(k, 3)).collect()
+}
+
+/// A core whose detection sees its own store alone, and a server with every
+/// part of `big`.
+fn split_setup(sizes: Sizes) -> (AppCore, tempfile::TempDir, PartServer) {
+    let (core, dir) = bare_core();
+    core.test_set_detection_home(dir.path().join("home"));
+    let server = PartServer::start(core.runtime(), sizes);
+    for k in 1..=3 {
+        server.serve(&big(k), Served::Whole(part_of(k, 3)));
+    }
+    (core, dir, server)
+}
+
+fn start(core: &AppCore, url: String) -> Result<String, AppError> {
+    core.runtime().block_on(core.download_local_model(url))
+}
+
+/// Everything in the store, as paths relative to it.
+fn stored(dir: &tempfile::TempDir) -> Vec<String> {
+    fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let path = entry.path();
+            out.push(path.strip_prefix(root).unwrap().display().to_string());
+            if path.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let root = dir.path().join("data/models");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// The model is offered nowhere: not to a picker, and not by detection.
+fn assert_nowhere(core: &AppCore) {
+    assert!(local_ids(core).is_empty(), "{:?}", local_ids(core));
+    let detected = core
+        .runtime()
+        .block_on(core.detect_local_models())
+        .expect("detect");
+    assert!(detected.is_empty(), "{detected:?}");
+}
+
+fn failed(core: &AppCore) -> eidola_app_core::LocalModelInfo {
+    wait_for_state(core, |s| {
+        s.models
+            .iter()
+            .any(|m| m.slug == "big" && m.failure.is_some())
+    });
+    model_row(core, "big")
+}
+
+fn finished(core: &AppCore) -> eidola_app_core::LocalModelInfo {
+    let state = wait_for_state(core, |s| {
+        s.models
+            .iter()
+            .any(|m| m.slug == "big" && !matches!(m.status, LocalModelStatus::Downloading { .. }))
+    });
+    let row = state.models.into_iter().find(|m| m.slug == "big").unwrap();
+    assert_eq!(row.failure, None);
+    row
+}
+
+fn downloading(received: u64) -> impl Fn(&eidola_app_core::LocalModelsState) -> bool {
+    move |s| {
+        s.models.iter().any(|m| {
+            m.slug == "big"
+                && matches!(m.status, LocalModelStatus::Downloading { received: r, .. }
+                    if r >= received)
+        })
+    }
+}
+
+/// A link to any part brings every part, and the model is the one adding the
+/// same files from disk makes: the same id, hash, size and name.
+#[test]
+fn a_link_to_any_part_downloads_the_model_adding_it_from_disk_gives() {
+    run(|| {
+        for (k, sizes) in [(1, Sizes::Range), (2, Sizes::Length), (3, Sizes::Unsaid)] {
+            let (core, dir, server) = split_setup(sizes);
+            let id = start(&core, format!("{}?download=true", server.url(&big(k)))).unwrap();
+            assert_eq!(id, "big@local");
+            let row = finished(&core);
+            assert_eq!(row.sha256, Some(sha256_hex(&whole_model())));
+            assert_eq!(row.size_bytes, Some(whole_model().len() as u64));
+            assert_eq!(row.display_name, "Big Model");
+            assert_eq!(row.integrity, Some(LocalModelIntegrity::Intact));
+            assert_eq!(row.source_url, Some(server.url(&big(1))));
+            assert!(row.selectable());
+            assert_eq!(
+                stored(&dir),
+                [
+                    "big".to_string(),
+                    format!("big/{}", big(1)),
+                    format!("big/{}", big(2)),
+                    format!("big/{}", big(3)),
+                ]
+            );
+            assert_eq!(
+                server.fetched(),
+                [1, 2, 3].map(|n| format!("/repo/{}?download=true", big(n)))
+            );
+
+            // The same files, added from a folder of another profile.
+            let (other, other_dir) = bare_core();
+            let folder = other_dir.path().join("mine");
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in 1..=3 {
+                std::fs::write(folder.join(big(n)), part_of(n, 3)).unwrap();
+            }
+            let added = other
+                .runtime()
+                .block_on(other.add_local_model(LocalModelSpec {
+                    source: LocalModelSource::File,
+                    root: None,
+                    locator: folder.join(big(1)).display().to_string(),
+                }))
+                .unwrap();
+            let theirs = model_row(&other, "big");
+            assert_eq!(
+                (added, theirs.sha256, theirs.size_bytes, theirs.display_name),
+                (id, row.sha256, row.size_bytes, row.display_name)
+            );
+
+            core.runtime()
+                .block_on(core.delete_local_model("big@local".into()))
+                .unwrap();
+            assert!(stored(&dir).is_empty(), "{:?}", stored(&dir));
+        }
+    });
+}
+
+/// The size shown is every part's from before the first byte of the model,
+/// and the progress runs through them all.
+#[test]
+fn the_size_shown_is_every_parts_from_the_start() {
+    run(|| {
+        for sizes in [Sizes::Range, Sizes::Length] {
+            let (core, _dir, server) = split_setup(sizes);
+            server.serve(&big(1), Served::Stalls(part_of(1, 3), 0));
+            start(&core, server.url(&big(1))).unwrap();
+            let whole = whole_model().len() as u64;
+            wait_for_state(&core, |s| {
+                s.models.iter().any(|m| {
+                    m.status
+                        == LocalModelStatus::Downloading {
+                            received: 0,
+                            total: Some(whole),
+                        }
+                })
+            });
+
+            core.runtime()
+                .block_on(core.cancel_local_model_download("big@local".into()))
+                .unwrap();
+            wait_for_state(&core, |s| s.models.is_empty());
+            server.serve(&big(1), Served::Whole(part_of(1, 3)));
+            server.serve(&big(2), Served::Stalls(part_of(2, 3), 10));
+            start(&core, server.url(&big(1))).unwrap();
+            let so_far = part_of(1, 3).len() as u64 + 10;
+            wait_for_state(&core, |s| {
+                s.models.iter().any(|m| {
+                    m.status
+                        == LocalModelStatus::Downloading {
+                            received: so_far,
+                            total: Some(whole),
+                        }
+                })
+            });
+        }
+    });
+}
+
+/// A model that does not fit is refused before any of it is fetched, by what
+/// all its parts need.
+#[test]
+fn a_split_model_larger_than_the_disk_is_refused_before_it_starts() {
+    run(|| {
+        let (core, dir, server) = split_setup(Sizes::Range);
+        // No one part is larger than a disk; the three together are.
+        let available = fs4::available_space(dir.path()).unwrap();
+        for k in 1..=3 {
+            server.serve(&big(k), Served::SizeOnly(available / 2, 500));
+        }
+        start(&core, server.url(&big(1))).unwrap();
+        let failure = failed(&core).failure.unwrap();
+        assert!(
+            matches!(failure, LocalModelFailure::DownloadTooLarge { needed, .. }
+                if needed == available / 2 * 3),
+            "{failure:?}"
+        );
+        assert!(server.fetched().is_empty(), "{:?}", server.fetched());
+        assert!(stored(&dir).is_empty());
+    });
+}
+
+/// A part the server does not have is named before any part is fetched.
+#[test]
+fn a_missing_part_is_named_before_the_first_byte() {
+    run(|| {
+        let (core, dir, server) = split_setup(Sizes::Range);
+        server.serve(&big(3), Served::Status(404));
+        start(&core, server.url(&big(1))).unwrap();
+        let row = failed(&core);
+        assert_eq!(
+            row.failure,
+            Some(LocalModelFailure::DownloadPartRefused {
+                file_name: big(3),
+                status: 404,
+            })
+        );
+        assert!(row.last_error.unwrap().contains(&big(3)));
+        assert!(server.fetched().is_empty(), "{:?}", server.fetched());
+        assert!(stored(&dir).is_empty());
+        assert_nowhere(&core);
+    });
+}
+
+/// However the second part fails, the first goes with it, and the retry the
+/// failed row offers downloads the whole model.
+#[test]
+fn a_failure_in_a_later_part_leaves_nothing_and_can_be_retried() {
+    run(|| {
+        let size = part_of(2, 3).len() as u64;
+        let wrong = |failure: &LocalModelFailure| {
+            *failure == LocalModelFailure::DownloadPartWrong { file_name: big(2) }
+        };
+        type Says = Box<dyn Fn(&LocalModelFailure) -> bool>;
+        let cases: Vec<(Served, Says)> = vec![
+            (
+                Served::SizeOnly(size, 503),
+                Box::new(|f| {
+                    *f == LocalModelFailure::DownloadPartRefused {
+                        file_name: big(2),
+                        status: 503,
+                    }
+                }),
+            ),
+            (
+                Served::Cut(part_of(2, 3), 40),
+                Box::new(|f| matches!(f, LocalModelFailure::DownloadInterrupted { .. })),
+            ),
+            // Another part, a part of another set, a file that is no part,
+            // and a page where a file should be.
+            (Served::Whole(part_of(3, 3)), Box::new(wrong)),
+            (Served::Whole(part_of(2, 4)), Box::new(wrong)),
+            (Served::Whole(gguf(b"whole")), Box::new(wrong)),
+            (
+                Served::Whole(b"<html>sign in</html>".to_vec()),
+                Box::new(wrong),
+            ),
+        ];
+        for (served, says) in cases {
+            let (core, dir, server) = split_setup(Sizes::Range);
+            server.serve(&big(2), served);
+            start(&core, server.url(&big(2))).unwrap();
+            let row = failed(&core);
+            let failure = row.failure.clone().unwrap();
+            assert!(says(&failure), "{failure:?}");
+            assert!(!row.on_disk);
+            assert_eq!(
+                server.fetched(),
+                [1, 2].map(|n| format!("/repo/{}", big(n))),
+                "no part after the one that failed"
+            );
+            assert!(stored(&dir).is_empty(), "{failure:?}: {:?}", stored(&dir));
+            assert_nowhere(&core);
+
+            server.serve(&big(2), Served::Whole(part_of(2, 3)));
+            start(&core, row.source_url.unwrap()).unwrap();
+            assert_eq!(finished(&core).sha256, Some(sha256_hex(&whole_model())));
+        }
+    });
+}
+
+/// Until every part is there the model is offered nowhere, and a cancel in a
+/// later part removes the earlier ones.
+#[test]
+fn a_cancel_in_a_later_part_leaves_nothing() {
+    run(|| {
+        let (core, dir, server) = split_setup(Sizes::Range);
+        // The last part short of its end: every part is there by name.
+        let last = part_of(3, 3);
+        server.serve(&big(3), Served::Stalls(last.clone(), last.len() - 1));
+        start(&core, server.url(&big(1))).unwrap();
+        wait_for_state(&core, downloading(whole_model().len() as u64 - 1));
+        assert!(!stored(&dir).is_empty(), "the parts so far are on disk");
+        assert_nowhere(&core);
+        let partway = core
+            .runtime()
+            .block_on(core.local_models_state())
+            .expect("state");
+        assert!(partway.models.iter().all(|m| !m.selectable()));
+
+        core.runtime()
+            .block_on(core.cancel_local_model_download("big@local".into()))
+            .unwrap();
+        wait_for_state(&core, |s| s.models.is_empty());
+        assert!(stored(&dir).is_empty(), "{:?}", stored(&dir));
+    });
+}
+
+/// A process that ends partway leaves no model, and the next one clears what
+/// it left and can download it again.
+#[test]
+fn a_download_the_app_stopped_partway_is_cleared_by_the_next_start() {
+    run(|| {
+        let (core, dir, server) = split_setup(Sizes::Range);
+        let last = part_of(3, 3);
+        server.serve(&big(3), Served::Stalls(last.clone(), last.len() - 1));
+        start(&core, server.url(&big(1))).unwrap();
+        wait_for_state(&core, downloading(whole_model().len() as u64 - 1));
+        drop(core);
+        // As far as a crash can leave it: every byte there, and no rename.
+        let partial = dir.path().join("data/models/.big.part");
+        std::fs::write(partial.join(big(3)), &last).unwrap();
+        // What the sweep must leave: anything but a split model's leftover.
+        let models = dir.path().join("data/models");
+        std::fs::create_dir_all(models.join("kept.part")).unwrap();
+        std::fs::write(models.join("one.gguf.part"), b"x").unwrap();
+
+        let client = reqwest::Client::builder().build().unwrap();
+        let core = AppCore::with_test_http_client(
+            dir.path().to_path_buf(),
+            dir.path().join("data"),
+            client,
+        )
+        .expect("reopen");
+        core.test_set_detection_home(dir.path().join("home"));
+        assert_nowhere(&core);
+        assert!(
+            core.runtime()
+                .block_on(core.local_models_state())
+                .unwrap()
+                .models
+                .is_empty()
+        );
+        assert_eq!(stored(&dir), ["kept.part", "one.gguf.part"]);
+
+        let server = PartServer::start(core.runtime(), Sizes::Range);
+        for k in 1..=3 {
+            server.serve(&big(k), Served::Whole(part_of(k, 3)));
+        }
+        start(&core, server.url(&big(1))).unwrap();
+        assert_eq!(finished(&core).sha256, Some(sha256_hex(&whole_model())));
+    });
+}
+
+/// Nothing in the store is replaced: a folder of the model's name or all of
+/// its parts' files refuse the download, and a folder that appears while it
+/// runs ends it.
+#[test]
+fn a_split_download_replaces_nothing_in_the_store() {
+    run(|| {
+        let (core, dir, server) = split_setup(Sizes::Range);
+        let models = dir.path().join("data/models");
+        for taken in [vec!["big".to_string()], vec![big(1), big(2), big(3)]] {
+            for name in &taken {
+                std::fs::create_dir_all(models.join(name)).unwrap();
+            }
+            let err = start(&core, server.url(&big(3))).expect_err("taken");
+            assert!(err.to_string().contains("already in the models directory"));
+            for name in &taken {
+                std::fs::remove_dir(models.join(name)).unwrap();
+            }
+        }
+        assert!(server.asked.lock().unwrap().is_empty());
+        // One part alone is no model, and stays what it was.
+        std::fs::write(models.join(big(1)), b"alone").unwrap();
+
+        server.serve(&big(3), Served::Held(part_of(3, 3)));
+        start(&core, server.url(&big(1))).unwrap();
+        // The same model, by another part, is the same download.
+        let err = start(&core, server.url(&big(2))).expect_err("one download");
+        assert!(err.to_string().contains("already downloading"), "{err}");
+        std::fs::create_dir(models.join("big")).unwrap();
+        std::fs::write(models.join("big/mine"), b"mine").unwrap();
+        server.release.notify_one();
+        assert_eq!(
+            failed(&core).failure,
+            Some(LocalModelFailure::DownloadNameTaken {
+                file_name: "big".into()
+            })
+        );
+        assert_eq!(stored(&dir), ["big", &big(1), "big/mine"]);
+        assert_eq!(std::fs::read(models.join(big(1))).unwrap(), b"alone");
+    });
+}

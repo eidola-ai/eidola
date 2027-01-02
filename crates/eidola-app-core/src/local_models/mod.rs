@@ -40,6 +40,11 @@
 //! looks in. In-flight downloads write `<file>.gguf.part` and rename on
 //! completion, so a crash never leaves a truncated file masquerading as a
 //! model, and hash while they stream; the finished download adds its own row.
+//! A **split model** (`<name>-00001-of-00003.gguf`, …) downloads from a link
+//! to any of its parts into a hidden folder beside the models, and the folder
+//! takes the model's name in one rename once every part is in it and says it
+//! is the part its name says: no moment, a crash included, leaves some of a
+//! set where detection or a load would find it.
 //!
 //! Runtime state (downloads and hashes in progress, running engines) lives
 //! in [`LocalRuntime`] on `Inner`. Every state transition emits
@@ -581,7 +586,26 @@ pub struct ModelDownloadTarget {
     pub file_name: String,
     /// The `<slug>` of the resulting `<slug>@local` id — the transfer's identity.
     pub slug: String,
+    /// How many files the model is. Above 1, the fields above are the first
+    /// part's, whichever part the caller's link named.
+    pub parts: u32,
 }
+
+#[cfg(feature = "desktop")]
+impl ModelDownloadTarget {
+    /// Where part `index` (from 1) is fetched from, and its file name.
+    pub(crate) fn part(&self, index: u32) -> (String, String) {
+        let Some((prefix, _, count, ext)) = split_part(&self.file_name) else {
+            return (self.url.clone(), self.file_name.clone());
+        };
+        let name = part_name(prefix, index, count, ext);
+        (with_file_name(&self.url, &self.file_name, &name), name)
+    }
+}
+
+/// The most parts a split model may have. Each is a request of its own, and
+/// the count is only what a pasted link claims.
+const MAX_MODEL_PARTS: u32 = 512;
 
 /// Resolve a pasted model URL to its [`ModelDownloadTarget`].
 ///
@@ -590,15 +614,94 @@ pub struct ModelDownloadTarget {
 /// on "this download" — a caller that keys on the raw URL instead lets one
 /// transfer be requested twice under two spellings, which is the duplicate
 /// app-core would then refuse.
+///
+/// A link to any part of a split model resolves to the whole model: the other
+/// parts sit beside it, under the names its own name and count give. Its slug
+/// is the one adding the same files from disk gives.
 pub fn resolve_model_download(input: &str) -> Result<ModelDownloadTarget, AppError> {
     let (url, file_name) = normalize_model_url(input)?;
-    let slug = slug_for_file(&file_name);
+    let split = split_part(&file_name).map(|(prefix, _, count, ext)| {
+        (prefix.to_string(), part_name(prefix, 1, count, ext), count)
+    });
+    let (url, file_name, slug, parts) = match split {
+        None => {
+            let slug = slug_for_file(&file_name);
+            (url, file_name, slug, 1)
+        }
+        Some((slug, first, count)) => {
+            if count > 1 {
+                refuse_split(&url, &file_name, &slug, count)?;
+            }
+            (with_file_name(&url, &file_name, &first), first, slug, count)
+        }
+    };
     Ok(ModelDownloadTarget {
         canonical_url: strip_query(&url).to_string(),
         url,
         file_name,
         slug,
+        parts,
     })
+}
+
+/// Why a link to one of several parts cannot be downloaded as the whole
+/// model, where it cannot.
+fn refuse_split(url: &str, file_name: &str, slug: &str, count: u32) -> Result<(), AppError> {
+    let refuse = |message: String| Err(AppError::LocalModel { message });
+    if count > MAX_MODEL_PARTS {
+        return refuse(format!(
+            "`{file_name}` says it is one of {count} parts; a model of more than \
+             {MAX_MODEL_PARTS} is not downloaded"
+        ));
+    }
+    // The slug names the folder the parts go in, which must be a folder of
+    // the models directory, and one detection reads.
+    if slug.starts_with('.') {
+        return refuse(format!(
+            "`{file_name}` does not name a model its parts could be kept under"
+        ));
+    }
+    // A signature in a link's query covers the one file it was made for.
+    let signed = url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| !matches!(pair.split('=').next(), Some("" | "download")))
+    });
+    if signed {
+        return refuse(format!(
+            "`{file_name}` is one of {count} parts, and this link's query (what follows the \
+             `?`) may authorize this part alone — paste a link without one, or download every \
+             part and add the model from its folder"
+        ));
+    }
+    Ok(())
+}
+
+/// `url`, whose path ends in `old`, with that file name replaced.
+fn with_file_name(url: &str, old: &str, new: &str) -> String {
+    let path = strip_query(url);
+    let folder = path.strip_suffix(old).unwrap_or(path);
+    format!("{folder}{new}{}", &url[path.len()..])
+}
+
+/// A split GGUF part's name: `(prefix, index, count, extension)` for
+/// `<prefix>-00001-of-00003.gguf`.
+pub(crate) fn split_part(name: &str) -> Option<(&str, u32, u32, &str)> {
+    let stem = gguf_stem(name)?;
+    let ext = &name[stem.len()..];
+    let (head, count) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = head.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(count) || !digits(index) || prefix.is_empty() {
+        return None;
+    }
+    let (index, count) = (index.parse().ok()?, count.parse().ok()?);
+    (index >= 1 && index <= count).then_some((prefix, index, count, ext))
+}
+
+/// The name [`split_part`] reads back.
+pub(crate) fn part_name(prefix: &str, index: u32, count: u32, ext: &str) -> String {
+    format!("{prefix}-{index:05}-of-{count:05}{ext}")
 }
 
 /// A URL without its query or fragment — the part that names the file.
@@ -768,6 +871,95 @@ mod tests {
             target.canonical_url, "https://cdn.example.com/models/tiny.gguf",
             "provenance carries no credential"
         );
+    }
+
+    /// Every part's link, and each spelling of it, is the one model, under
+    /// the slug adding it from disk gives.
+    #[test]
+    fn a_link_to_any_part_resolves_to_the_whole_model() {
+        let base = "https://huggingface.co/a/b";
+        let first = resolve_model_download(&format!(
+            "{base}/resolve/main/Q4/big-Q4_K_M-00001-of-00003.gguf"
+        ))
+        .unwrap();
+        assert_eq!(first.slug, "big-Q4_K_M");
+        assert_eq!(first.file_name, "big-Q4_K_M-00001-of-00003.gguf");
+        assert_eq!(first.parts, 3);
+        for other in [
+            "resolve/main/Q4/big-Q4_K_M-00002-of-00003.gguf",
+            "blob/main/Q4/big-Q4_K_M-00003-of-00003.gguf#x",
+        ] {
+            assert_eq!(
+                resolve_model_download(&format!("{base}/{other}")).unwrap(),
+                first
+            );
+        }
+        let asked = resolve_model_download(&format!(
+            "{base}/blob/main/Q4/big-Q4_K_M-00002-of-00003.gguf?download=true"
+        ))
+        .unwrap();
+        assert_eq!(
+            asked.url,
+            format!("{}?download=true", first.url),
+            "the query rides along"
+        );
+        assert_eq!(asked.canonical_url, first.canonical_url);
+        #[cfg(feature = "desktop")]
+        assert_eq!(
+            asked.part(3),
+            (
+                format!("{base}/resolve/main/Q4/big-Q4_K_M-00003-of-00003.gguf?download=true"),
+                "big-Q4_K_M-00003-of-00003.gguf".to_string()
+            )
+        );
+
+        // One file, whatever its name suggests.
+        for (name, slug) in [
+            ("a-00001-of-00001.gguf", "a"),
+            ("a-00004-of-00003.gguf", "a-00004-of-00003"),
+            ("a-00000-of-00003.gguf", "a-00000-of-00003"),
+            ("a-1-of-3.gguf", "a-1-of-3"),
+        ] {
+            let url = format!("https://example.com/{name}?token=x");
+            let target = resolve_model_download(&url).unwrap();
+            assert_eq!(
+                (target.url, target.file_name.as_str(), target.slug.as_str()),
+                (url, name, slug)
+            );
+            assert_eq!(target.parts, 1);
+        }
+    }
+
+    /// A link whose other parts could not be fetched, counted or kept is
+    /// refused when it is pasted.
+    #[test]
+    fn a_split_link_that_cannot_be_followed_is_refused() {
+        let refused = |link: &str, why: &str| {
+            let err = resolve_model_download(&format!("https://example.com/{link}"))
+                .expect_err(link)
+                .to_string();
+            assert!(err.contains(why), "{link}: {err}");
+        };
+        for query in [
+            "X-Amz-Signature=abc",
+            "download=true&token=abc",
+            "token=abc&download=true",
+            "sig",
+        ] {
+            refused(
+                &format!("big-00001-of-00002.gguf?{query}"),
+                "this part alone",
+            );
+        }
+        refused("big-00001-of-00513.gguf", "513 parts");
+        refused("big-99999-of-99999.gguf", "99999 parts");
+        assert!(resolve_model_download("https://example.com/big-00001-of-00512.gguf").is_ok());
+        // The model's name is its folder's.
+        refused("..-00001-of-00002.gguf", "does not name a model");
+        refused(".-00001-of-00002.gguf", "does not name a model");
+        refused(".big-00001-of-00002.gguf", "does not name a model");
+        refused("..%2Fbig-00001-of-00002.gguf", "unsupported characters");
+        refused("..\\big-00001-of-00002.gguf", "unsupported characters");
     }
 
     /// Equivalent spellings of one model resolve to one transfer identity.

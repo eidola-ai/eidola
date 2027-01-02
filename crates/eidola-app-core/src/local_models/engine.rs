@@ -1315,14 +1315,14 @@ fn pick_free_port() -> Result<u16, LoadRefusal> {
 impl Inner {
     /// Claim the file a download into `dir` will become, by the canonical
     /// path an add of it would claim.
-    fn claim_download_file(&self, dir: &Path, file_name: &str) -> Result<added::Adding, AppError> {
+    fn claim_download_file(&self, dir: &Path, locator: &str) -> Result<added::Adding, AppError> {
         let io = |e: std::io::Error| AppError::LocalModel {
             message: format!("failed to create models directory: {e}"),
         };
         std::fs::create_dir_all(dir).map_err(io)?;
-        let file = std::fs::canonicalize(dir).map_err(io)?.join(file_name);
+        let file = std::fs::canonicalize(dir).map_err(io)?.join(locator);
         added::Adding::claim(&self.local, file).ok_or_else(|| AppError::LocalModel {
-            message: format!("`{file_name}` is being added to the models directory"),
+            message: format!("`{locator}` is being added to the models directory"),
         })
     }
 
@@ -1331,13 +1331,21 @@ impl Inner {
     /// [`Change::LocalModels`] emissions, and the finished download adds its
     /// own row, with the hash computed as it streamed.
     pub(crate) async fn download_local_model(&self, url: &str) -> Result<String, AppError> {
+        let target = resolve_model_download(url)?;
         let ModelDownloadTarget {
-            url: download_url,
             canonical_url,
             file_name,
             slug,
-        } = resolve_model_download(url)?;
+            ..
+        } = target.clone();
         let id = engine_model_id(LOCAL_BACKEND_ID, &slug);
+        // Where the finished model is in the store: a split model's parts
+        // have a folder of their own.
+        let locator = if target.parts > 1 {
+            format!("{slug}/{file_name}")
+        } else {
+            file_name.clone()
+        };
         let dir = models_dir(&self.data_dir);
 
         let conn = self.db_conn().await?;
@@ -1346,11 +1354,22 @@ impl Inner {
                 message: format!("`{id}` is already added"),
             });
         }
-        if std::fs::symlink_metadata(dir.join(&file_name)).is_ok() {
+        // Every part: some of a split set is no model to add, and the download
+        // has a folder of its own to go in.
+        let there = |index| std::fs::symlink_metadata(dir.join(target.part(index).1)).is_ok();
+        if (1..=target.parts).all(there) {
             return Err(AppError::LocalModel {
                 message: format!(
                     "`{file_name}` is already in the models directory — add it rather than \
                      download it again"
+                ),
+            });
+        }
+        if target.parts > 1 && std::fs::symlink_metadata(dir.join(&slug)).is_ok() {
+            return Err(AppError::LocalModel {
+                message: format!(
+                    "`{slug}` is already in the models directory — add the model in it, or move \
+                     it away, rather than download it again"
                 ),
             });
         }
@@ -1384,7 +1403,7 @@ impl Inner {
         // The file this download will be, claimed as an add claims it, until
         // its row is written: an add of a file of that name in the store,
         // meanwhile, is refused rather than becoming a second row.
-        let claim = match self.claim_download_file(&dir, &file_name) {
+        let claim = match self.claim_download_file(&dir, &locator) {
             Ok(claim) => claim,
             Err(e) => {
                 self.local
@@ -1412,31 +1431,28 @@ impl Inner {
         // unchanged — including the authorization a signed link carries,
         // without which the retry could only fail. This lives in the
         // in-memory failure map and never reaches the disk.
-        let retry_url = download_url.clone();
+        let retry_url = target.url.clone();
         // Core-owned transfer task: survives any window; cancellation is the
         // wakeable signal on the entry.
         tokio::spawn(async move {
-            let result =
-                match run_download(&client, &download_url, &dir, &file_name, &entry, &bus).await {
-                    // The row is written while the download still holds the slug,
-                    // so there is no moment at which the slug is neither a row
-                    // nor claimed.
-                    Ok(Some(sha256)) => {
-                        add_downloaded_row(&conn, &dir, &file_name, &slug_task, &entry, sha256)
-                            .await
-                            .map_err(|e| EngineFailure {
-                                failure: LocalModelFailure::DownloadNotAdded {
-                                    detail: e.to_string(),
-                                },
-                                source_url: None,
-                            })
-                    }
-                    Ok(None) => Ok(()),
-                    Err(failure) => Err(EngineFailure {
-                        failure,
-                        source_url: Some(retry_url),
+            let result = match run_download(&client, &target, &dir, &entry, &bus).await {
+                // The row is written while the download still holds the slug,
+                // so there is no moment at which the slug is neither a row
+                // nor claimed.
+                Ok(sha256) => add_downloaded_row(&conn, &dir, &locator, &slug_task, &entry, sha256)
+                    .await
+                    .map_err(|e| EngineFailure {
+                        failure: LocalModelFailure::DownloadNotAdded {
+                            detail: e.to_string(),
+                        },
+                        source_url: None,
                     }),
-                };
+                Err(Ended::Cancelled) => Ok(()),
+                Err(Ended::Failed(failure)) => Err(EngineFailure {
+                    failure,
+                    source_url: Some(retry_url),
+                }),
+            };
             drop(claim);
             // Retiring this transfer and filing its report happen in **one**
             // critical section, for the reason every other report in this
@@ -1549,6 +1565,11 @@ impl Inner {
                     }
                 }
             }
+            let folder = entries
+                .first()
+                .and_then(|entry| entry.parent())
+                .filter(|folder| within_store(&store, folder))
+                .map(Path::to_path_buf);
             for entry in entries {
                 match tokio::fs::remove_file(&entry).await {
                     Ok(()) => {}
@@ -1559,6 +1580,13 @@ impl Inner {
                         });
                     }
                 }
+            }
+            // A split model's own folder, which its parts leave empty. One that
+            // holds anything else stays.
+            if row.spec.source == LocalModelSource::Download
+                && let Some(folder) = folder
+            {
+                let _ = tokio::fs::remove_dir(folder).await;
             }
             rows::delete_local_model_row(&conn, &slug).await?;
         }
@@ -2033,161 +2061,355 @@ async fn remove_partial(path: &Path) {
     let _ = tokio::fs::remove_file(path).await;
 }
 
-/// Stream `url` to `<dir>/<file_name>.part`, hashing as it arrives, then
-/// rename into place. Any failure removes the partial file. Returns the
-/// file's SHA-256 on completion and `None` on cancellation — only real
-/// failures are errors.
-///
-/// Cancellation and the stall timeout race **every** network wait, from the
-/// request itself through each chunk: a press of Cancel has to reach a
-/// transfer that is blocked on a server that stopped talking, which is
-/// exactly when a user reaches for it.
-async fn run_download(
-    client: &crate::transport::Client,
-    url: &str,
-    dir: &Path,
-    file_name: &str,
-    entry: &DownloadEntry,
-    bus: &BroadcastSource,
-) -> Result<Option<String>, LocalModelFailure> {
-    use futures_util::StreamExt;
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
+/// Why a transfer ended without its model.
+enum Ended {
+    /// The reader cancelled it, which is not an error.
+    Cancelled,
+    Failed(LocalModelFailure),
+}
 
-    let not_saved = |step: SaveStep, e: std::io::Error| LocalModelFailure::DownloadNotSaved {
+impl From<LocalModelFailure> for Ended {
+    fn from(failure: LocalModelFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+fn not_saved(step: SaveStep, e: std::io::Error) -> LocalModelFailure {
+    LocalModelFailure::DownloadNotSaved {
         step,
         detail: e.to_string(),
-    };
+    }
+}
+
+/// Fetch `target` into `dir`, hashing as it arrives, and put it in place once
+/// it is whole. Nothing it wrote is left where it fails or is cancelled.
+/// Returns the SHA-256 of the model's bytes: every part's, in order.
+async fn run_download(
+    client: &crate::transport::Client,
+    target: &ModelDownloadTarget,
+    dir: &Path,
+    entry: &DownloadEntry,
+    bus: &BroadcastSource,
+) -> Result<String, Ended> {
+    use sha2::Digest;
+
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|e| not_saved(SaveStep::CreateFolder, e))?;
-    let part_path = dir.join(format!("{file_name}.part"));
-    let final_path = dir.join(file_name);
-
-    /// Why a network wait ended other than by producing bytes.
-    enum Interrupted {
-        Cancelled,
-        Stalled,
-    }
-    let stalled = || LocalModelFailure::DownloadStalled {
-        seconds: DOWNLOAD_STALL_TIMEOUT.as_secs(),
+    let mut transfer = Transfer {
+        client,
+        entry,
+        bus,
+        cancelled: entry.cancel.subscribe(),
+        hasher: sha2::Sha256::new(),
+        last_emit: std::time::Instant::now(),
     };
-    let mut cancelled = entry.cancel.subscribe();
-
-    let sent = tokio::select! {
-        biased;
-        _ = cancelled.wait_for(|c| *c) => Err(Interrupted::Cancelled),
-        _ = tokio::time::sleep(DOWNLOAD_STALL_TIMEOUT) => Err(Interrupted::Stalled),
-        sent = client.get(url).send() => Ok(sent),
-    };
-    let response = match sent {
-        Ok(sent) => sent.map_err(|e| LocalModelFailure::DownloadFailed {
-            // Never `{e}`: a request-phase `crate::transport::Error` prints the URL it
-            // was fetching, and this one carries the caller's authorization —
-            // see [`crate::error::request_error_text`].
-            detail: crate::error::request_error_text(e).to_string(),
-        })?,
-        // Nothing was created yet, so there is nothing to clean up.
-        Err(Interrupted::Cancelled) => return Ok(None),
-        Err(Interrupted::Stalled) => return Err(stalled()),
-    };
-    if !response.status().is_success() {
-        return Err(LocalModelFailure::DownloadRefused {
-            status: response.status().as_u16(),
-        });
+    if target.parts > 1 {
+        transfer.split_model(target, dir).await?;
+    } else {
+        transfer
+            .single_file(&target.url, &target.file_name, dir)
+            .await?;
     }
-    if let Some(len) = response.content_length() {
-        entry.total.store(len, Ordering::Relaxed);
-    }
+    Ok(detect::hex(&transfer.hasher.finalize()))
+}
 
-    // Written as a new file, never through whatever an entry of that name
-    // is: a leftover partial file is removed (a link, not where it leads),
-    // and the create refuses anything that appears in between.
-    match tokio::fs::remove_file(&part_path).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(not_saved(SaveStep::CreateFile, e));
-        }
-    }
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
-        .await
-        .map_err(|e| not_saved(SaveStep::CreateFile, e))?;
+/// One download under way, and the hash of what it has received.
+struct Transfer<'a> {
+    client: &'a crate::transport::Client,
+    entry: &'a DownloadEntry,
+    bus: &'a BroadcastSource,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+    hasher: sha2::Sha256,
+    last_emit: std::time::Instant,
+}
 
-    let mut stream = response.bytes_stream();
-    let mut hasher = sha2::Sha256::new();
-    let mut last_emit = std::time::Instant::now();
-    loop {
-        // A fresh timer per chunk: the bound is on silence, not on the
-        // transfer's length.
-        let read = tokio::select! {
+impl Transfer<'_> {
+    /// Wait on the network. Cancellation and the stall timeout race **every**
+    /// such wait, from the request itself through each chunk: a press of
+    /// Cancel has to reach a transfer that is blocked on a server that stopped
+    /// talking, which is exactly when a user reaches for it.
+    async fn wait<T>(&mut self, network: impl Future<Output = T>) -> Result<T, Ended> {
+        tokio::select! {
             biased;
-            _ = cancelled.wait_for(|c| *c) => Err(Interrupted::Cancelled),
-            _ = tokio::time::sleep(DOWNLOAD_STALL_TIMEOUT) => Err(Interrupted::Stalled),
-            chunk = stream.next() => Ok(chunk),
-        };
-        let chunk = match read {
-            Ok(Some(chunk)) => chunk,
-            // The response ended.
-            Ok(None) => break,
-            Err(Interrupted::Cancelled) => {
-                drop(file);
-                remove_partial(&part_path).await;
-                return Ok(None);
+            _ = self.cancelled.wait_for(|c| *c) => Err(Ended::Cancelled),
+            _ = tokio::time::sleep(DOWNLOAD_STALL_TIMEOUT) => {
+                Err(Ended::Failed(LocalModelFailure::DownloadStalled {
+                    seconds: DOWNLOAD_STALL_TIMEOUT.as_secs(),
+                }))
             }
-            Err(Interrupted::Stalled) => {
-                drop(file);
-                remove_partial(&part_path).await;
-                return Err(stalled());
-            }
-        };
-        let bytes = match chunk {
-            Ok(b) => b,
-            Err(e) => {
-                drop(file);
-                remove_partial(&part_path).await;
-                return Err(LocalModelFailure::DownloadInterrupted {
-                    detail: crate::error::request_error_text(e).to_string(),
-                });
-            }
-        };
-        hasher.update(&bytes);
-        if let Err(e) = file.write_all(&bytes).await {
-            drop(file);
+            done = network => Ok(done),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        request: crate::transport::RequestBuilder,
+    ) -> Result<crate::transport::Response, Ended> {
+        self.wait(request.send()).await?.map_err(|e| {
+            Ended::Failed(LocalModelFailure::DownloadFailed {
+                // Never `{e}`: a request-phase `crate::transport::Error` prints the URL it
+                // was fetching, and this one carries the caller's authorization —
+                // see [`crate::error::request_error_text`].
+                detail: crate::error::request_error_text(e).to_string(),
+            })
+        })
+    }
+
+    /// Stream `url` to `<file_name>.part`, then rename into place.
+    async fn single_file(&mut self, url: &str, file_name: &str, dir: &Path) -> Result<(), Ended> {
+        let part_path = dir.join(format!("{file_name}.part"));
+        let final_path = dir.join(file_name);
+        let response = self.send(self.client.get(url)).await?;
+        if !response.status().is_success() {
+            return Err(Ended::Failed(LocalModelFailure::DownloadRefused {
+                status: response.status().as_u16(),
+            }));
+        }
+        if let Some(len) = response.content_length() {
+            self.entry.total.store(len, Ordering::Relaxed);
+        }
+        self.receive(response, &part_path).await?;
+        // A file of this name that appeared in the store meanwhile is not this
+        // download's to replace.
+        if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
             remove_partial(&part_path).await;
-            return Err(not_saved(SaveStep::Write, e));
+            return Err(Ended::Failed(LocalModelFailure::DownloadNameTaken {
+                file_name: file_name.to_string(),
+            }));
         }
-        entry
-            .received
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-            last_emit = std::time::Instant::now();
-            bus.emit(Change::LocalModels);
-        }
+        tokio::fs::rename(&part_path, &final_path)
+            .await
+            .map_err(|e| not_saved(SaveStep::Finalize, e))?;
+        Ok(())
     }
 
-    if let Err(e) = file.sync_all().await {
+    /// Stream every part into a hidden folder detection does not read, then
+    /// give the folder the model's name: one rename, so the store holds the
+    /// whole set or none of it.
+    async fn split_model(&mut self, target: &ModelDownloadTarget, dir: &Path) -> Result<(), Ended> {
+        let partial = dir.join(partial_folder_name(&target.slug));
+        remove_partial_folder(&partial)
+            .await
+            .map_err(|e| not_saved(SaveStep::CreateFolder, e))?;
+        let needed = self.measure(target).await?;
+        let free = dir.to_path_buf();
+        let free = tokio::task::spawn_blocking(move || fs4::available_space(free)).await;
+        // A filesystem that will not say how much is free is not a full one.
+        if let Ok(Ok(available)) = free
+            && needed > available
+        {
+            return Err(Ended::Failed(LocalModelFailure::DownloadTooLarge {
+                needed,
+                available,
+            }));
+        }
+
+        tokio::fs::create_dir(&partial)
+            .await
+            .map_err(|e| not_saved(SaveStep::CreateFolder, e))?;
+        let placed = async {
+            self.receive_parts(target, &partial).await?;
+            let folder = dir.join(&target.slug);
+            // A folder of this name that appeared in the store meanwhile is
+            // not this download's to replace.
+            if tokio::fs::symlink_metadata(&folder).await.is_ok() {
+                return Err(Ended::Failed(LocalModelFailure::DownloadNameTaken {
+                    file_name: target.slug.clone(),
+                }));
+            }
+            tokio::fs::rename(&partial, &folder)
+                .await
+                .map_err(|e| Ended::Failed(not_saved(SaveStep::Finalize, e)))
+        }
+        .await;
+        if placed.is_err() {
+            let _ = remove_partial_folder(&partial).await;
+        }
+        placed
+    }
+
+    /// Ask the server for each part's size, so the whole model's is known, and
+    /// a part that is not there is reported, before any of it is fetched.
+    /// Returns the bytes the parts are known to need; the total shown is set
+    /// only when every size is known.
+    async fn measure(&mut self, target: &ModelDownloadTarget) -> Result<u64, Ended> {
+        let mut known = 0u64;
+        let mut all = true;
+        for index in 1..=target.parts {
+            let (url, file_name) = target.part(index);
+            // One byte by `GET`, not `HEAD`: a file host often answers by
+            // redirecting to a link signed for `GET` alone. A server that
+            // ignores the range names the whole length, and its body is
+            // dropped unread.
+            let request = self
+                .client
+                .get(&url)
+                .header(http::header::RANGE, "bytes=0-0");
+            let response = self.send(request).await?;
+            match part_size(response, &file_name)? {
+                Some(size) => known = known.saturating_add(size),
+                None => all = false,
+            }
+        }
+        if all {
+            self.entry.total.store(known, Ordering::Relaxed);
+            self.bus.emit(Change::LocalModels);
+        }
+        Ok(known)
+    }
+
+    /// Fetch every part into `folder`, in order, each checked as it completes:
+    /// its header must say it is the part its name says.
+    async fn receive_parts(
+        &mut self,
+        target: &ModelDownloadTarget,
+        folder: &Path,
+    ) -> Result<(), Ended> {
+        for index in 1..=target.parts {
+            let (url, file_name) = target.part(index);
+            let response = self.send(self.client.get(&url)).await?;
+            if !response.status().is_success() {
+                return Err(Ended::Failed(LocalModelFailure::DownloadPartRefused {
+                    file_name,
+                    status: response.status().as_u16(),
+                }));
+            }
+            let path = folder.join(&file_name);
+            self.receive(response, &path).await?;
+            let says = tokio::task::spawn_blocking(move || gguf::read_split(&path)).await;
+            if says.ok().flatten() != Some((index.into(), target.parts.into())) {
+                return Err(Ended::Failed(LocalModelFailure::DownloadPartWrong {
+                    file_name,
+                }));
+            }
+        }
+        if *self.cancelled.borrow() {
+            return Err(Ended::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Stream a response's body to a new file at `path`, hashing it as it
+    /// arrives. Any failure removes the file.
+    async fn receive(
+        &mut self,
+        response: crate::transport::Response,
+        path: &Path,
+    ) -> Result<(), Ended> {
+        // Written as a new file, never through whatever an entry of that name
+        // is: a leftover partial file is removed (a link, not where it leads),
+        // and the create refuses anything that appears in between.
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Ended::Failed(not_saved(SaveStep::CreateFile, e))),
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+            .map_err(|e| not_saved(SaveStep::CreateFile, e))?;
+        let received = self.stream(response, &mut file).await;
         drop(file);
-        remove_partial(&part_path).await;
-        return Err(not_saved(SaveStep::Flush, e));
+        if received.is_err() {
+            remove_partial(path).await;
+        }
+        received
     }
-    drop(file);
 
-    // A file of this name that appeared in the store meanwhile is not this
-    // download's to replace.
-    if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
-        remove_partial(&part_path).await;
-        return Err(LocalModelFailure::DownloadNameTaken {
+    async fn stream(
+        &mut self,
+        response: crate::transport::Response,
+        file: &mut tokio::fs::File,
+    ) -> Result<(), Ended> {
+        use futures_util::StreamExt;
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+
+        let mut body = response.bytes_stream();
+        // The stall timer is fresh for each chunk: the bound is on silence,
+        // not on the transfer's length.
+        while let Some(chunk) = self.wait(body.next()).await? {
+            let bytes = chunk.map_err(|e| LocalModelFailure::DownloadInterrupted {
+                detail: crate::error::request_error_text(e).to_string(),
+            })?;
+            self.hasher.update(&bytes);
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| not_saved(SaveStep::Write, e))?;
+            self.entry
+                .received
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            if self.last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                self.last_emit = std::time::Instant::now();
+                self.bus.emit(Change::LocalModels);
+            }
+        }
+        file.sync_all()
+            .await
+            .map_err(|e| not_saved(SaveStep::Flush, e))?;
+        Ok(())
+    }
+}
+
+/// The size of a whole part, from the answer to a request for its first byte;
+/// `None` where the server does not say.
+fn part_size(
+    response: crate::transport::Response,
+    file_name: &str,
+) -> Result<Option<u64>, LocalModelFailure> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(LocalModelFailure::DownloadPartRefused {
             file_name: file_name.to_string(),
+            status: status.as_u16(),
         });
     }
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|e| not_saved(SaveStep::Finalize, e))?;
-    Ok(Some(detect::hex(&hasher.finalize())))
+    if status != http::StatusCode::PARTIAL_CONTENT {
+        return Ok(response.content_length());
+    }
+    // `bytes 0-0/12345`, or `*` for a length the server does not know.
+    Ok(response
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|range| range.to_str().ok())
+        .and_then(|range| range.rsplit_once('/'))
+        .and_then(|(_, size)| size.trim().parse().ok()))
+}
+
+/// Where a split model's parts are kept until all of them are there. Hidden,
+/// so detection does not read it.
+fn partial_folder_name(slug: &str) -> String {
+    format!(".{slug}.part")
+}
+
+async fn remove_partial_folder(folder: &Path) -> std::io::Result<()> {
+    match tokio::fs::remove_dir_all(folder).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Remove what split downloads left unfinished in the models directory when
+/// the app last stopped. Called before this process can start one, while it
+/// alone holds the profile, so every such folder is a leftover. A folder that
+/// cannot be removed is left for the next start.
+pub(crate) async fn sweep_partial_downloads(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let partial = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('.')?.strip_suffix(".part"))
+            .is_some_and(|slug| !slug.is_empty());
+        if partial && entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+            let _ = remove_partial_folder(&entry.path()).await;
+        }
+    }
 }
 
 // ============================================================================

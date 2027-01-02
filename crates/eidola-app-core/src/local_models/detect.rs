@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use super::gguf::{self, GgufInfo};
 use super::rows::FileStat;
-use super::{LocalModelSource, LocalModelSpec};
+use super::{LocalModelSource, LocalModelSpec, part_name, split_part};
 
 /// How deep a plain tree is walked.
 const MAX_DEPTH: usize = 6;
@@ -532,27 +532,12 @@ fn expected_parts_of(first: &Path) -> Option<Vec<PathBuf>> {
     match split_part(&name) {
         Some((prefix, 1, count, ext)) => Some(
             (1..=count)
-                .map(|k| first.with_file_name(format!("{prefix}-{k:05}-of-{count:05}{ext}")))
+                .map(|k| first.with_file_name(part_name(prefix, k, count, ext)))
                 .collect(),
         ),
         Some(_) => None,
         None => Some(vec![first.to_path_buf()]),
     }
-}
-
-/// A split GGUF part's name: `(prefix, index, count, extension)` for
-/// `<prefix>-00001-of-00003.gguf`.
-fn split_part(name: &str) -> Option<(&str, u32, u32, &str)> {
-    let stem = super::gguf_stem(name)?;
-    let ext = &name[stem.len()..];
-    let (head, count) = stem.rsplit_once("-of-")?;
-    let (prefix, index) = head.rsplit_once('-')?;
-    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(count) || !digits(index) || prefix.is_empty() {
-        return None;
-    }
-    let (index, count) = (index.parse().ok()?, count.parse().ok()?);
-    (index >= 1 && index <= count).then_some((prefix, index, count, ext))
 }
 
 fn is_gguf_name(name: &str) -> bool {

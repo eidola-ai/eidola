@@ -923,6 +923,7 @@ fn onboarding_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
 /// engine's own words quoted.
 #[gpui::test]
 fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppContext) {
+    use eidola_gui_common::i18n::fmt::{ByteUnits, rules};
     let _guard = probes_on();
     let row = |slug: &str, failure: Option<LocalModelFailure>, last_error: &str| LocalModelInfo {
         id: format!("{slug}@local"),
@@ -956,6 +957,26 @@ fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppConte
             ),
             typed("gone", LocalModelFailure::DownloadRefused { status: 404 }),
             typed(
+                "part",
+                LocalModelFailure::DownloadPartRefused {
+                    file_name: "big-00002-of-00003.gguf".into(),
+                    status: 404,
+                },
+            ),
+            typed(
+                "wrong",
+                LocalModelFailure::DownloadPartWrong {
+                    file_name: "big-00003-of-00003.gguf".into(),
+                },
+            ),
+            typed(
+                "large",
+                LocalModelFailure::DownloadTooLarge {
+                    needed: 31_000_000_000,
+                    available: 2_000_000_000,
+                },
+            ),
+            typed(
                 "crashed",
                 LocalModelFailure::EngineExited {
                     status: Some(1),
@@ -988,6 +1009,25 @@ fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppConte
             (
                 "gone",
                 msg_in::backends_local_failure_status(tag, "404").to_string(),
+            ),
+            (
+                "part",
+                msg_in::backends_local_failure_part_refused(tag, "404", "big-00002-of-00003.gguf")
+                    .to_string(),
+            ),
+            (
+                "wrong",
+                msg_in::backends_local_failure_part_wrong(tag, "big-00003-of-00003.gguf")
+                    .to_string(),
+            ),
+            (
+                "large",
+                msg_in::backends_local_failure_disk_space(
+                    tag,
+                    rules::bytes(tag, 31_000_000_000, ByteUnits::Decimal),
+                    rules::bytes(tag, 2_000_000_000, ByteUnits::Decimal),
+                )
+                .to_string(),
             ),
             (
                 "crashed",

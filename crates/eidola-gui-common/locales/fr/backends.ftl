@@ -187,6 +187,9 @@ backends-local-failure-stalled =
         [one] { $seconds } seconde
        *[other] { $seconds } secondes
     }.
+backends-local-failure-part-refused = Impossible de télécharger le modèle : le serveur a répondu HTTP { $code } pour { $file }, qui est l’une des parties du modèle.
+backends-local-failure-part-wrong = Impossible de télécharger le modèle : ce que le serveur a envoyé pour { $file } n’est pas cette partie du modèle.
+backends-local-failure-disk-space = L’espace disque est insuffisant : ce modèle a besoin de { $needed }, et { $available } sont libres.
 backends-local-failure-save = Impossible d’enregistrer le téléchargement.
 backends-local-failure-name-taken = Un autre fichier nommé { $file } est apparu dans le dossier des modèles pendant le téléchargement. Il a été laissé tel quel et le téléchargement a été abandonné.
 backends-local-failure-not-added = Le modèle a été téléchargé, mais n’a pas pu être ajouté.

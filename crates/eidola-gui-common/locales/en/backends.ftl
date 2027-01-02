@@ -236,8 +236,9 @@ backends-local-refused-not-added = { $model } isn't one of the models added here
 # A model's last download or load failed, on its row. What the system, the
 # server or the engine said follows in quotation marks (error-with-detail).
 # TRANSLATORS: $code is an HTTP status, such as 404. $seconds is a count.
-# $file is a file name: leave it as is. The "engine" is the program that runs
-# models on this computer.
+# $file is a file name: leave it as is. A large model can come as several
+# files, its "parts". $needed and $available are sizes, such as 31 GB. The
+# "engine" is the program that runs models on this computer.
 backends-local-failure-download = The model couldn't be downloaded.
 backends-local-failure-status = The model couldn't be downloaded: the server answered HTTP { $code }.
 backends-local-failure-interrupted = The download was cut off partway.
@@ -246,6 +247,9 @@ backends-local-failure-stalled =
         [one] 1 second
        *[other] { $seconds } seconds
     }.
+backends-local-failure-part-refused = The model couldn't be downloaded: the server answered HTTP { $code } for { $file }, which is one of the model's parts.
+backends-local-failure-part-wrong = The model couldn't be downloaded: what the server sent for { $file } isn't that part of the model.
+backends-local-failure-disk-space = There isn't enough disk space: this model needs { $needed }, and { $available } is free.
 backends-local-failure-save = The download couldn't be saved.
 backends-local-failure-name-taken = Another file named { $file } appeared in the models folder during the download. It was left as it is, and the download was dropped.
 backends-local-failure-not-added = The model was downloaded but couldn't be added.
