@@ -71,6 +71,11 @@ fn a_qwen35_tokens_bytes_are_its_alone() {
 }
 
 #[test]
+fn a_muse_tokens_bytes_are_its_alone() {
+    check_format(ChatFormat::MuseGlimmer1_5, "muse", "generation_config.json");
+}
+
+#[test]
 fn a_qwen4_tokens_bytes_are_its_alone() {
     let tokenizer = Qwen4Tokenizer::from_bytes(
         &file("qwen4/tiktoken.model.gz"),

@@ -25,7 +25,7 @@ use tokenizers::tokenizer::{Model, Normalizer, OffsetType, PreTokenizedString, P
 use crate::ChatFormat;
 use crate::error::ChatError;
 use crate::prompt::{Prompt, sha256_hex};
-use crate::replay::{Codec, Given, Marks, MarksOf, Pieces, TurnLengths};
+use crate::replay::{Codec, Given, Marks, MarksOf, Pieces, RunLengths, TurnLengths};
 
 /// File name of the tokenizer inside a model directory.
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
@@ -62,6 +62,13 @@ pub const QWEN3_5_TOKENIZER_SHA256: &str =
 
 /// Every Qwen3.5 `tokenizer.json` this crate will load.
 pub const PINNED_QWEN3_5_TOKENIZER_SHA256: &[&str] = &[QWEN3_5_TOKENIZER_SHA256];
+
+/// SHA-256 of the `tokenizer.json` every release of Muse Glimmer 1.5 30B shares.
+pub const MUSE_GLIMMER_1_5_TOKENIZER_SHA256: &str =
+    "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d";
+
+/// Every Muse Glimmer 1.5 `tokenizer.json` this crate will load.
+pub const PINNED_MUSE_GLIMMER_1_5_TOKENIZER_SHA256: &[&str] = &[MUSE_GLIMMER_1_5_TOKENIZER_SHA256];
 
 /// The token that ends every turn of the Qwen formats' templates.
 const QWEN_TURN_END: &str = "<|im_end|>";
@@ -102,7 +109,7 @@ impl Codec for Tokenizer {
 
     fn encode_run(&self, prompt: &Prompt, range: Range<usize>) -> Result<Vec<u32>, ChatError> {
         let encoder = self.ids.as_ref().ok_or_else(unpinned)?;
-        encoder.encode_run(&prompt.text()[range])
+        encoder.encode_run(self, &prompt.text()[range])
     }
 
     fn ordinary_token(&self, bytes: &[u8]) -> Option<u32> {
@@ -279,21 +286,13 @@ impl Tokenizer {
         // then never uncovers a different match. A token that can only overlap a
         // second copy of itself is accepted, and `encode_with_data` refuses the
         // text where a copy left unmatched hides one the template wrote.
-        let mut self_overlapping = Vec::new();
-        for a in decoder.values() {
-            for b in decoder.values() {
-                let (a, b) = (a.content.as_str(), b.content.as_str());
-                let overlaps =
-                    (1..a.len()).any(|i| a.is_char_boundary(i) && b.starts_with(&a[i..]));
-                if a == b && overlaps {
-                    self_overlapping.push(a.to_string());
-                } else if overlaps || (a != b && b.contains(a)) {
-                    return Err(ChatError::InvalidArtifact(format!(
-                        "tokenizer.json: added tokens {a:?} and {b:?} overlap"
-                    )));
-                }
-            }
+        let overlaps = Overlaps::of(decoder.values().map(|token| token.content.as_str()));
+        if let Some((a, b)) = overlaps.distinct {
+            return Err(ChatError::InvalidArtifact(format!(
+                "tokenizer.json: added tokens {a:?} and {b:?} overlap"
+            )));
         }
+        let self_overlapping = overlaps.own.into_iter().map(str::to_string).collect();
         for &id in &eos {
             if id as usize >= size {
                 return Err(ChatError::InvalidArtifact(format!(
@@ -385,6 +384,19 @@ impl Tokenizer {
         }
         self.encode_prompt(prompt)
             .map(|ids| (ids.len() < limit).then_some(ids))
+    }
+
+    /// [`Self::encode_prompt_with_limit`], the runs `lengths` has encoded as they were
+    /// sampled ([`crate::replay`]).
+    pub fn encode_runs_as_sampled(
+        &self,
+        prompt: &Prompt,
+        lengths: &RunLengths,
+        limit: usize,
+    ) -> Result<Option<Vec<u32>>, ChatError> {
+        let encoder = self.ids.as_ref().ok_or_else(unpinned)?;
+        let given = Given::of_runs(lengths);
+        encoder.encode(self, prompt.text(), prompt.data_spans(), limit, given)
     }
 
     /// [`Self::encode_prompt`] over text and its data spans (ascending and
@@ -559,6 +571,52 @@ impl Tokenizer {
     /// the model's head is padded past it, and those rows are not tokens.
     pub fn vocab_size(&self) -> usize {
         self.token_bytes.len()
+    }
+}
+
+/// Which of a set of tokens, matched as literal text, can touch one another's text.
+struct Overlaps<'a> {
+    /// Tokens whose end is also their beginning, so that two copies can overlap.
+    own: Vec<&'a str>,
+    /// Two tokens of which one contains the other, or begins as the other ends.
+    distinct: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> Overlaps<'a> {
+    /// In time that follows the tokens' number, not its square: a tokenizer may
+    /// reserve thousands.
+    fn of(tokens: impl Iterator<Item = &'a str>) -> Overlaps<'a> {
+        let mut sorted: Vec<&str> = tokens.collect();
+        sorted.sort_unstable();
+        let beginning_with = |text: &'a str| {
+            let from = sorted.partition_point(|token| *token < text);
+            sorted[from..]
+                .iter()
+                .copied()
+                .take_while(move |token| token.starts_with(text))
+        };
+        let (mut own, mut distinct) = (Vec::new(), None);
+        for &a in &sorted {
+            for (start, _) in a.char_indices() {
+                for b in beginning_with(&a[start..]) {
+                    if a != b {
+                        distinct = Some((a, b));
+                    } else if start > 0 {
+                        own.push(a);
+                    }
+                }
+                let ends = a[start..]
+                    .char_indices()
+                    .map(|(at, c)| start + at + c.len_utf8());
+                for end in ends.filter(|&end| end - start < a.len()) {
+                    if let Ok(b) = sorted.binary_search(&&a[start..end]) {
+                        distinct = Some((a, sorted[b]));
+                    }
+                }
+            }
+        }
+        own.dedup();
+        Overlaps { own, distinct }
     }
 }
 
@@ -1191,6 +1249,30 @@ pub(crate) mod tests {
             text.push_str(&detok.finish());
             assert_eq!(text, t.inner.decode(&ids, skip).unwrap());
             assert_eq!(detok.is_lossy(), !skip, "skip {skip}: {text:?}");
+        }
+    }
+
+    proptest! {
+        /// Against its definition, over every pair.
+        #[test]
+        fn overlaps_are_the_ones_of_every_pair(
+            tokens in prop::collection::btree_set("[ab\u{e9}]{1,5}", 0..6),
+        ) {
+            let (mut own, mut distinct) = (Vec::new(), false);
+            for a in &tokens {
+                for b in &tokens {
+                    let overlaps = (1..a.len())
+                        .any(|at| a.is_char_boundary(at) && b.starts_with(&a[at..]));
+                    if a != b {
+                        distinct |= overlaps || b.contains(a.as_str());
+                    } else if overlaps {
+                        own.push(a.as_str());
+                    }
+                }
+            }
+            let found = Overlaps::of(tokens.iter().map(String::as_str));
+            prop_assert_eq!(found.own, own);
+            prop_assert_eq!(found.distinct.is_some(), distinct);
         }
     }
 }

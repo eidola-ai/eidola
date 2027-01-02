@@ -216,7 +216,7 @@ fn run(cases: usize, repository: bool) {
         assert!(cases / 3 >= files.len(), "each text file must be sampled");
     }
     let mut total_mismatches = 0;
-    for (name, tokenizer) in ["mimo", "deepseek", "qwen", "qwen35"]
+    for (name, tokenizer) in ["mimo", "deepseek", "qwen", "qwen35", "muse"]
         .into_iter()
         .zip(tokenizers())
     {

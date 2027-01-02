@@ -566,7 +566,7 @@ impl<'de> Deserialize<'de> for Item {
 }
 
 impl Item {
-    fn status(&self) -> Option<Incomplete> {
+    pub fn status(&self) -> Option<Incomplete> {
         match self {
             Item::Message { status, .. } | Item::Reasoning { status, .. } => *status,
             Item::FunctionCall { .. }

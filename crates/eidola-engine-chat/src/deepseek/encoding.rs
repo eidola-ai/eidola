@@ -67,7 +67,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ops::Range;
 
 use super::output::call_controls;
 use super::{
@@ -78,7 +77,7 @@ use super::{
 use crate::args::ToolSchemas;
 use crate::error::ChatError;
 use crate::json::{self, Json};
-use crate::prompt::{ChatInput, Prompt};
+use crate::prompt::{ChatInput, Prompt, Writer};
 
 /// The reasoning budget written at the start of a thinking-mode prompt: an
 /// integer from 1 to 100, which the reference's named levels are aliases of.
@@ -292,7 +291,7 @@ fn encode_ending(
             return Ok(Prompt::from_parts(out.text, out.data).ending_in(from));
         }
     }
-    Ok(Prompt::from_parts(out.text, out.data))
+    Ok(out.finish())
 }
 
 /// The field of the last message a continuation ends the prompt in.
@@ -359,13 +358,6 @@ pub fn tool_schemas(tools: &Json) -> Result<ToolSchemas, ChatError> {
     Ok(ToolSchemas::from_tools(&Json::Array(functions)))
 }
 
-/// The prompt under construction, with the ranges written from the request.
-#[derive(Default)]
-struct Writer {
-    text: String,
-    data: Vec<Range<usize>>,
-}
-
 /// What calls are written to.
 trait Out {
     /// Takes the format's own text.
@@ -393,19 +385,11 @@ impl Out for Compared<'_> {
 
 impl Out for Writer {
     fn own(&mut self, text: &str) {
-        self.text.push_str(text);
+        Writer::own(self, text);
     }
 
     fn data(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let start = self.text.len();
-        self.text.push_str(text);
-        match self.data.last_mut() {
-            Some(last) if last.end == start => last.end = self.text.len(),
-            _ => self.data.push(start..self.text.len()),
-        }
+        Writer::data(self, text);
     }
 }
 

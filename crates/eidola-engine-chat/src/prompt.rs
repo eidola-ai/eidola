@@ -71,6 +71,37 @@ impl Prompt {
     }
 }
 
+/// The prompt under construction, with the ranges written from the request.
+#[derive(Default)]
+pub(crate) struct Writer {
+    pub(crate) text: String,
+    pub(crate) data: Vec<Range<usize>>,
+}
+
+impl Writer {
+    /// Appends the format's own text.
+    pub(crate) fn own(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    /// Appends text the request supplied.
+    pub(crate) fn data(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        match self.data.last_mut() {
+            Some(last) if last.end == start => last.end = self.text.len(),
+            _ => self.data.push(start..self.text.len()),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Prompt {
+        Prompt::from_parts(self.text, self.data)
+    }
+}
+
 /// OpenAI-shaped chat input: the `messages` array and the optional `tools`
 /// array of a chat-completions request.
 #[derive(Clone, Debug, PartialEq)]

@@ -233,11 +233,46 @@ impl<'m> Walk<'m> {
     }
 }
 
-/// The lengths to encode a prompt's runs with: of its assistant messages, in order.
+/// The token lengths of a prompt's runs, each by the byte of the prompt its run starts
+/// at, ascending: for a format whose encoder knows where it wrote each text.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RunLengths(Vec<(usize, Lengths)>);
+
+impl RunLengths {
+    /// The lengths of the run at `start`, which is after every one before it.
+    pub(crate) fn push(&mut self, start: usize, lengths: Lengths) {
+        debug_assert!(self.0.last().is_none_or(|(last, _)| *last < start));
+        self.0.push((start, lengths));
+    }
+
+    fn get(&self, start: usize) -> Option<&[u8]> {
+        let at = self.0.binary_search_by_key(&start, |(start, _)| *start);
+        at.ok().map(|at| self.0[at].1.as_slice())
+    }
+}
+
+/// As [`TurnLengths`]': only how many there are is printed.
+impl std::fmt::Debug for RunLengths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RunLengths(<{}>)", self.0.len())
+    }
+}
+
+/// The lengths to encode a prompt's runs with.
 pub(crate) struct Given<'a> {
-    walk: Walk<'a>,
-    turns: &'a [TurnLengths],
+    of: Of<'a>,
     raw: Option<Raw<'a>>,
+}
+
+/// How a run finds its lengths.
+enum Of<'a> {
+    /// They are its assistant messages', in order.
+    Turns {
+        walk: Walk<'a>,
+        turns: &'a [TurnLengths],
+    },
+    /// By where it starts.
+    Runs(&'a RunLengths),
 }
 
 /// The lengths of the raw text a prompt ends in, as its pieces use them up.
@@ -284,8 +319,10 @@ impl<'a> Given<'a> {
         raw: Option<Range<usize>>,
     ) -> Option<Given<'a>> {
         turns.iter().any(|turn| !turn.is_empty()).then(|| Given {
-            walk: Walk::new(marks),
-            turns,
+            of: Of::Turns {
+                walk: Walk::new(marks),
+                turns,
+            },
             raw: raw.map(|text| Raw {
                 text,
                 left: turns.last().and_then(|turn| turn.get(Slot::Unfinished)),
@@ -294,9 +331,19 @@ impl<'a> Given<'a> {
         })
     }
 
+    /// `None` where no run has any.
+    pub(crate) fn of_runs(runs: &'a RunLengths) -> Option<Given<'a>> {
+        (!runs.0.is_empty()).then_some(Given {
+            of: Of::Runs(runs),
+            raw: None,
+        })
+    }
+
     /// The added token `id`, at `at` in the prompt.
     pub(crate) fn added(&mut self, id: u32, at: Range<usize>) {
-        self.walk.added(id);
+        if let Of::Turns { walk, .. } = &mut self.of {
+            walk.added(id);
+        }
         if let Some(raw) = self.raw.as_mut().filter(|raw| raw.text.start <= at.start) {
             // One length, or the rest are not this text's.
             if raw.take(&at).is_some_and(|lengths| lengths.len() != 1) {
@@ -318,14 +365,17 @@ impl<'a> Given<'a> {
         token: impl Fn(&[u8]) -> Option<u32>,
         push: impl FnMut(u32),
     ) -> bool {
-        let held = self.walk.run(text);
-        if let Some(raw) = self.raw.as_mut().filter(|raw| raw.text.start <= at.start) {
-            return raw
-                .take(&at)
-                .is_some_and(|lengths| split(text.as_bytes(), lengths, token, push));
-        }
-        held.and_then(|(turn, slot)| self.turns.get(turn)?.get(slot))
-            .is_some_and(|lengths| split(text.as_bytes(), lengths, token, push))
+        let held = match &mut self.of {
+            Of::Turns { walk, turns } => walk
+                .run(text)
+                .and_then(|(turn, slot)| turns.get(turn)?.get(slot)),
+            Of::Runs(runs) => runs.get(at.start),
+        };
+        let lengths = match &mut self.raw {
+            Some(raw) if raw.text.start <= at.start => raw.take(&at),
+            _ => held,
+        };
+        lengths.is_some_and(|lengths| split(text.as_bytes(), lengths, token, push))
     }
 }
 

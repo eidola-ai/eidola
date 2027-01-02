@@ -93,6 +93,7 @@ impl Format for Text {
             ChatFormat::DeepSeekV4_1 => {
                 deepseek::encode(&input, deepseek::EncodeOptions::new(true)).unwrap()
             }
+            ChatFormat::MuseGlimmer1_5 => unreachable!("its encoder places the lengths itself"),
             ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5 => {
                 static TEMPLATES: [OnceLock<qwen::ChatTemplate>; 2] =
                     [OnceLock::new(), OnceLock::new()];

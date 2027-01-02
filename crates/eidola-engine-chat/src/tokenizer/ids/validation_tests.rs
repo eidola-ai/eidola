@@ -145,7 +145,7 @@ rejects!(
 rejects!(
     post_processor,
     "post_processor.type",
-    |v| v["post_processor"] = json!({"type": "TemplateProcessing"})
+    |v| v["post_processor"] = json!({"type": "BertProcessing"})
 );
 rejects!(decoder, "decoder.type", |v| v["decoder"]["type"] =
     json!("WordPiece"));
@@ -161,7 +161,7 @@ rejects!(
 rejects!(
     ignore_merges,
     "model.ignore_merges",
-    |v| v["model"]["ignore_merges"] = json!(true)
+    |v| v["model"]["ignore_merges"] = json!("yes")
 );
 rejects!(
     byte_fallback,
@@ -368,7 +368,7 @@ fn link_distance_bound() {
 
 #[test]
 fn all_pinned_files_satisfy_the_contract() {
-    assert_eq!(super::tests::tokenizers().len(), 4);
+    assert_eq!(super::tests::tokenizers().len(), 5);
     for tokenizer in super::tests::tokenizers() {
         assert!(tokenizer.ids.is_some());
     }
@@ -405,6 +405,17 @@ fn supported_variants_match_the_backend() {
         for post in [
             Value::Null,
             json!({"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true}),
+            json!({
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<|im_start|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+                "special_tokens": {"<|im_start|>": {
+                    "id": "<|im_start|>", "ids": [261], "tokens": ["<|im_start|>"]
+                }}
+            }),
         ] {
             value["post_processor"] = post;
             let tokenizer = build(&value).unwrap();
@@ -416,4 +427,52 @@ fn supported_variants_match_the_backend() {
             }
         }
     }
+}
+
+/// With `ignore_merges`, a word that is a token is that token though its merges come to
+/// others; any other word is merged as ever.
+#[test]
+fn a_whole_word_is_its_own_token() {
+    let mut value = synthetic();
+    // `hel` is merged from `he` and `l`; `elh` has no merge at all.
+    let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+    let id = vocab.len() as u32;
+    vocab.insert("elh".into(), id.into());
+    for token in value["added_tokens"].as_array_mut().unwrap() {
+        token["id"] = (token["id"].as_u64().unwrap() + 1).into();
+    }
+    for whole in [false, true] {
+        value["model"]["ignore_merges"] = whole.into();
+        let tokenizer = build(&value).unwrap();
+        let encoded = tokenizer.encode("elh").unwrap();
+        assert_eq!(encoded == [id], whole, "{encoded:?}");
+        for text in ["elh", "elhh", "hel", "h", "elh<|im_end|>elh", "elh helh 1"] {
+            assert_eq!(
+                tokenizer.encode(text),
+                tokenizer.encode_with_data_reference(text, &[]),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// With `ignore_merges` a base token no merge comes to is reachable, so it is no added
+/// token's.
+#[test]
+fn loading_refuses_an_added_token_that_is_a_whole_word() {
+    let mut value = synthetic();
+    let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+    let id = vocab.len();
+    vocab.insert("elh".into(), id.into());
+    let added = value["added_tokens"].as_array_mut().unwrap();
+    for token in added.iter_mut() {
+        token["id"] = (token["id"].as_u64().unwrap() + 1).into();
+    }
+    added.push(json!({
+        "id": id, "content": "elh", "single_word": false,
+        "lstrip": false, "rstrip": false, "normalized": false, "special": true
+    }));
+    assert!(build(&value).is_ok());
+    value["model"]["ignore_merges"] = json!(true);
+    refusal(&value, "added_tokens.id", Limits::ENCODER);
 }
