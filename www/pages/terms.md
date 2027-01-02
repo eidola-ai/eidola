@@ -1,7 +1,7 @@
 +++
 title = "Terms of service"
 description = "Terms of service for Eidola's paid service."
-version = 1
+version = 2
 +++
 
 # Terms of service
@@ -145,11 +145,13 @@ These terms do not require arbitration or waive your right to participate in a c
 
 ## 13. Changes to these terms
 
-> **In short:** Material changes require your acceptance before new purchases or conversions. Existing subscriptions continue to renew under the terms you accepted while you review a change, unless you cancel. We don't pretend that silence is consent.
+> **In short:** Material changes require your acceptance. A new version may give existing accounts until a stated date to accept it; from then on, you must accept before new purchases or conversions. Existing subscriptions continue to renew under the terms you accepted while you review a change, unless you cancel. We don't pretend that silence is consent.
 
-Each version of these terms carries a version number and is identified by the cryptographic hash of its exact text — both are shown at the top of this page when viewed on our website — and your acceptance of a specific version is recorded against your account. If we change these terms materially, you will be asked to review and accept the new version before making new purchases or converting more account credits.
+Each version of these terms carries a version number and is identified by the cryptographic hash of its exact text — both are shown at the top of this page when viewed on our website — and your acceptance of a specific version is recorded against your account. If we change these terms materially, you will be asked to review and accept the new version.
 
-Until you accept a change, the terms you last accepted continue to govern your existing subscription and account balance. Taking time to review a change does not cancel your subscription or close your account: existing subscriptions continue to renew unless you cancel, and credits keep their usual expiration dates. You do not have to accept new terms to manage existing billing, cancel a subscription, close your account, or request a refund. Already-issued anonymous tokens are honored under the terms in effect when they were issued, until they expire.
+New accounts must accept the current version. If you already have an account, a new version may state a date, shown at the top of this page, from which your acceptance is required; if it states no date, acceptance is required as soon as it is published. From then on, you must accept the current version before making new purchases or converting more account credits. You may accept sooner. If we publish another version before you have accepted, a date already set for you is not extended.
+
+Until you accept a change, the terms you last accepted continue to govern your account, including your existing subscription, your account balance, and any purchases or conversions you make before your acceptance is required. Taking time to review a change does not cancel your subscription or close your account: existing subscriptions continue to renew unless you cancel, and credits keep their usual expiration dates. You do not have to accept new terms to manage existing billing, cancel a subscription, close your account, or request a refund. Already-issued anonymous tokens are honored under the terms in effect when they were issued, until they expire.
 
 Notice of changes is posted here, and this document's full history is public in the repository.
 
