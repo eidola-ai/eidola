@@ -11,6 +11,7 @@ publish.workspace = true
 license = "AGPL-3.0-only"
 
 [dependencies]
+eidola-engine-image = { path = "../eidola-engine-image" }
 hex = "0.4"
 memmap2 = "0.9"
 rayon = "1"

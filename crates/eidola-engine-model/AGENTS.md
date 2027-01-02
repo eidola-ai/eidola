@@ -45,6 +45,11 @@ Config parsing, mmapped safetensors loader with SHA-256 manifest, exact dequanti
 - FP8 activation scale is `amax / 448`; MTP input is `[normed embed || normed hidden]`; vision placeholders embed their own rows (no vision path); ids past the vocabulary are refused.
 - **Qwen3.5:** BF16 weights, tied `lm_head`, F32 `A_log`/gated-norm weights round to BF16 at load.
 
+### The Qwen family's vision encoder (`src/qwen_vision/`)
+
+- Layers use the tanh GELU, the merger the exact one; rotation and attention scores are f32 with f32 cosines (the text model's are BF16).
+- Patches stay in merge order; after an image, rotary positions fall behind the KV index.
+
 ### Qwen4 (`src/qwen4/`)
 
 - Four residual streams: the HC/PLE norms run per 2,048-wide stream, the MTP hidden norm over all 8,192 at once.
@@ -67,6 +72,7 @@ cargo test --release -p eidola-engine-model --test mimo_real_flash -- --ignored
 cargo test --release -p eidola-engine-model --test deepseek_real_full -- --ignored
 cargo test --release -p eidola-engine-model --test qwen_real -- --ignored
 cargo test --release -p eidola-engine-model --test qwen_health -- --ignored
+cargo test --release -p eidola-engine-model --test qwen_vision_real -- --ignored
 cargo test --release -p eidola-engine-model --test qwen4_real -- --ignored
 cargo test --release -p eidola-engine-model --test qwen4_health -- --ignored
 cargo test --release -p eidola-engine-model --test muse_real -- --ignored

@@ -3225,6 +3225,7 @@ dependencies = [
 name = "eidola-engine-model"
 version = "0.0.0"
 dependencies = [
+ "eidola-engine-image",
  "hex",
  "memmap2",
  "rayon",
