@@ -39,3 +39,82 @@ pub async fn available_balance(
         .await?
         .get("balance"))
 }
+
+/// An account's balance, with what sizes its automatic conversions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalanceSummary {
+    /// [`AVAILABLE_BALANCE`].
+    pub available: i64,
+    /// What the account's current subscription periods grant per 30 days
+    /// ([`balance_summary`]).
+    pub subscription_grant_30d: i64,
+    /// Credits converted to credentials in the last 30 days.
+    pub converted_30d: i64,
+    /// Whether any credits were ever converted.
+    pub ever_converted: bool,
+}
+
+/// Reads `account_id`'s [`BalanceSummary`] in one statement, so from one
+/// snapshot.
+///
+/// **The grant.** A subscription purchase is current until it expires, which
+/// is when its period ends. It counts at what it granted less what refunds,
+/// clawbacks and adjustments have taken back. Conversions are not subtracted,
+/// so spending leaves the rate alone; for the same reason a refund or
+/// clawback lowers it only by the unspent credits it took. The purchase's
+/// credits are divided by the calendar months in its period, a month counting
+/// as 30 days, so twelve months' credits for a year come to exactly the
+/// monthly plan's. Each purchase rounds down to a whole credit, and current
+/// purchases are summed. A purchase does not name its subscription, so one
+/// bought to replace another counts beside it until the older expires.
+///
+/// **The months.** A period's start is not stored, only when it was paid and
+/// when it ends. `n` calendar months are at most `31n` days, and for any
+/// whole number of months up to three years more than `31(n - 1) + 1`, so the
+/// days from payment to the end, less one, divided by 31 and rounded up, give
+/// `n`. A monthly period paid late is still one month; a yearly one paid
+/// more than about three weeks late counts as eleven. A period shorter than a
+/// month counts as a month, so the rate is never above what was granted.
+///
+/// **Conversions** come from the ledger, which is never pruned, not from
+/// `credential_issuance`, which is. The first one is found in `created_at`
+/// order so that `idx_ledger_account_history` serves it.
+///
+/// Sums are `NUMERIC`, and only the results are narrowed to `BIGINT`.
+pub async fn balance_summary(
+    client: &impl GenericClient,
+    account_id: Uuid,
+) -> Result<BalanceSummary, BillingError> {
+    let row = client
+        .query_one(&balance_summary_sql(), &[&account_id])
+        .await?;
+    Ok(BalanceSummary {
+        available: row.get("balance"),
+        subscription_grant_30d: row.get("subscription_grant_30d"),
+        converted_30d: row.get("converted_30d"),
+        ever_converted: row.get("ever_converted"),
+    })
+}
+
+/// [`balance_summary`]'s statement (`$1` the account).
+fn balance_summary_sql() -> String {
+    format!(
+        "\
+SELECT available.balance,
+    (SELECT COALESCE(SUM(per_month), 0)::BIGINT
+     FROM (SELECT FLOOR(GREATEST(SUM(l.delta), 0) / GREATEST(CEIL(
+                      (EXTRACT(EPOCH FROM p.expires_at - p.purchased_at) - 86400) / (31 * 86400)
+                  ), 1)) AS per_month
+           FROM credit_ledger l JOIN billing_purchase p ON p.id = l.purchase_id
+           WHERE l.account_id = $1 AND l.expires_at > now()
+             AND l.reason <> 'credential_issuance' AND p.kind = 'subscription_renewal'
+           GROUP BY p.id) grants) AS subscription_grant_30d,
+    (SELECT COALESCE(-SUM(delta), 0)::BIGINT FROM credit_ledger
+     WHERE account_id = $1 AND reason = 'credential_issuance'
+       AND created_at > now() - INTERVAL '720 hours') AS converted_30d,
+    (SELECT created_at FROM credit_ledger
+     WHERE account_id = $1 AND reason = 'credential_issuance'
+     ORDER BY created_at LIMIT 1) IS NOT NULL AS ever_converted
+FROM ({AVAILABLE_BALANCE}) available"
+    )
+}

@@ -194,20 +194,25 @@ pub enum AppError {
 
     /// A request's worst-case charge is more than this client will pay
     /// without issuing a credential sized to it. A just-in-time issuance is
-    /// always the denomination (`denomination`, `DEFAULT_ALLOCATION_CREDITS`)
-    /// or the whole remaining balance, never the request's own size, because
-    /// the amount issued is visible on the account surface and a request's
-    /// share is visible at its spend; so a request is paid only when what the
-    /// wallet holds, or one held credential drained beside one fresh
-    /// denomination, covers it (`docs/anonymous-credits.md` → Issuance
-    /// sizing). Refused before any credential is touched or anything is
+    /// always the account's standard size (`denomination`) or the whole
+    /// remaining balance, never the request's own size, because the amount
+    /// issued is visible on the account surface and a request's share is
+    /// visible at its spend; so a request is paid only when what the wallet
+    /// holds, or one held credential drained beside one fresh credential of
+    /// that size, covers it (`docs/anonymous-credits.md` → Fixed denominations
+    /// and buffering ahead). Refused before any credential is touched or anything is
     /// issued, so the refused request is charged nothing. **That is a
     /// statement about one request, not about its turn**: a later tool round
     /// can be refused after earlier rounds were answered and charged, and the
     /// resend of a declaration an engine refused comes after that request's
     /// fee. A surface says the request was not sent, never that the turn cost
     /// nothing. Distinct from [`AppError::InsufficientBalance`]: adding credit
-    /// does not lift it; a smaller request does.
+    /// need not lift it, since the size follows from the account's
+    /// subscription and recent conversions as well; a smaller request does.
+    ///
+    /// `denomination` is the account's size as its balance was last read, or
+    /// the largest size there is for a hold past even that, which is refused
+    /// without reading the balance.
     ///
     /// `hold` is the request's worst case in credits, saturated at
     /// `i64::MAX` for one too large to represent.

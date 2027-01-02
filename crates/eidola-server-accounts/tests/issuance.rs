@@ -137,9 +137,10 @@ impl TestDb {
 
     async fn balance(&self, account: Uuid) -> i64 {
         Store::new(self.pool.clone())
-            .available_balance(account)
+            .balance_summary(account)
             .await
             .unwrap()
+            .available
     }
 }
 

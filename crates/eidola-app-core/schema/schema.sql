@@ -42,8 +42,9 @@ CREATE TABLE issuer_key (
 );
 
 -- The issuer key this client has seen for each epoch of the public issuer
--- calendar, per backend and server (`scope`: the base URL the backend
--- resolved to when the listing was read). The first key seen for an epoch
+-- calendar, per backend, server (`scope`: the base URL the backend resolved
+-- to when the listing was read) and domain separator: another separator's
+-- epochs are another calendar's. The first key seen for an epoch
 -- is the only one this client will issue under for it: an honest server has
 -- exactly one key per epoch and never rotates within one, so a second key
 -- for an epoch already recorded is refused (`AppError::IssuerKeyRefused`).
@@ -54,12 +55,13 @@ CREATE TABLE issuer_key_epoch (
     backend_id    TEXT NOT NULL REFERENCES backend(id),
     backend_role  TEXT NOT NULL DEFAULT 'gateway' CHECK (backend_role = 'gateway'),
     scope         TEXT NOT NULL,
+    domain_separator TEXT NOT NULL,
     epoch         INTEGER NOT NULL,
     issuer_key_id TEXT NOT NULL,
     -- ms since epoch; for the reader, nothing decides on it.
     first_seen    INTEGER NOT NULL,
 
-    PRIMARY KEY (backend_id, scope, epoch),
+    PRIMARY KEY (backend_id, scope, domain_separator, epoch),
     FOREIGN KEY (backend_id, backend_role) REFERENCES backend(id, role)
 );
 

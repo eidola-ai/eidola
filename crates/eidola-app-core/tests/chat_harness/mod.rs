@@ -828,8 +828,11 @@ pub struct MockConfig {
     /// How a branch-summary request is answered (see [`SummaryBehavior`]).
     pub summary: SummaryBehavior,
     pub refund: RefundMode,
-    /// Account available balance returned by `/v1/account/balances`.
+    /// Account available balance returned by `/v1/account/balances`, until
+    /// [`AccountKnobs::set_available`] changes it.
     pub balance: i64,
+    /// What `/v1/account/balances` says of the account beside its balance.
+    pub account: AccountKnobs,
     /// `/v1/account/balances` refuses every account `401`: credentials that
     /// do not check out.
     pub balances_refused: bool,
@@ -1100,6 +1103,64 @@ impl KeySwap {
     }
 }
 
+/// What the mock account service says of the account beside its balance,
+/// shared with the running server so a test can move it between two reads.
+/// The default is an account that has converted before, with nothing in the
+/// last 30 days and no subscription: its standard size is the smallest.
+#[derive(Clone)]
+pub struct AccountKnobs(Arc<std::sync::Mutex<MockAccount>>);
+
+#[derive(Clone, Copy)]
+struct MockAccount {
+    /// `None` is [`MockConfig::balance`].
+    available: Option<i64>,
+    subscription_grant_30d: i64,
+    converted_30d: i64,
+    /// `None` is the truth: whether this mock has debited an issuance.
+    ever_converted: Option<bool>,
+}
+
+impl Default for AccountKnobs {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(MockAccount {
+            available: None,
+            subscription_grant_30d: 0,
+            converted_30d: 0,
+            ever_converted: Some(true),
+        })))
+    }
+}
+
+impl AccountKnobs {
+    /// An account whose subscription grants `credits` per 30 days.
+    pub fn granted(credits: i64) -> Self {
+        let knobs = Self::default();
+        knobs.set_facts(credits, 0);
+        knobs
+    }
+    /// A new account: it has converted once this mock has debited for it.
+    pub fn new_account() -> Self {
+        let knobs = Self::default();
+        knobs.set_ever_converted(None);
+        knobs
+    }
+    fn get(&self) -> MockAccount {
+        *self.0.lock().unwrap()
+    }
+    pub fn set_available(&self, credits: i64) {
+        self.0.lock().unwrap().available = Some(credits);
+    }
+    pub fn set_facts(&self, subscription_grant_30d: i64, converted_30d: i64) {
+        let mut account = self.0.lock().unwrap();
+        account.subscription_grant_30d = subscription_grant_30d;
+        account.converted_30d = converted_30d;
+    }
+    /// `None` answers truthfully (see [`MockAccount`]).
+    pub fn set_ever_converted(&self, ever: Option<bool>) {
+        self.0.lock().unwrap().ever_converted = ever;
+    }
+}
+
 /// Switches on the mock's issuance endpoint, shared with the running server so
 /// a test can flip one between two requests.
 #[derive(Clone, Default)]
@@ -1340,6 +1401,7 @@ impl Default for MockConfig {
             summary: SummaryBehavior::Passthrough,
             refund: RefundMode::Succeed,
             balance: 10_000_000,
+            account: AccountKnobs::default(),
             balances_refused: false,
             balances_delay: std::time::Duration::ZERO,
             models_status: None,
@@ -2915,9 +2977,17 @@ async fn handle_conn(
             if config.balances_refused {
                 return write_json(&mut stream, 401, &error_body("unknown account")).await;
             }
+            let facts = config.account.get();
+            let available = facts.available.unwrap_or(config.balance);
+            let ever_converted = facts
+                .ever_converted
+                .unwrap_or_else(|| !issuer.issuances.lock().unwrap().is_empty());
             let body = serde_json::json!({
-                "available": config.balance,
-                "pools": [{ "amount": config.balance, "source": "mock", "expires_at": null }],
+                "available": available,
+                "subscription_grant_30d": facts.subscription_grant_30d,
+                "converted_30d": facts.converted_30d,
+                "ever_converted": ever_converted,
+                "pools": [{ "amount": available, "source": "mock", "expires_at": null }],
                 "terms_outstanding": config.issuance.terms_outstanding(),
                 "terms_upcoming": config.issuance.terms_upcoming(),
             });

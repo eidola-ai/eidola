@@ -76,12 +76,12 @@ space-error-model-not-serving = { $model } is unavailable right now: nothing is 
 # Shown in the conversation's recovery notice when a request's worst-case cost
 # is more than this app pays for one request, so that request was refused
 # before it was sent or charged. It is not a balance problem — adding credit
-# does not lift it — so the copy must not point at buying more; a shorter
+# need not lift it — so the copy must not point at buying more; a shorter
 # conversation or a different model is what lets the next press through.
 # TRANSLATORS: the promise is about the one refused request. An earlier step
 # of the same reply (a tool call, an attempt the server refused) may have been
 # sent and charged, so do not say that nothing at all was sent or charged.
-space-error-hold-exceeds-denomination = This reply could cost more than a single request is allowed to hold, so the request was not sent and nothing was charged for it. Adding credit won’t change that — try a shorter conversation or a different model.
+space-error-hold-exceeds-denomination = This reply could cost more than a single request is allowed to hold, so the request was not sent and nothing was charged for it. Adding credit may not change that — try a shorter conversation or a different model.
 # Shown in the conversation's recovery notice when the model this turn would
 # have used runs on this computer but is not one of the models added there
 # (never added, or forgotten since). Says that nothing was sent, and the ways
@@ -161,17 +161,18 @@ space-highlight-picker-ordinal = ({ $n })
 # "Payment key" is deliberately plain: the reader needs to know the app
 # protected them, not the protocol's vocabulary.
 space-error-issuer-key-off-calendar = Eidola’s server offered a payment key that doesn’t follow the public key schedule, so this app didn’t use it. Nothing was sent and nothing was charged, and the credits you already hold still work.
-# The same notice when the server offered a different payment key for this
-# week from the one this app already saw. An honest server has one per week,
-# and a second one is what a server singling a reader out would show, so the
-# app refuses it until the next week's key. Retrying now will not help, which
-# is what the last sentence is for.
-space-error-issuer-key-second-for-epoch = Eidola’s server offered a different payment key this week from the one this app already has. An honest server uses one key per week, so this app won’t take new credits under it until next week’s key. Nothing was sent and nothing was charged, and the credits you already hold still work.
+# The same notice when the server offered a different payment key for a period
+# of the public key schedule from the one this app already saw for it. An
+# honest server has one per period, and a second one is what a server singling
+# a reader out would show, so the app refuses new credits for as long as the
+# server lists it. Retrying now will not help, which is what the last sentence
+# is for.
+space-error-issuer-key-second-for-epoch = Eidola’s server offered a different payment key from the one this app already has for the same period. An honest server uses one key per period, so this app won’t take new credits until the server’s keys match again. Nothing was sent and nothing was charged, and the credits you already hold still work.
 # The same notice when the server offered one payment key for two different
-# weeks. An honest server has a distinct key every week, and a key reused
-# across weeks would let the server swap another key in unnoticed later, so
+# periods. An honest server has a distinct key for each, and a key reused
+# across periods would let the server swap another key in unnoticed later, so
 # the app refuses it.
-space-error-issuer-key-reused = Eidola’s server offered the same payment key for two different weeks, which an honest server never does, so this app didn’t use it. Nothing was sent and nothing was charged, and the credits you already hold still work.
+space-error-issuer-key-reused = Eidola’s server offered the same payment key for two different periods, which an honest server never does, so this app didn’t use it. Nothing was sent and nothing was charged, and the credits you already hold still work.
 
 # Shown when Eidola's engine no longer held what this conversation's earlier
 # replies left in it, and the credits this app already holds cannot pay to

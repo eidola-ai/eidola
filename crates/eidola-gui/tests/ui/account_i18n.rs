@@ -30,7 +30,7 @@ fn config() -> ConfigState {
         has_account_secret: true,
         account_id: Some("00000000-0000-7000-8000-000000000111".into()),
         account_secret: Some("a-secret".into()),
-        domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+        domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
         appearance: eidola_app_core::config::AppearanceSetting::System,
         time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
         light_character: eidola_app_core::config::LightCharacter::Neutral,
@@ -402,7 +402,7 @@ fn what_expires_is_told_in_the_readers_language(cx: &mut TestAppContext) {
             "settings/wallet/expiry/notice",
             Role::Alert,
             format!(
-                "850\u{a0}000 crédits expirent dans les 3 prochains jours, le premier le {soon}. \
+                "850\u{a0}000 crédits expirent dans les 7 prochains jours, le premier le {soon}. \
                  Le crédit non dépensé à son échéance est perdu."
             ),
         ),

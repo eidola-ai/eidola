@@ -1623,7 +1623,7 @@ fn probe_config_state() -> ConfigState {
         has_account_secret: true,
         account_id: Some("00000000-0000-7000-8000-000000000111".into()),
         account_secret: Some("probe-account-secret".into()),
-        domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+        domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
         appearance: eidola_app_core::config::AppearanceSetting::System,
         time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
         light_character: eidola_app_core::config::LightCharacter::Neutral,
@@ -3401,7 +3401,7 @@ fn wallet_pane_probes_cover_refresh(cx: &mut TestAppContext) {
 }
 
 /// The wallet pane's expiry summary: a notice for a meaningful amount within
-/// three days of its deadline, each deadline still ahead with what it holds
+/// seven days of its deadline, each deadline still ahead with what it holds
 /// (change still settling and unanswered conversions said apart), and what
 /// already expired unspent. A pane left open past a deadline is notified by
 /// the store's tick and moves that value from "spend by" to "expired".
@@ -3453,7 +3453,7 @@ fn wallet_pane_shows_expiring_and_expired_value(cx: &mut TestAppContext) {
         "settings/wallet/expiry/notice",
         gpui::Role::Alert,
         &format!(
-            "850,007 credits expire within 3 days, the first on {}. \
+            "850,007 credits expire within 7 days, the first on {}. \
              Credit unspent at its deadline is lost.",
             utc(cx, imminent)
         ),

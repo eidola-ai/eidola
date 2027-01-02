@@ -2995,7 +2995,7 @@ fn config_state(has_account: bool) -> ConfigState {
         has_account_secret: has_account,
         account_id: has_account.then(|| "00000000-0000-7000-8000-000000000111".into()),
         account_secret: has_account.then(|| "behavior-account-secret".into()),
-        domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+        domain_separator: "ACT-v1:eidola:inference:production:2027-01-01".into(),
         appearance: eidola_app_core::config::AppearanceSetting::System,
         time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
         light_character: eidola_app_core::config::LightCharacter::Neutral,
@@ -18628,14 +18628,14 @@ async fn a_refused_issuer_key_says_so_in_the_readers_language(cx: &mut gpui::Tes
             "Le serveur d’Eidola a proposé une clé de paiement qui ne suit pas",
         ),
         (
-            IssuerKeyRefusal::SecondKeyForEpoch { epoch: 2966 },
-            "Eidola’s server offered a different payment key this week",
-            "Le serveur d’Eidola a proposé cette semaine une clé de paiement différente",
+            IssuerKeyRefusal::SecondKeyForEpoch { epoch: 744 },
+            "Eidola’s server offered a different payment key from the one this app already has",
+            "Le serveur d’Eidola a proposé une clé de paiement différente de celle que",
         ),
         (
-            IssuerKeyRefusal::OneKeyForSeveralEpochs { epoch: 2967 },
-            "Eidola’s server offered the same payment key for two different weeks",
-            "Le serveur d’Eidola a proposé la même clé de paiement pour deux semaines",
+            IssuerKeyRefusal::OneKeyForSeveralEpochs { epoch: 745 },
+            "Eidola’s server offered the same payment key for two different periods",
+            "Le serveur d’Eidola a proposé la même clé de paiement pour deux périodes",
         ),
     ] {
         cx.update(|cx| eidola_gui::i18n::apply("en", cx));
@@ -19105,20 +19105,20 @@ fn a_refusal_for_a_model_with_nothing_serving_it_corrects_the_pickers(cx: &mut T
     );
 }
 
-/// **A hold past one denomination is the request's problem, and the notice
+/// **A hold past one credential is the request's problem, and the notice
 /// says so in the reader's language.**
 ///
 /// App-core refuses a turn whose worst-case cost is more than a held
-/// credential and one fresh denomination pay together
+/// credential and one fresh one pay together
 /// (`AppError::HoldExceedsDenomination`), because the alternative is an
-/// issuance sized to the request. Adding credit cannot lift that, so the copy
+/// issuance sized to the request. Adding credit need not lift that, so the copy
 /// must not route the reader to buy any: it says the request was not sent and
 /// names what does help, with no figures. **It promises nothing about the rest
 /// of the reply**: the refusal can come at a later tool round, or at the resend
 /// of a request the server refused, after earlier requests were charged.
 /// Switched to French without re-emitting, as every localized arm is pinned.
 #[gpui::test]
-async fn a_hold_past_one_denomination_is_explained_without_offering_to_sell_credit(
+async fn a_hold_past_one_credential_is_explained_without_offering_to_sell_credit(
     cx: &mut gpui::TestAppContext,
 ) {
     let stores = stub_stores_with_agents(cx, "s");
@@ -19159,7 +19159,7 @@ async fn a_hold_past_one_denomination_is_explained_without_offering_to_sell_cred
         "earlier requests of the reply may have been sent and charged: {english}"
     );
     assert!(
-        english.contains("Adding credit won’t change that"),
+        english.contains("Adding credit may not change that"),
         "{english}"
     );
     assert!(

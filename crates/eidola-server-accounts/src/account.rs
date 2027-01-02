@@ -184,6 +184,17 @@ pub struct ListPricesResponse {
 pub struct BalancesResponse {
     /// Total spendable credits (expired pools excluded).
     pub available: i64,
+    /// Credits the current subscription period grants per 30 days: its grant
+    /// divided by the calendar months it covers, rounded down, so a yearly
+    /// plan counts as the monthly plan it equals. A period shorter than a
+    /// month counts as one month. Converting credits does not lower it;
+    /// credits a refund or dispute took back are not counted. Several current
+    /// subscriptions are summed. 0 without one.
+    pub subscription_grant_30d: i64,
+    /// Credits converted to credentials in the last 30 days, from any source.
+    pub converted_30d: i64,
+    /// Whether this account has ever converted credits to credentials.
+    pub ever_converted: bool,
     /// Per-pool breakdown, earliest expiry first.
     pub pools: Vec<BalancePool>,
     /// Unrecovered chargeback value, valued in the original payment currency.
@@ -947,7 +958,7 @@ pub async fn get_balances(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
 ) -> Result<Json<BalancesResponse>, ServerError> {
-    let total = state.billing.available_balance(account_id).await?;
+    let summary = state.billing.balance_summary(account_id).await?;
     let pools = state.billing.balance_pools(account_id).await?;
     let mut terms_outstanding = Vec::new();
     let mut terms_upcoming = Vec::new();
@@ -982,7 +993,10 @@ pub async fn get_balances(
         .collect();
 
     Ok(Json(BalancesResponse {
-        available: total,
+        available: summary.available,
+        subscription_grant_30d: summary.subscription_grant_30d,
+        converted_30d: summary.converted_30d,
+        ever_converted: summary.ever_converted,
         pools,
         debts: state
             .billing

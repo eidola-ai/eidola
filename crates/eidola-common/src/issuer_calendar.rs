@@ -16,17 +16,24 @@
 //! - is accepted until `ANCHOR + (n+2)·EPOCH` (exclusive): one further epoch.
 //!
 //! With the anchor at the Unix epoch, a boundary is any instant whose Unix time
-//! is a multiple of 604 800 seconds (a Thursday, 00:00 UTC), and the epoch an
-//! instant falls in is `floor(unix_seconds / 604800)`. Anyone can check a
-//! key's windows with that one division.
+//! is a multiple of 3 024 000 seconds (every fifth Thursday, 00:00 UTC), and
+//! the epoch an instant falls in is `floor(unix_seconds / 3024000)`. Anyone can
+//! check a key's windows with that one division.
+//!
+//! **The two lengths are one choice.** Accepting keys for longer alone would
+//! have people convert credit less often, so fewer accounts would hold a token
+//! under each key. An epoch as long as its grace lets nearly every active
+//! account take a token under every key, and one longer than any monthly
+//! billing period means no token lapses before the month it was paid for in
+//! would have ended.
 //!
 //! An honest gateway has **exactly one key per epoch** and never rotates
 //! within one. Nothing in this module enforces that (it holds no state);
 //! the gateway's key provisioning and the client's per-epoch record do.
 
-/// The length of one epoch: seven days. A key issues for one epoch and is
+/// The length of one epoch: 35 days. A key issues for one epoch and is
 /// accepted for one more.
-pub const EPOCH_SECS: u64 = 7 * 86_400;
+pub const EPOCH_SECS: u64 = 35 * 86_400;
 
 /// The Unix time at which epoch 0 begins: the Unix epoch itself, so that a
 /// boundary is any multiple of [`EPOCH_SECS`].
@@ -47,7 +54,7 @@ pub const ISSUER_CALENDAR: IssuerCalendar = IssuerCalendar {
 
 /// A calendar of fixed-length epochs from an anchor. Production uses
 /// [`ISSUER_CALENDAR`] and only that; the type exists so a test can stand a
-/// boundary a few seconds from now without waiting a week.
+/// boundary a few seconds from now without waiting out an epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IssuerCalendar {
     /// Unix seconds at which epoch 0 begins.
@@ -141,24 +148,24 @@ mod tests {
         assert_eq!(rfc3339_utc(1_709_251_199), "2024-02-29T23:59:59Z");
     }
 
-    const WEEK: u64 = 604_800;
+    const EPOCH: u64 = 3_024_000;
 
     #[test]
-    fn the_production_calendar_is_seven_day_epochs_from_the_unix_epoch() {
-        assert_eq!(ISSUER_CALENDAR.epoch_secs, WEEK);
+    fn the_production_calendar_is_35_day_epochs_from_the_unix_epoch() {
+        assert_eq!(ISSUER_CALENDAR.epoch_secs, EPOCH);
         assert_eq!(ISSUER_CALENDAR.anchor_unix_secs, 0);
-        // 2026-11-05T00:00:00Z, a Thursday, is a boundary.
-        let boundary = 1_793_836_800;
-        assert_eq!(boundary % WEEK, 0);
+        let boundary = 1_799_280_000;
+        assert_eq!(rfc3339_utc(boundary), "2027-01-07T00:00:00Z");
+        assert_eq!(boundary % EPOCH, 0);
         let n = ISSUER_CALENDAR.epoch_at(boundary).unwrap();
         assert_eq!(ISSUER_CALENDAR.epoch_at(boundary - 1), Some(n - 1));
-        assert_eq!(ISSUER_CALENDAR.epoch_at(boundary + WEEK - 1), Some(n));
+        assert_eq!(ISSUER_CALENDAR.epoch_at(boundary + EPOCH - 1), Some(n));
         assert_eq!(
             ISSUER_CALENDAR.windows(n),
             Some(EpochWindows {
                 issue_from: boundary,
-                issue_until: boundary + WEEK,
-                accept_until: boundary + 2 * WEEK,
+                issue_until: boundary + EPOCH,
+                accept_until: boundary + 2 * EPOCH,
             })
         );
     }
@@ -166,7 +173,7 @@ mod tests {
     #[test]
     fn only_an_epochs_exact_windows_are_on_the_calendar() {
         let cal = ISSUER_CALENDAR;
-        let n = 2_966;
+        let n = 744;
         let w = cal.windows(n).unwrap();
         assert_eq!(cal.epoch_of(w), Some(n));
 
@@ -179,7 +186,7 @@ mod tests {
                 ..w
             },
             EpochWindows {
-                issue_from: w.issue_from - WEEK,
+                issue_from: w.issue_from - EPOCH,
                 ..w
             },
             EpochWindows {
@@ -195,7 +202,7 @@ mod tests {
                 ..w
             },
             EpochWindows {
-                accept_until: w.accept_until + WEEK,
+                accept_until: w.accept_until + EPOCH,
                 ..w
             },
             EpochWindows {

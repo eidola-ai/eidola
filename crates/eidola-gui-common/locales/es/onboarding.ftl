@@ -70,7 +70,7 @@ onboarding-purchase-body =
 
     Elige un plan o compra créditos directamente. Usamos Stripe para procesar los pagos.
 
-    Los créditos de suscripción duran su periodo de facturación; las compras puntuales duran un año. Los créditos no usados y no caducados son reembolsables si lo solicitas.
+    Los créditos de suscripción duran su periodo de facturación; las compras puntuales duran un año. Los créditos no usados y no caducados son reembolsables si lo solicitas, hasta que la app los convierte en credenciales de gasto anónimas. Puede convertir hasta 2 $ en cuanto llega el crédito, y más a medida que usas Eidola. El crédito convertido no se puede reembolsar y caduca en un plazo máximo de diez semanas.
 
 onboarding-back = Ir a la diapositiva anterior
 
