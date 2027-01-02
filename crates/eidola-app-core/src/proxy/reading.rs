@@ -3,8 +3,9 @@
 //! out.
 //!
 //! What every API's reader decides the same way is here: how the system
-//! messages a conversation opens with are joined, and how reasoning is carried
-//! by a caller that holds it for the proxy ([`seal`]).
+//! messages a conversation opens with are joined, how reasoning is carried by
+//! a caller that holds it for the proxy ([`seal`]), and what stands in for
+//! content a model cannot be shown ([`Reading::unseen`]).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -58,6 +59,24 @@ impl Paths {
     }
 }
 
+/// Content a model is not shown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Unseen {
+    Image,
+    File,
+}
+
+impl Unseen {
+    /// What the model is shown in its place. **The same text every time**: it
+    /// is part of the prompt, so the turns after it find the same prefix.
+    pub(crate) fn note(self) -> &'static str {
+        match self {
+            Unseen::Image => "[An image was here. It cannot be shown to this model.]",
+            Unseen::File => "[A file was here. It cannot be shown to this model.]",
+        }
+    }
+}
+
 impl<R> Reading<R> {
     pub(crate) fn push(&mut self, from: String, item: Item) {
         self.input.push(item);
@@ -86,6 +105,16 @@ impl<R> Reading<R> {
     /// told.
     pub(crate) fn leave(&mut self, refusal: impl FnOnce() -> RequestRefusal) {
         self.left_out.get_or_insert_with(refusal);
+    }
+
+    /// The text that stands for the image or file at `at`: a flexible key's
+    /// conversation goes on without it, and a strict key's request is refused.
+    pub(crate) fn unseen(&mut self, at: &str, what: Unseen) -> String {
+        self.leave_out(
+            at,
+            "this proxy takes only text, and this key refuses what it cannot honor: leave it out",
+        );
+        what.note().to_string()
     }
 
     /// Join a system message to the one the input opens with, where nothing

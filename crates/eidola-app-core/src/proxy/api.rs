@@ -7,19 +7,22 @@
 
 use eidola_common::items::Item;
 use eidola_common::items::events::Event;
+use hyper::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 
 use super::answer::WholeAnswer;
 use super::contract::RequestRefusal;
 use super::http::ErrorAnswer;
 use super::request::ProxyRequest;
-use super::responses;
+use super::{messages, responses};
 
 /// An API a caller may speak.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Api {
     /// OpenAI's Responses API, at `/v1/responses`.
     Responses,
+    /// Anthropic's Messages API, at `/v1/messages`.
+    Messages,
 }
 
 impl Api {
@@ -27,21 +30,55 @@ impl Api {
     pub(crate) fn at(path: &str) -> Option<Api> {
         match path {
             "/v1/responses" => Some(Api::Responses),
+            "/v1/messages" => Some(Api::Messages),
             _ => None,
+        }
+    }
+
+    /// The API a request for `path` is answered in, its failures too: OpenAI's
+    /// where the path is neither's.
+    pub(crate) fn spoken_at(path: &str) -> Api {
+        if path == "/v1/messages" || path.starts_with("/v1/messages/") {
+            Api::Messages
+        } else {
+            Api::Responses
         }
     }
 
     pub(crate) fn read(self, body: &Value) -> Result<ProxyRequest, RequestRefusal> {
         match self {
             Api::Responses => responses::read(body),
+            Api::Messages => messages::read(body),
         }
     }
 
-    /// The document a failure is answered with.
-    pub(crate) fn error(self, error: &ErrorAnswer<'_>) -> Value {
+    /// The name of the request's cache, where the API's callers give it in a
+    /// header. **Read here and never forwarded**, as a body's is.
+    pub(crate) fn cache_name(self, headers: &HeaderMap) -> Option<String> {
         match self {
-            Api::Responses => openai_error(error),
+            Api::Responses => None,
+            Api::Messages => {
+                let session = headers.get(messages::SESSION_HEADER)?.to_str().ok()?;
+                (!session.is_empty()).then(|| session.to_string())
+            }
         }
+    }
+
+    /// The status and document a failure is answered with.
+    pub(crate) fn error(self, error: &ErrorAnswer<'_>) -> (StatusCode, Value) {
+        match self {
+            Api::Responses => (error.status, openai_error(error)),
+            Api::Messages => messages::error(error),
+        }
+    }
+
+    /// Whether a failure that waiting does not mend says so in
+    /// `x-should-retry`, which Anthropic's clients read: Claude Code otherwise
+    /// repeats one over a key for more than a minute.
+    pub(crate) fn says_not_to_retry(self, status: StatusCode) -> bool {
+        self == Api::Messages
+            && status.is_client_error()
+            && !matches!(status.as_u16(), 408 | 409 | 429)
     }
 }
 
@@ -63,6 +100,7 @@ fn openai_error(answer: &ErrorAnswer<'_>) -> Value {
 #[derive(Clone, Debug)]
 pub(crate) enum Reply {
     Responses(responses::Reply),
+    Messages(messages::Reply),
 }
 
 impl Default for Reply {
@@ -77,6 +115,7 @@ impl Reply {
     pub(crate) fn member<'a>(&self, member: &'a str) -> &'a str {
         match self {
             Reply::Responses(_) => responses::member(member),
+            Reply::Messages(_) => messages::member(member),
         }
     }
 
@@ -84,6 +123,7 @@ impl Reply {
     pub(crate) fn writer(&self, model: &str) -> Box<dyn Writer> {
         match self {
             Reply::Responses(reply) => Box::new(responses::Writer::new(reply, model)),
+            Reply::Messages(reply) => Box::new(messages::Writer::new(reply, model)),
         }
     }
 }

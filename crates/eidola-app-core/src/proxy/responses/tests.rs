@@ -20,8 +20,10 @@ fn input(items: Value) -> Value {
 }
 
 fn reply(request: &ProxyRequest) -> &Reply {
-    let api::Reply::Responses(reply) = &request.reply;
-    reply
+    match &request.reply {
+        api::Reply::Responses(reply) => reply,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn items(request: &ProxyRequest) -> Value {

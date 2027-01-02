@@ -2083,12 +2083,28 @@ fn declared_prefix_refusal(status: u16, body: Option<&Value>) -> Option<String> 
     ))
 }
 
-/// Say a later system message as the user's, where `to`'s model renders none
-/// there and the caller's key lets a request be changed.
+/// Change what `to` would refuse, where the caller's key lets a request be
+/// changed: a later system message is said as the user's where the model
+/// renders none there, and an effort the tool sends by habit is left out where
+/// none is taken.
 fn soften_for(request: &mut ProxyRequest, to: &Route) {
     let ours = to.upstream.listed().is_some() || matches!(to.upstream, Upstream::Local { .. });
     if ours && !request.is_strict() {
         request.soften_later_system(to.prompt_format());
+    }
+    if request.effort_is_optional && !request.is_strict() && !takes_effort(to) {
+        request.reasoning_effort = None;
+    }
+}
+
+/// Whether `to` takes a `reasoning_effort`. **A setting goes only where it
+/// applies**: it is an external backend's own member, for its reader to judge;
+/// an Eidola model whose format is not known, and a local engine's template, say
+/// nothing of what they render.
+fn takes_effort(to: &Route) -> bool {
+    match &to.upstream {
+        Upstream::OpenAi { .. } => true,
+        _ => to.prompt_format().is_some(),
     }
 }
 
@@ -2104,15 +2120,7 @@ fn hold_to_route(
     let refuse =
         |param: &str, message: &str| Err(RequestRefusal::unsupported(param, message.to_string()));
     let eidola = to.upstream.listed().is_some();
-    // **A setting goes only where it applies.** `reasoning_effort` is an
-    // external backend's own member, for its reader to judge; an Eidola model
-    // whose format is not known, and a local engine's template, say nothing of
-    // what they render.
-    let takes_effort = match &to.upstream {
-        Upstream::OpenAi { .. } => true,
-        _ => to.prompt_format().is_some(),
-    };
-    if request.reasoning_effort.is_some() && !takes_effort {
+    if request.reasoning_effort.is_some() && !takes_effort(to) {
         return refuse(
             &request.param("reasoning_effort"),
             "this model's route does not take a reasoning effort: leave it out",

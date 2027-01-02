@@ -9,12 +9,14 @@
 //!
 //! ## What it exposes, and what it refuses to
 //!
-//! Three routes, and they are the whole surface:
+//! Four routes, and they are the whole surface:
 //!
 //! - `GET /v1/models` — what the exposed backends offer.
 //! - `GET /v1/models/{id}` — one of them.
 //! - `POST /v1/responses` — inference, streaming or not, in the Responses API
 //!   ([`super::responses`]).
+//! - `POST /v1/messages` — the same, in Anthropic's Messages API
+//!   ([`super::messages`]).
 //!
 //! Everything else is a `404`, and that is a **capability** statement rather
 //! than a gap, the same one [`crate::ipc`]'s verb surface makes: what has no
@@ -26,12 +28,12 @@
 //!
 //! ## Authentication
 //!
-//! `Authorization: Bearer <key>`, checked against the digests in `proxy_key`.
+//! `Authorization: Bearer <key>` or `x-api-key: <key>`, checked against the digests in `proxy_key`.
 //! **A proxy with no live keys refuses everything** rather than running open:
 //! "no keys yet" and "everyone welcome" must not be the same state, and the
 //! first is what a freshly enabled proxy is.
 //!
-//! That header is consumed here and **never forwarded** — see
+//! Those headers are consumed here and **never forwarded** — see
 //! [`super::route::UpstreamHeaders`], which is the enumeration of what does go.
 
 use std::convert::Infallible;
@@ -373,11 +375,16 @@ async fn answer(
         return shutting_down_response(api);
     }
 
-    let lookup = match bearer_token(&request) {
-        Some(key) => Some(core.authenticate_proxy_key(key).await),
-        None => None,
-    };
-    let caller = match admit(lookup) {
+    // **Either header may hold the key**: Claude Code sends both where it was
+    // given both, and the other is then a key to Anthropic's own API.
+    let mut admission = admit(None);
+    for key in presented_keys(&request) {
+        admission = admit(Some(core.authenticate_proxy_key(key).await));
+        if !matches!(admission, Admission::InvalidKey) {
+            break;
+        }
+    }
+    let caller = match admission {
         Admission::Admit(caller) => caller,
         Admission::InvalidKey => return invalid_key_response(api),
         Admission::Failed(e) => return app_error_response(api, &e),
@@ -408,7 +415,7 @@ async fn answer(
             let id = percent_decode(&path["/v1/models/".len()..]);
             until_shutdown(&tenancy, &shutdown, models_response(&core, Some(id))).await
         }
-        (&Method::POST, path) if Api::at(path).is_some() => {
+        (&Method::POST, path) if Api::at(path) == Some(api) => {
             inference_response(core, api, request, caller, shutdown, tenancy).await
         }
         // Where most tools first look: told where to go instead.
@@ -417,14 +424,15 @@ async fn answer(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             "Eidola's local proxy does not serve chat completions: set the tool to use the \
-             Responses API (/v1/responses).",
+             Responses API (/v1/responses) or the Messages API (/v1/messages).",
             None,
         ),
         _ => error_response(
             api,
             StatusCode::NOT_FOUND,
             "invalid_request_error",
-            "Eidola's local proxy serves model listing and the Responses API only.",
+            "Eidola's local proxy serves model listing, the Responses API and the Messages API \
+             only.",
             None,
         ),
     }
@@ -510,10 +518,20 @@ async fn until_shutdown(
     }
 }
 
-/// The API a request is answered in: the one its path asks for an answer in,
-/// and OpenAI's where it names none.
+/// The API a request is answered in.
 fn spoken<B>(request: &Request<B>) -> Api {
-    Api::at(request.uri().path()).unwrap_or(Api::Responses)
+    Api::spoken_at(request.uri().path())
+}
+
+/// The keys a request presents: its bearer token, then its `x-api-key`, where
+/// Anthropic's clients put one.
+fn presented_keys<B>(request: &Request<B>) -> Vec<String> {
+    let header = request.headers().get("x-api-key");
+    let key = header
+        .and_then(|value| value.to_str().ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    bearer_token(request).into_iter().chain(key).collect()
 }
 
 /// The bearer token a request presents, if it presents one in that form.
@@ -635,6 +653,7 @@ async fn inference_response(
     // that will be refused once it arrives, so it is refused now and the
     // drain's time goes to the completions already running.
     let shutting_down = shutdown_asked(&tenancy, &shutdown);
+    let cache_name = api.cache_name(request.headers());
     // **Bounded in both dimensions, because they are different dimensions.**
     // `Limited` bounds the bytes; the deadline bounds the clock. Hyper's own
     // deadline ended with the head, so a caller that declares a body under the
@@ -682,6 +701,9 @@ async fn inference_response(
     };
     // Who asked: what scopes the request's prefix-cache lineage.
     parsed.caller = Some(caller);
+    if cache_name.is_some() {
+        parsed.prompt_cache_key = cache_name;
+    }
 
     // **The last line before either kind of spending.** Everything above this
     // — reading a body a slow client is still uploading, parsing it, reading
@@ -790,7 +812,15 @@ fn app_error_response(api: Api, error: &AppError) -> Response<ProxyBody> {
 }
 
 fn refusal(api: Api, answer: &ErrorAnswer<'_>) -> Response<ProxyBody> {
-    json_response(answer.status, api.error(answer))
+    let (status, document) = api.error(answer);
+    let mut response = json_response(status, document);
+    if api.says_not_to_retry(status) {
+        response.headers_mut().insert(
+            "x-should-retry",
+            hyper::header::HeaderValue::from_static("false"),
+        );
+    }
+    response
 }
 
 /// What a caller is told of a failure: its status, the OpenAI error `type`
@@ -1242,6 +1272,21 @@ mod tests {
         assert_eq!(bearer_token(&request_with_auth(Some("Basic abc"))), None);
         assert_eq!(bearer_token(&request_with_auth(Some("Bearer   "))), None);
         assert_eq!(bearer_token(&request_with_auth(None)), None);
+    }
+
+    #[test]
+    fn a_key_is_read_from_either_header() {
+        let request = |bearer: Option<&str>, key: Option<&str>| {
+            let mut request = request_with_auth(bearer);
+            if let Some(key) = key {
+                let key = key.parse().expect("a header");
+                request.headers_mut().insert("x-api-key", key);
+            }
+            presented_keys(&request)
+        };
+        assert_eq!(request(Some("Bearer a"), Some("b")), ["a", "b"]);
+        assert_eq!(request(None, Some(" b ")), ["b"]);
+        assert_eq!(request(Some("Basic a"), Some("")), Vec::<String>::new());
     }
 
     #[test]

@@ -16,7 +16,7 @@
 # payment belong to the hosted Eidola route alone; an on-device model and an
 # external server get neither, so the sentence says which is which rather
 # than lending every route the hosted one's properties.
-proxy-lead = Let other tools on this computer use the models you reach through Eidola. They speak the OpenAI API, and every completion they ask for is written into the Record. What else a completion gets depends on where it goes: the hosted Eidola service is attested and paid for from your wallet; an on-device model runs on this computer and costs nothing; a server you added yourself is reached directly, with no attestation, on that server's own terms.
+proxy-lead = Let other tools on this computer use the models you reach through Eidola. They speak OpenAI's or Anthropic's API, and every completion they ask for is written into the Record. What else a completion gets depends on where it goes: the hosted Eidola service is attested and paid for from your wallet; an on-device model runs on this computer and costs nothing; a server you added yourself is reached directly, with no attestation, on that server's own terms.
 
 # The switch that starts and stops the listener.
 proxy-serve = Serve requests
@@ -56,8 +56,8 @@ proxy-exposure-note = "All downloaded" starts an engine on the first request tha
 
 # The keys downstream tools authenticate with.
 proxy-keys = API keys
-proxy-keys-note = A tool sends its key as a bearer token. Eidola keeps only a hash of it, so a key is shown once and cannot be shown again.
-proxy-keys-cache-note = A request that names a prompt_cache_key is cached under a key of Eidola's own, never the tool's, and that key changes on Eidola's schedule. "Cache automatically" caches a tool's other requests too, grouped by how each prompt begins. The server that answers can tell requests under one key belong together.
+proxy-keys-note = A tool sends its key as a bearer token, or in x-api-key. Eidola keeps only a hash of it, so a key is shown once and cannot be shown again.
+proxy-keys-cache-note = A request that names its cache (a prompt_cache_key, or Claude Code's session) is cached under a key of Eidola's own, never the tool's, and that key changes on Eidola's schedule. "Cache automatically" caches a tool's other requests too, grouped by how each prompt begins. The server that answers can tell requests under one key belong together.
 proxy-keys-empty = No keys yet — nothing can reach the proxy until you make one.
 proxy-key-label-placeholder = What will use this key?
 proxy-key-create = Generate a key

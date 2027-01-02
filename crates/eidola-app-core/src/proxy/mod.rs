@@ -1,8 +1,9 @@
-//! The **local inference proxy** — an OpenAI-compatible surface other tools on
-//! this machine reach Eidola-served models through.
+//! The **local inference proxy** — the surface other tools on this machine reach
+//! Eidola-served models through, in the API each already speaks.
 //!
-//! One module reads and writes each API a tool may speak ([`responses`] is the
-//! Responses API): it turns the tool's body into a [`request::ProxyRequest`],
+//! One module reads and writes each API a tool may speak ([`responses`] is
+//! OpenAI's Responses API, [`messages`] Anthropic's Messages API), all through
+//! one door ([`api`]): it turns the tool's body into a [`request::ProxyRequest`],
 //! whose conversation is [`eidola_common::items`], and the answer's events into
 //! the API's own. Everything between knows items only: [`contract`] holds a
 //! request to what its route takes, [`route`] sends it and pays for it, and
@@ -49,7 +50,7 @@
 //! Two members are worth naming here because they are the ones a reader will
 //! look for:
 //!
-//! - **`Authorization`** from downstream authenticates the *tool to the
+//! - **`Authorization`**, or Anthropic's `x-api-key`, from downstream authenticates the *tool to the
 //!   proxy*. It is consumed here and never forwarded. What goes upstream is
 //!   the ACT this app spends (or an external backend's own key) — unrelated
 //!   credentials that happen to share a header name.
@@ -71,7 +72,7 @@
 //!
 //! A request to an Eidola model that declares an engine prefix cache is sent
 //! under a prefix-cache key when it names one (`prompt_cache_key`, the OpenAI
-//! field), or names none and the proxy key it authenticated with says to key
+//! field, or the session Claude Code names in a header), or names none and the proxy key it authenticated with says to key
 //! such requests anyway ([`ProxyCaller::auto_prompt_cache`]). The caller's
 //! value never travels: each proxy lineage — the proxy key, the model, the
 //! caller's value and how the prompt begins — owns a random key the proxy
@@ -84,6 +85,7 @@ mod api;
 pub mod contract;
 pub mod http;
 pub mod listener;
+mod messages;
 mod reading;
 mod request;
 mod responses;

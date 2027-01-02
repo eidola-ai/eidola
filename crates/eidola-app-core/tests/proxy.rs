@@ -22,6 +22,8 @@
 //!   with is wallet material this app consumes; it is stripped on the way out.
 
 mod chat_harness;
+#[path = "proxy_apis/messages.rs"]
+mod messages;
 
 use chat_harness::{
     ChatBehavior, FLAT_MODEL, FLAT_PRICE, MODEL, MockConfig, RefundMode, STREAM_WIRE_MODEL,
@@ -326,7 +328,7 @@ fn a_latched_process_starts_no_work_for_a_key_it_would_admit() {
 }
 
 #[test]
-fn the_surface_is_three_routes_and_nothing_else() {
+fn the_surface_is_stateless_inference_and_nothing_else() {
     run(|| {
         let (_mock, core, _dir) = core_for(MockConfig::default());
         let key = armed(&core);
@@ -340,6 +342,8 @@ fn the_surface_is_three_routes_and_nothing_else() {
             "/v1/account",
             "/v1/wallet/credentials",
             "/v1/embeddings",
+            "/v1/messages/count_tokens",
+            "/v1/messages/batches",
             "/",
         ] {
             let (status, _) = runtime.block_on(exchange(&core, &get(path, Some(&key))));

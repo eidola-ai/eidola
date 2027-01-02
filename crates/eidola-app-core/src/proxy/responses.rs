@@ -331,6 +331,7 @@ pub(crate) fn read(body: &Value) -> Read<ProxyRequest> {
         tool_choice,
         max_output_tokens,
         reasoning_effort,
+        effort_is_optional: false,
         sampling,
         prompt_cache_key,
         stream,

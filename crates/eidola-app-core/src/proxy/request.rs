@@ -35,6 +35,10 @@ pub struct ProxyRequest {
     pub(crate) tool_choice: Option<Value>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) reasoning_effort: Option<Value>,
+    /// Whether the effort is one a tool sends with every request rather than a
+    /// choice of its user's: a flexible key's is then left out where the route
+    /// takes none.
+    pub(crate) effort_is_optional: bool,
     /// The sampling members, as sent: `temperature`, `top_p`, `top_k`, `min_p`,
     /// `seed` and `stop`. A local route holds them to what its `llama-server`
     /// takes, an Eidola one to the shared type's ranges, and an external
