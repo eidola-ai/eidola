@@ -462,14 +462,13 @@ impl SpaceView {
                 )),
             );
         }
-        // The answer stopped where its length allowance ran out, not where the
-        // model was done — said beneath the text it is about, in the quiet
-        // register, because the alternative is a reader who reads a
-        // mid-sentence stop as the model's own choice.
-        // Read from the post's own row first — the durable fact, so a space
-        // closed and reopened still carries the mark — and from the live set
-        // second, which covers the frames between the turn ending and the
-        // reload that brings the row in.
+        // The answer stopped where it was cut off, not where the model was done
+        // — said beneath the text it is about, in the quiet register, because
+        // the alternative is a reader who reads a mid-sentence stop as the
+        // model's own choice. Read from the post's own row first — the durable
+        // fact, so a space closed and reopened still carries the mark — and
+        // from the live set second, which covers the frames between the turn
+        // ending and the reload that brings the row in.
         if post.truncated
             || post
                 .action_id

@@ -176,9 +176,9 @@ enum Command {
         /// The prompt to send
         #[arg(required_unless_present = "continue_post")]
         prompt: Option<String>,
-        /// Continue an answer that stopped at its length limit, by its post id
-        /// (the one the length-limit warning names), from where it stopped —
-        /// by the model that wrote it, as a new version of that answer
+        /// Continue an answer that was cut off, by its post id (the one the
+        /// warning under it names), from where it stopped — by the model that
+        /// wrote it, as a new version of that answer
         #[arg(
             long = "continue",
             value_name = "POST",
@@ -3292,15 +3292,15 @@ impl<O: Write, E: Write> ChatPrinter<O, E> {
 /// gone to stdout: the run's metadata, and — ahead of it — the one thing about
 /// the answer the answer cannot say for itself.
 ///
-/// **A turn stopped at the model's length allowance is a successful turn with
-/// an unfinished answer in it**, and every other signal reads like an ordinary
-/// success: the exit code is 0, the usage is honest, the text ends on a line
-/// like any other. Only `ChatResult::truncated` separates a model that was
-/// finished from a ceiling that bound it, so without this a reader — or a
-/// script keeping stdout — takes a mid-sentence answer for a whole one. It
-/// leads because it is about the text just printed, not about the run, and it
-/// is a `warning:` rather than an error because nothing failed and the partial
-/// answer is real.
+/// **A turn cut off (at the model's length allowance, or by a lost connection)
+/// is a successful turn with an unfinished answer in it**, and every other
+/// signal reads like an ordinary success: the exit code is 0, the usage is
+/// honest, the text ends on a line like any other. Only `ChatResult::truncated`
+/// separates a model that was finished from one that was cut off, so without
+/// this a reader — or a script keeping stdout — takes a mid-sentence answer for
+/// a whole one. It leads because it is about the text just printed, not about
+/// the run, and it is a `warning:` rather than an error because nothing failed
+/// and the partial answer is real.
 ///
 /// **A declined turn is the same shape with even less to go on**: the agent saw
 /// the context and chose to bow out, so there is no answer at all — stdout is
@@ -3337,13 +3337,12 @@ fn chat_summary(result: &eidola_app_core::ChatResult) -> String {
             .filter(|_| result.continuable)
         {
             Some(post) => out.push_str(&format!(
-                "warning: this answer stopped at the model's length limit, not because the \
-                 model was done — continue it from where it stopped with `eidola chat \
+                "warning: this answer was cut off before the model was done — continue it from where it stopped with `eidola chat \
                  --continue {post}`\n"
             )),
             None => out.push_str(
-                "warning: this answer stopped at the model's length limit, not because the \
-                 model was done — ask for a shorter answer\n",
+                "warning: this answer was cut off before the model was done — ask again, or for \
+                 a shorter answer\n",
             ),
         }
     }
@@ -4117,14 +4116,14 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_cut_off_at_the_length_limit_says_so() {
+    fn an_answer_cut_off_says_so() {
         // The reported defect: the CLI printed a mid-sentence answer and an
         // ordinary usage footer, with nothing anywhere saying the model had not
         // finished. Everything else about the turn succeeded, so the flag is
         // the only thing that could have said it.
         let cut_off = chat_summary(&finished_turn(true));
         assert!(
-            cut_off.starts_with("warning: this answer stopped at the model's length limit"),
+            cut_off.starts_with("warning: this answer was cut off before the model was done"),
             "the warning leads — it is about the text just printed: {cut_off:?}"
         );
         assert!(
@@ -4173,7 +4172,7 @@ mod tests {
             ..finished_turn(true)
         });
         assert!(
-            local.starts_with("warning: this answer stopped at the model's length limit"),
+            local.starts_with("warning: this answer was cut off before the model was done"),
             "{local:?}"
         );
         assert!(!local.contains("--continue"), "{local:?}");

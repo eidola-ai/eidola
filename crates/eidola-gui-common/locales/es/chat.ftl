@@ -30,7 +30,7 @@ chat-ask-continue-label = Pedir a { $name } que continúe
 # --- Spoken when a reply ends (src/space_view/mod.rs). Never shown on screen ---
 
 chat-announce-replied = { $name } ha respondido.
-chat-announce-cut-off = { $name } se detuvo en su límite de longitud.
+chat-announce-cut-off = La respuesta de { $name } se cortó.
 chat-announce-no-reply = No se escribió ninguna respuesta.
 
 # --- A post and its buttons (src/space_view/post.rs) ---

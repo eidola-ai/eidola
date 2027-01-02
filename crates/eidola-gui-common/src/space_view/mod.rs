@@ -253,7 +253,7 @@ const MAX_ANNOUNCEMENTS: usize = 4;
 /// How a turn ended, as [`SpaceView::announce_ending`] tells a screen reader.
 enum ReplyEnding {
     Replied(SharedString),
-    /// It stopped at its length allowance.
+    /// It was cut off.
     CutOff(SharedString),
     /// The participant chose not to post.
     NoReply,
@@ -902,7 +902,7 @@ pub struct SpaceView {
     /// only the last few, so replies that end together are all heard.
     announcements: Vec<(u64, ReplyEnding)>,
     announced: u64,
-    /// The posts this window watched stop at their **length allowance**.
+    /// The posts this window watched being **cut off**.
     ///
     /// Not the marker's whole state — the durable one is `PostData::truncated`,
     /// read off the answer's own row. This set is the **live** half: the turn
@@ -2116,9 +2116,8 @@ impl SpaceView {
         self.stream_overlays(cx)
     }
 
-    /// Test-only: the generations this window is marking as cut off at their
-    /// length allowance — pending ones included, which is the distinction
-    /// `prune_post_marks` turns on.
+    /// Test-only: the generations this window is marking as cut off — pending
+    /// ones included, which is the distinction `prune_post_marks` turns on.
     #[doc(hidden)]
     pub fn truncated_posts_for_test(&self) -> Vec<String> {
         self.truncated_posts.iter().map(|s| s.to_string()).collect()
@@ -2156,9 +2155,9 @@ impl SpaceView {
         cx.notify();
     }
 
-    /// Test-only: record that this window watched `action_id`'s answer stop at
-    /// its length allowance — what `SpaceEvent::TurnEnded { truncated: true }`
-    /// does, without a backend to produce one.
+    /// Test-only: record that this window watched `action_id`'s answer being
+    /// cut off — what `SpaceEvent::TurnEnded { truncated: true }` does, without
+    /// a backend to produce one.
     #[doc(hidden)]
     pub fn note_truncated_turn_for_test(&mut self, action_id: &str, cx: &mut Context<Self>) {
         self.truncated_posts
@@ -2444,13 +2443,13 @@ impl SpaceView {
     /// one.
     ///
     /// Unlike a draft's antecedent or the tree focus, neither mark forwards:
-    /// each says something about one version of a post — that it stopped at its
-    /// length allowance, that a regeneration of it was already running — and an
-    /// edit or a regeneration answers it by producing a different version.
-    /// Neither is drawn anywhere but on the generation it names, so this
-    /// changes nothing a reader sees; what it does is make the state end where
-    /// the drawing already does, rather than accumulate a key per superseded
-    /// generation for the life of the window.
+    /// each says something about one version of a post — that it was cut off,
+    /// that a regeneration of it was already running — and an edit or a
+    /// regeneration answers it by producing a different version. Neither is
+    /// drawn anywhere but on the generation it names, so this changes nothing a
+    /// reader sees; what it does is make the state end where the drawing
+    /// already does, rather than accumulate a key per superseded generation for
+    /// the life of the window.
     ///
     /// **Evidence of absence, never absence of evidence** (Codex review, PR
     /// #330). A mark is recorded when the *turn* ends, which can be many frames
@@ -2759,11 +2758,11 @@ impl SpaceView {
                 response_action_id,
                 truncated,
             } => {
-                // An answer that stopped at its length allowance is marked
-                // where it is read, beneath the post itself — the only place
-                // the mark means anything. The answer's row records the same
-                // fact; this is what shows it in the frames before the reload
-                // carrying that row lands.
+                // An answer that was cut off is marked where it is read,
+                // beneath the post itself — the only place the mark means
+                // anything. The answer's row records the same fact; this is
+                // what shows it in the frames before the reload carrying that
+                // row lands.
                 if let (true, Some(id)) = (*truncated, response_action_id.as_deref()) {
                     self.truncated_posts
                         .insert(SharedString::from(id.to_string()));

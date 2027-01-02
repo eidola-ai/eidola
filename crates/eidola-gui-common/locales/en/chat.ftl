@@ -69,8 +69,9 @@ chat-ask-continue-label = Ask { $name } to continue
 
 # $name finished writing a reply.
 chat-announce-replied = { $name } replied.
-# $name’s reply ended because it reached the longest a reply may be.
-chat-announce-cut-off = { $name } stopped at its length limit.
+# $name’s reply stopped before the model was done: it reached the longest a
+# reply may be, or its connection was lost.
+chat-announce-cut-off = { $name }’s reply was cut off.
 # A participant was asked and chose not to write anything.
 chat-announce-no-reply = No reply was written.
 

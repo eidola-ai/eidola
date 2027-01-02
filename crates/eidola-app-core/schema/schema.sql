@@ -917,11 +917,11 @@ CREATE TABLE action (
                         'error'
                     )) DEFAULT 'complete',
 
-    -- The upstream stopped this generation at the completion ceiling
-    -- (`finish_reason: "length"`) rather than because the model was
-    -- done — the durable half of "this answer reached its length
-    -- limit", so a reader who reopens the space still sees the mark
-    -- under an answer that stops mid-thought.
+    -- This generation was cut off, at the completion ceiling
+    -- (`finish_reason: "length"`) or where the gateway's stream was
+    -- lost, rather than ending because the model was done — the durable
+    -- half of "this answer was cut off", so a reader who reopens the
+    -- space still sees the mark under an answer that stops mid-thought.
     --
     -- A COLUMN, not a `status` value, and the distinction is load
     -- bearing. `status` is the lifecycle slot: one value at a time,
@@ -936,14 +936,15 @@ CREATE TABLE action (
     -- stopped is an orthogonal fact about a completed action, so it
     -- gets its own field.
     --
-    -- Only an inference has a `finish_reason` to read, so only an
-    -- inference may carry the flag.
+    -- Only an inference is generated, so only an inference may carry
+    -- the flag.
     truncated       INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
 
     -- A truncated generation whose text is exactly what the model generated
     -- after its prompt, so it can be continued: sent back as a continued final
     -- message, it renders that very text. The serving engine says so on the
-    -- ending (`continuable`); a parser that dropped an unfinished construct,
+    -- ending (`continuable`), or never said otherwise before its stream was
+    -- lost; a parser that dropped an unfinished construct,
     -- a lossy final character, or this app's own header strip makes it 0. Only
     -- a truncated generation can carry it.
     resumable       INTEGER NOT NULL DEFAULT 0 CHECK (resumable IN (0, 1)),

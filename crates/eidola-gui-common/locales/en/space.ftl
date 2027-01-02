@@ -27,16 +27,16 @@ space-error-not-joined = Your agents opened this conversation between themselves
 # reader's language rather than stored in one. All four sit in the rail's quiet
 # register: they finish the clause "this conversation …".
 space-footnote-delegation-concluded = ran to a stop
-# The same ending, resting on an answer that stopped at its length limit: the
-# room ran out of things to say, but not on a finished thought.
-space-footnote-delegation-concluded-truncated = ran to a stop, on an answer cut off at its length limit
+# The same ending, resting on an answer that was cut off: the room ran out of
+# things to say, but not on a finished thought.
+space-footnote-delegation-concluded-truncated = ran to a stop, on an answer that was cut off
 space-footnote-delegation-paused = reached its reply limit ({ $depth } of { $limit })
-# The same pause, resting on an answer that stopped at its length limit —
-# resuming would continue from a mid-thought answer, so the row says both.
-space-footnote-delegation-paused-truncated = reached its reply limit ({ $depth } of { $limit }), on an answer cut off at its length limit
+# The same pause, resting on an answer that was cut off — resuming would
+# continue from a mid-thought answer, so the row says both.
+space-footnote-delegation-paused-truncated = reached its reply limit ({ $depth } of { $limit }), on an answer that was cut off
 space-footnote-delegation-budget = used all { $limit } of its turns
-# The same spent budget, resting on an answer cut off at its length limit.
-space-footnote-delegation-budget-truncated = used all { $limit } of its turns, on an answer cut off at its length limit
+# The same spent budget, resting on an answer that was cut off.
+space-footnote-delegation-budget-truncated = used all { $limit } of its turns, on an answer that was cut off
 # Why a delegated conversation stopped short, by kind. The reason is a bounded
 # category — never an upstream's own words — so this select covers all of them.
 space-footnote-delegation-failed = stopped: { $reason ->
@@ -106,10 +106,11 @@ space-error-local-model-changed = { $model }'s file has changed since it was add
 # the first one is still going, and its result will arrive here.
 space-regenerating-elsewhere = This response is already being regenerated.
 # A quiet marker beneath an answer that stopped because it reached its length
-# allowance rather than because the model was finished — reasoning that never
-# reached an answer included. Where the answer can be continued the marker
-# carries Continue beside it, so it states the fact and the way on is the verb.
-space-answer-cut-off = This answer stopped at its length limit.
+# allowance or its connection was lost, rather than because the model was
+# finished — reasoning that never reached an answer included. Where the answer
+# can be continued the marker carries Continue beside it, so it states the fact
+# and the way on is the verb.
+space-answer-cut-off = This answer was cut off.
 # The verb beside that marker: asks the same model to pick up exactly where the
 # answer stopped, mid-sentence or mid-thought, as a new version of the same
 # answer. Short, because it sits on the marker's line.

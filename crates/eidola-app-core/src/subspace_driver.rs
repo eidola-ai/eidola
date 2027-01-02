@@ -629,7 +629,7 @@ impl DelegationEnd {
         // where the reader-facing strings deliberately do not (a translator
         // needs the whole sentence; see the GUI's footnote messages).
         if self.truncated() {
-            format!("{base}, and an answer in it reached its length limit and stops mid-thought")
+            format!("{base}, and an answer in it was cut off and stops mid-thought")
         } else {
             base
         }

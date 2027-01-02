@@ -10924,7 +10924,7 @@ fn a_conversations_turn_states_speak_the_readers_language(cx: &mut TestAppContex
         &entries,
         "space/post/2/cut-off",
         gpui::Role::Label,
-        "Cette réponse s’est arrêtée à sa limite de longueur.",
+        "Cette réponse a été coupée.",
     );
     assert_probe(
         &entries,
@@ -13034,7 +13034,7 @@ fn a_cut_off_answer_offers_continue_where_it_can_be_continued(cx: &mut TestAppCo
         &entries,
         "space/post/0/cut-off",
         gpui::Role::Label,
-        "This answer stopped at its length limit.",
+        "This answer was cut off.",
     );
     assert!(
         entries.iter().any(|(n, _)| n == "space/post/1/cut-off"),

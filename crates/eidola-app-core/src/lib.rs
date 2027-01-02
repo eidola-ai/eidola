@@ -1175,8 +1175,9 @@ pub struct ChatResult {
     /// bow out, and **no post was written** — `content` is empty and
     /// `response_action_id` is `None`. `None` on every ordinary turn.
     pub declined: Option<DeclineOutcome>,
-    /// The upstream reported `finish_reason: "length"` — the answer stops
-    /// where the completion ceiling bound it, not where the model was done.
+    /// The answer was cut off: it stops at the completion ceiling
+    /// (`finish_reason: "length"`) or where its stream was lost, not where the
+    /// model was done.
     ///
     /// The turn is otherwise ordinary: the partial answer is real text a reader
     /// wants, so it is kept and persisted like any other — and so is a turn cut
@@ -1821,17 +1822,18 @@ pub struct PostNode {
     pub is_current: bool,
     pub model: Option<String>,
     pub credits_consumed: Option<i64>,
-    /// This generation stopped at the model's completion ceiling rather than
-    /// because it was done — the durable fact a render marks the post with.
+    /// This generation stopped at the model's completion ceiling, or where its
+    /// stream was lost, rather than because it was done — the durable fact a
+    /// render marks the post with.
     /// Never true for a post that was not inferred.
     pub truncated: bool,
     /// This generation can be continued ([`AppCore::continue_stream`]) — by
-    /// the predicate the door itself applies (`continuation_basis`: it stopped
-    /// at its ceiling, its model is one whose server honours a continuation,
-    /// its author still answers in this space with that model, and the request
-    /// it was written to is in the Record whole), so a surface offers the verb
-    /// exactly where it would work. Settled by `get_space_tree`; the pure tree
-    /// build sets only the row-level half.
+    /// the predicate the door itself applies (`continuation_basis`: it was cut
+    /// off, its model is one whose server honours a continuation, its author
+    /// still answers in this space with that model, and the request it was
+    /// written to is in the Record whole), so a surface offers the verb exactly
+    /// where it would work. Settled by `get_space_tree`; the pure tree build
+    /// sets only the row-level half.
     pub continuable: bool,
     /// Edge relation to the structural parent (`reply`); `None` for a root.
     pub relation: Option<String>,
@@ -9759,8 +9761,8 @@ impl Inner {
                     .await?
                     .filter(|b| target.kind == BackendKind::Eidola && b.model == target.canonical)
                     .ok_or_else(|| AppError::WrongPostKind {
-                        message: "this answer cannot be continued: only an answer that stopped \
-                                  at its length limit, from one of Eidola's models, whose author \
+                        message: "this answer cannot be continued: only an answer that was cut \
+                                  off, from one of Eidola's models, whose author \
                                   still answers here with that model and whose request the \
                                   Record kept whole, can be"
                             .into(),
@@ -11823,14 +11825,9 @@ impl Inner {
         // **One rule for every mode, and the revision is why it has to be this
         // one.** `Revise` supersedes an intact answer with what it writes, so
         // keeping transport-cut text there destroys a real answer and puts a
-        // severed one in its place. An ordinary turn could in principle keep
-        // the text behind `action.truncated`, but that flag records the
-        // *upstream's own* ceiling verdict, and a connection that died issued
-        // no verdict at all; writing it here would say "the model reached its
-        // length limit" about a dropped socket — and offer to continue an
-        // answer from a point the model never stopped at. Two rules would also
-        // mean the classification depended on who asked rather than on what
-        // happened.
+        // severed one in its place. Nor can an ordinary turn's text be
+        // continued: only the gateway says up to where an answer can be, and
+        // its lost streams were taken above.
         //
         // Reported as `Network` because that is what it is, which also puts it
         // in `DelegationFailure::Upstream` for a delegated room and leaves it
@@ -12078,7 +12075,7 @@ impl Inner {
     /// two must not run against one item at once, and a second press is
     /// [`AppError::RegenerationInFlight`] before it spends — and the same kind
     /// gate. What it adds is decided where the generation is read
-    /// (`prepare_turn`): the tip must have stopped at its ceiling, on Eidola's
+    /// (`prepare_turn`): the tip must have been cut off, on Eidola's
     /// backend, and its author must still answer with the model that wrote it.
     async fn continue_stream(
         &self,
@@ -16958,12 +16955,11 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// **Continue an answer that stopped at its length limit** — a new
-    /// generation of its post, written by the participant and the model that
-    /// wrote it, that picks up exactly where it stopped (mid-reasoning
-    /// included) instead of starting over. `action_id` is any generation of
-    /// the post; its current one must be an answer that stopped at its
-    /// completion ceiling ([`PostNode::continuable`] says which can be).
+    /// **Continue an answer that was cut off** — a new generation of its post,
+    /// written by the participant and the model that wrote it, that picks up
+    /// exactly where it stopped (mid-reasoning included) instead of starting
+    /// over. `action_id` is any generation of the post; its current one must be
+    /// an answer that was cut off ([`PostNode::continuable`] says which can be).
     ///
     /// The stream **begins with the text being continued** and then carries
     /// what the model adds, so what a consumer accumulates is the generation
@@ -16974,7 +16970,7 @@ impl AppCore {
     /// the post's own prefix-cache lineage, and it shares regeneration's
     /// process-wide claim on the post ([`AppError::RegenerationInFlight`]).
     /// Refused with [`AppError::WrongPostKind`], before anything is spent,
-    /// for a post that did not stop at its ceiling or cannot be continued.
+    /// for a post that was not cut off or cannot be continued.
     pub async fn continue_stream(
         &self,
         action_id: String,

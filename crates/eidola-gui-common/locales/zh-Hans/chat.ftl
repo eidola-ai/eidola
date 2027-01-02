@@ -30,7 +30,7 @@ chat-ask-continue-label = 请 { $name } 继续
 # --- Spoken when a reply ends (src/space_view/mod.rs). Never shown on screen ---
 
 chat-announce-replied = { $name } 已回复。
-chat-announce-cut-off = { $name } 在长度上限处停下。
+chat-announce-cut-off = { $name } 的回复中断了。
 chat-announce-no-reply = 没有写下任何回复。
 
 # --- A post and its buttons (src/space_view/post.rs) ---

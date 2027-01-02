@@ -479,11 +479,12 @@ pub enum SpaceEvent {
     TurnEnded {
         seq: u64,
         response_action_id: Option<String>,
-        /// The upstream stopped this turn at its **length allowance** rather
-        /// than because the model was finished — with answer text or before
-        /// any. The live half of the cut-off mark: the post's own row carries
-        /// the durable half (`PostData::truncated`), and this marks the
-        /// generation in the frames before the reload that brings the row in.
+        /// This turn's answer was **cut off**, at its length allowance or by a
+        /// lost connection, rather than ending because the model was finished —
+        /// with answer text or before any. The live half of the cut-off mark:
+        /// the post's own row carries the durable half (`PostData::truncated`),
+        /// and this marks the generation in the frames before the reload that
+        /// brings the row in.
         truncated: bool,
     },
     /// A mutation or turn failed with a typed error. The view routes
@@ -2377,12 +2378,12 @@ impl Space {
         true
     }
 
-    /// Continue an answer that stopped at its length limit — a new generation
-    /// of `action_id`'s post via `AppCore::continue_stream` (spends credits),
-    /// written by the participant and model that wrote it and picking up where
-    /// it stopped. It is a regeneration in everything but its context, so it
-    /// takes the regeneration's place exactly: a keyed revising turn drawn in
-    /// place on the post, the same runner, the same claim collision, the same
+    /// Continue an answer that was cut off — a new generation of `action_id`'s
+    /// post via `AppCore::continue_stream` (spends credits), written by the
+    /// participant and model that wrote it and picking up where it stopped. It
+    /// is a regeneration in everything but its context, so it takes the
+    /// regeneration's place exactly: a keyed revising turn drawn in place on
+    /// the post, the same runner, the same claim collision, the same
     /// completion. The stream opens with the text being continued, so the
     /// buffers the render draws are the whole generation as it grows.
     ///
